@@ -1,0 +1,504 @@
+//! Novus OS - 记事本。
+//!
+//! 16 KiB 静态文本缓冲，无堆分配。打开/保存走文件系统；路径条获得
+//! 焦点后键入的是路径，回车确认，Esc 退回正文。正文只接受 ASCII 键入
+//! （渲染按 UTF-8 行切分，文件里已有的多字节内容原样保留）。
+
+#![no_std]
+#![no_main]
+
+use novus_apps::{fs, ipc, sinfo, sys, ui, wm};
+
+const MOD_CTRL: u8 = 0x02;
+
+const CW: i16 = 560;
+const CH: i16 = 400;
+
+const FILE_MAX: usize = 16 * 1024;
+const PATH_MAX: usize = 120;
+
+/* 正文区域。 */
+const TB_X: i16 = 10;
+const TB_Y: i16 = 58;
+const TB_W: i16 = CW - 20;
+const TB_H: i16 = CH - TB_Y - 40;
+
+const BTN_Y: i16 = CH - 32;
+const BTN_W: i16 = 88;
+const BTN_H: i16 = 26;
+
+const LINE_H: i16 = 16;
+const VIS_LINES: usize = ((TB_H - 12) / LINE_H) as usize;
+
+struct State {
+    buf: [u8; FILE_MAX],
+    len: usize,
+    cur: usize,          /* 光标 = buf 里的字节下标 */
+    path: [u8; PATH_MAX],
+    path_n: usize,
+    path_focus: bool,
+    modified: bool,
+    scroll: usize,       /* 顶部可见行号 */
+    status: [u8; 64],
+    status_n: usize,
+}
+
+impl State {
+    fn new() -> State {
+        State {
+            buf: [0; FILE_MAX],
+            len: 0,
+            cur: 0,
+            path: [0; PATH_MAX],
+            path_n: 0,
+            path_focus: false,
+            modified: false,
+            scroll: 0,
+            status: [0; 64],
+            status_n: 0,
+        }
+    }
+
+    fn path_str(&self) -> &str {
+        core::str::from_utf8(&self.path[..self.path_n]).unwrap_or("")
+    }
+
+    fn say(&mut self, msg: &str) {
+        self.status_n = msg.as_bytes().len().min(self.status.len());
+        self.status[..self.status_n].copy_from_slice(&msg.as_bytes()[..self.status_n]);
+    }
+
+    /* 光标所在行号与列（字节）。 */
+    fn cursor_pos(&self) -> (usize, usize) {
+        let mut line = 0;
+        let mut col = 0;
+        let mut i = 0;
+        while i < self.cur && i < self.len {
+            if self.buf[i] == b'\n' {
+                line += 1;
+                col = 0;
+            } else {
+                col += 1;
+            }
+            i += 1;
+        }
+        (line, col)
+    }
+
+    fn line_start(&self, line: usize) -> usize {
+        let mut l = 0;
+        let mut i = 0;
+        while i < self.len && l < line {
+            if self.buf[i] == b'\n' {
+                l += 1;
+            }
+            i += 1;
+        }
+        i
+    }
+
+    fn count_lines(&self) -> usize {
+        let mut n = 1;
+        for &c in &self.buf[..self.len] {
+            if c == b'\n' {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    fn insert(&mut self, c: u8) {
+        if self.len >= FILE_MAX || self.cur > self.len {
+            self.say(ui::l("缓冲区已满", "Buffer full"));
+            return;
+        }
+        for i in (self.cur..self.len).rev() {
+            self.buf[i + 1] = self.buf[i];
+        }
+        self.buf[self.cur] = c;
+        self.cur += 1;
+        self.len += 1;
+        self.modified = true;
+        self.status_n = 0;
+    }
+
+    fn backspace(&mut self) {
+        if self.cur == 0 {
+            return;
+        }
+        for i in self.cur..self.len {
+            self.buf[i - 1] = self.buf[i];
+        }
+        self.cur -= 1;
+        self.len -= 1;
+        self.modified = true;
+    }
+
+    fn open(&mut self) -> bool {
+        if self.path_n == 0 {
+            self.say(ui::l("先在路径条里输入文件名", "Type a path first"));
+            return false;
+        }
+        let Some(fd) = fs::open(self.path_str(), false) else {
+            self.say(ui::l("打不开这个文件", "Cannot open file"));
+            return false;
+        };
+        let mut n = fs::read(fd, &mut self.buf);
+        if n < 0 {
+            n = 0;
+        }
+        fs::close(fd);
+        self.len = (n as usize).min(FILE_MAX);
+        self.cur = 0;
+        self.scroll = 0;
+        self.modified = false;
+        self.say(ui::l("已打开", "Opened"));
+        true
+    }
+
+    fn save(&mut self) -> bool {
+        if self.path_n == 0 {
+            self.path_focus = true;
+            self.say(ui::l("输入保存路径", "Enter save path"));
+            return false;
+        }
+        let Some(fd) = fs::open(self.path_str(), true) else {
+            self.say(ui::l("保存失败", "Save failed"));
+            return false;
+        };
+        let ok = fs::write_all(fd, &self.buf[..self.len]);
+        fs::close(fd);
+        if ok {
+            self.modified = false;
+            self.say(ui::l("已保存", "Saved"));
+        } else {
+            self.say(ui::l("写入失败", "Write failed"));
+        }
+        ok
+    }
+}
+
+/* 把一行字节转成可安全渲染的 &str：无效 UTF-8 字节换成 '?'。 */
+fn sanitize<'a>(line: &[u8], out: &'a mut [u8]) -> &'a str {
+    let mut n = 0;
+    let mut i = 0;
+    while i < line.len() && n + 1 < out.len() {
+        let c = line[i];
+        if c < 0x80 {
+            out[n] = c;
+            n += 1;
+            i += 1;
+        } else {
+            /* 多字节序列：找合法 UTF-8 前缀长度，否则替换。 */
+            let cont = if c >= 0xF0 { 3 } else if c >= 0xE0 { 2 } else { 1 };
+            let mut ok = i + cont < line.len();
+            let mut j = 1;
+            while j <= cont && ok {
+                if line[i + j] & 0xC0 != 0x80 {
+                    ok = false;
+                }
+                j += 1;
+            }
+            if ok {
+                let mut k = 0;
+                while k <= cont && n + 1 < out.len() {
+                    out[n] = line[i + k];
+                    n += 1;
+                    k += 1;
+                }
+                i += cont + 1;
+            } else {
+                out[n] = b'?';
+                n += 1;
+                i += 1;
+            }
+        }
+    }
+    core::str::from_utf8(&out[..n]).unwrap_or("")
+}
+
+fn draw(win: &mut wm::Win, st: &State, accent: u32) {
+    win.clear();
+    ui::page(win, ui::cw(), ui::ch(), ui::l("记事本", "Notepad"), "");
+
+    /* 路径条。 */
+    let pw = ui::cw() - 2 * TB_X;
+    win.fill(TB_X, 40, pw, 22, ui::card_bg());
+    win.frame(TB_X, 40, pw, 22, if st.path_focus { accent } else { ui::line() });
+    let p = st.path_str();
+    let mut pb = [0u8; PATH_MAX + 1];
+    let shown = if st.path_focus {
+        let mut n = 0;
+        for &c in p.as_bytes() {
+            if n + 1 < pb.len() {
+                pb[n] = c;
+                n += 1;
+            }
+        }
+        if n < pb.len() {
+            pb[n] = b'_';
+            n += 1;
+        }
+        core::str::from_utf8(&pb[..n]).unwrap_or("")
+    } else {
+        ui::fit(p, pw - 16)
+    };
+    win.text(TB_X + 8, 45, if st.path_focus { ui::text() } else { ui::dim() }, shown);
+    let tag = if st.modified { "*" } else { "" };
+    win.text(ui::cw() - 24, 45, ui::warn(), tag);
+
+    /* 正文卡片。 */
+    win.fill(TB_X, TB_Y, TB_W, TB_H, ui::canvas());
+    win.frame(TB_X, TB_Y, TB_W, TB_H, ui::line());
+
+    let (cline, _) = st.cursor_pos();
+    let lines = st.count_lines();
+    let mut y = TB_Y + 8;
+    let mut li = st.scroll;
+    while li < lines && y + LINE_H <= TB_Y + TB_H - 6 {
+        let start = st.line_start(li);
+        let mut end = start;
+        while end < st.len && st.buf[end] != b'\n' {
+            end += 1;
+        }
+        let mut lb = [0u8; 96];
+        let s = sanitize(&st.buf[start..end], &mut lb);
+        if li == cline && st.path_focus == false {
+            /* 当前行的行号标亮。 */
+            let mut nb = [0u8; 8];
+            let ln = ui::fmt_u32((li + 1) as u32, &mut nb);
+            win.text(TB_X + 4, y, accent, ln);
+        }
+        win.text(TB_X + 40, y, if li == cline { ui::text() } else { ui::dim() },
+                 ui::fit(s, TB_W - 56));
+        if li == cline && !st.path_focus {
+            /* 光标：当前行行末一个色块（简化到行尾光标）。 */
+            let wpx = ui::width(ui::fit(s, TB_W - 56));
+            win.fill(TB_X + 40 + wpx + 1, y, 2, LINE_H - 4, accent);
+        }
+        y += LINE_H;
+        li += 1;
+    }
+
+    /* 底栏：按钮 + 状态。 */
+    let (bx, by, bw, bh) = (TB_X, BTN_Y, BTN_W, BTN_H);
+    ui::ghost(win, bx, by, bw, bh, ui::l("打开", "Open"));
+    ui::ghost(win, bx + bw + 8, by, bw, bh, ui::l("保存", "Save"));
+    ui::ghost(win, bx + 2 * (bw + 8), by, bw, bh, ui::l("新建", "New"));
+    let st_str = core::str::from_utf8(&st.status[..st.status_n]).unwrap_or("");
+    win.text(ui::cw() - 10 - ui::width(ui::fit(st_str, 220)), BTN_Y + 7, ui::dim(),
+             ui::fit(st_str, 220));
+
+    win.invalidate();
+}
+
+fn open_rect() -> (i16, i16, i16, i16) { (TB_X, BTN_Y, BTN_W, BTN_H) }
+fn save_rect() -> (i16, i16, i16, i16) { (TB_X + BTN_W + 8, BTN_Y, BTN_W, BTN_H) }
+fn new_rect() -> (i16, i16, i16, i16) { (TB_X + 2 * (BTN_W + 8), BTN_Y, BTN_W, BTN_H) }
+fn path_rect() -> (i16, i16, i16, i16) { (TB_X, 40, CW - 2 * TB_X, 22) }
+fn body_rect() -> (i16, i16, i16, i16) { (TB_X, TB_Y, TB_W, TB_H) }
+
+fn on_key(st: &mut State, k: u32, mods: u8) -> bool {
+    if st.path_focus {
+        match k {
+            wm::KEY_ENTER => {
+                st.path_focus = false;
+                if st.status_n == 0 {
+                    st.say(ui::l("路径已就绪", "Path ready"));
+                }
+                return true;
+            }
+            wm::KEY_ESC => {
+                st.path_focus = false;
+                return true;
+            }
+            wm::KEY_BACK => {
+                if st.path_n > 0 {
+                    st.path_n -= 1;
+                }
+                return true;
+            }
+            c @ 0x20..=0x7E if (mods & MOD_CTRL) == 0 => {
+                if st.path_n + 1 < st.path.len() {
+                    st.path[st.path_n] = c as u8;
+                    st.path_n += 1;
+                }
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    if (mods & MOD_CTRL) != 0 {
+        match k {
+            0x6F | 0x4F => {
+                st.path_focus = true;
+                return true;
+            }
+            0x73 | 0x53 => {
+                st.save();
+                return true;
+            }
+            0x6E | 0x4E => {
+                *st = State::new();
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    match k {
+        wm::KEY_ENTER => {
+            st.insert(b'\n');
+            true
+        }
+        wm::KEY_BACK => {
+            st.backspace();
+            true
+        }
+        wm::KEY_LEFT => {
+            if st.cur > 0 {
+                st.cur -= 1;
+            }
+            true
+        }
+        wm::KEY_RIGHT => {
+            if st.cur < st.len {
+                st.cur += 1;
+            }
+            true
+        }
+        wm::KEY_HOME => {
+            let (l, _) = st.cursor_pos();
+            st.cur = st.line_start(l);
+            true
+        }
+        wm::KEY_END => {
+            let start = st.line_start(st.cursor_pos().0);
+            let mut end = start;
+            while end < st.len && st.buf[end] != b'\n' {
+                end += 1;
+            }
+            st.cur = end;
+            true
+        }
+        wm::KEY_UP | wm::KEY_DOWN => {
+            let (l, c) = st.cursor_pos();
+            let target = if k == wm::KEY_UP {
+                l.saturating_sub(1)
+            } else {
+                (l + 1).min(st.count_lines().saturating_sub(1))
+            };
+            let mut i = st.line_start(target);
+            let mut col = 0;
+            while i < st.len && st.buf[i] != b'\n' && col < c {
+                i += 1;
+                col += 1;
+            }
+            st.cur = i;
+            true
+        }
+        wm::KEY_ESC => false,
+        c @ 0x20..=0x7E => {
+            st.insert(c as u8);
+            true
+        }
+        _ => false,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    sys::write(b"[APP] notepad up\n");
+    let Some(wm_port) = ipc::lookup(wm::PORT_NAME) else { sys::exit(1) };
+    let Some(sys_port) = ipc::lookup(sinfo::PORT_NAME) else { sys::exit(2) };
+
+    let (wx, wy, cw, ch) = ui::window_size(sys_port, CW, CH);
+    let Some(mut win) = wm::Win::create(
+        wm_port, wx as i32, wy as i32, cw as i32 + 2, ch as i32 + wm::FRAME_H,
+        ui::l("记事本", "Notepad"),
+    ) else {
+        sys::exit(3)
+    };
+    ui::set_layout(cw, ch, CW, CH);
+    ui::init(sys_port);
+    let mut accent = ui::accent();
+    let mut st = State::new();
+    st.say(ui::l("Ctrl+O 打开 · Ctrl+S 保存 · Esc 关窗", "Ctrl+O open, Ctrl+S save"));
+    draw(&mut win, &st, accent);
+
+    loop {
+        let mut redraw = false;
+        while let Some(ev) = win.next_event() {
+            match ev {
+                wm::Ev::Close => {
+                    win.destroy();
+                    sys::exit(0);
+                }
+                wm::Ev::Mouse(m)
+                    if m.kind == wm::MOUSE_DOWN && m.button == wm::BUTTON_LEFT =>
+                {
+                    let (mx, my) = (m.x, m.y);
+                    if ui::inside(path_rect(), mx, my) {
+                        st.path_focus = true;
+                        redraw = true;
+                    } else if ui::inside(open_rect(), mx, my) {
+                        st.path_focus = false;
+                        st.open();
+                        redraw = true;
+                    } else if ui::inside(save_rect(), mx, my) {
+                        st.path_focus = false;
+                        st.save();
+                        redraw = true;
+                    } else if ui::inside(new_rect(), mx, my) {
+                        st.path_focus = false;
+                        let keep_path = st.path;
+                        let keep_n = st.path_n;
+                        st = State::new();
+                        st.path = keep_path;
+                        st.path_n = keep_n;
+                        redraw = true;
+                    } else if ui::inside(body_rect(), mx, my) {
+                        st.path_focus = false;
+                        redraw = true;
+                    }
+                }
+                wm::Ev::Mouse(m)
+                    if m.kind == wm::MOUSE_WHEEL =>
+                {
+                    let step = m.wheel as i32;
+                    if step < 0 && st.scroll > 0 {
+                        st.scroll -= 1;
+                    } else if step > 0 && st.scroll + 1 < st.count_lines() {
+                        st.scroll += 1;
+                    }
+                    redraw = true;
+                }
+                wm::Ev::Key(k, mods) => {
+                    if k == wm::KEY_ESC && !st.path_focus {
+                        win.destroy();
+                        sys::exit(0);
+                    }
+                    if on_key(&mut st, k, mods) {
+                        /* 光标始终跟在视口里。 */
+                        let (cl, _) = st.cursor_pos();
+                        let vis = VIS_LINES;
+                        if cl < st.scroll {
+                            st.scroll = cl;
+                        } else if cl >= st.scroll + vis {
+                            st.scroll = cl + 1 - vis;
+                        }
+                        redraw = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if ui::poll(sys_port) {
+            accent = ui::accent();
+            redraw = true;
+        }
+        if redraw {
+            draw(&mut win, &st, accent);
+        }
+        sys::sleep_ticks(1);
+    }
+}

@@ -48,6 +48,9 @@ path = "src/bin/hello.rs"
 name = "calc"
 path = "src/bin/calc.rs"
 [[bin]]
+name = "notepad"
+path = "src/bin/notepad.rs"
+[[bin]]
 name = "imgview"
 path = "src/bin/imgview.rs"
 

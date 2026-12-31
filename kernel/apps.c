@@ -54,6 +54,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_calc
     {"calc", k_app_calc, &k_app_calc_len},
 #endif
+#ifdef NOVUS_APP_notepad
+    {"notepad", k_app_notepad, &k_app_notepad_len},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
