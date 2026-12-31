@@ -60,6 +60,9 @@ path = "src/bin/charmap.rs"
 name = "fontview"
 path = "src/bin/fontview.rs"
 [[bin]]
+name = "clock"
+path = "src/bin/clock.rs"
+[[bin]]
 name = "imgview"
 path = "src/bin/imgview.rs"
 
