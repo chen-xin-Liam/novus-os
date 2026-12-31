@@ -26,9 +26,12 @@ UINT32 apps_count(void);
  * refused. NULL when `i` is out of range. */
 const char *apps_name(UINT32 i);
 
-/* Blob bytes, for the file manager's /apps listing. */
+/* Blob bytes, for the file manager's /apps listing. apps_bss() is the
+ * app's .bss size: the flat blob stops at the last PROGBITS byte, and the
+ * NUC loader maps NUC_SEG_BSS from fresh zero pages. */
 UINT32      apps_size(UINT32 i);
 const UINT8 *apps_data(UINT32 i);
+UINT32      apps_bss(UINT32 i);
 
 /* Start application `i` as a ring-3 task. Returns 0 on success, a negative
  * NOVUS_E* code otherwise, or APPS_ERUNNING when a task with that name is

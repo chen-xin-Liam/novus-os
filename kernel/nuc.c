@@ -644,12 +644,22 @@ static void put64(UINT8 *p, UINT64 v) {
 }
 
 int nuc_pack_blob(const UINT8 *blob, UINT32 size, UINT8 *out, UINT32 cap,
-                  UINT32 *out_size) {
-  UINT32 strtab = NUC_HDR_SIZE + NUC_SEG_SIZE;
+                  UINT32 *out_size, UINT32 bss) {
+  UINT32 strtab = NUC_HDR_SIZE + 2u * NUC_SEG_SIZE;
+  UINT32 seg_count = 1u;
 
   if (blob == 0 || size == 0u || out == 0 || cap < strtab ||
       (UINT64)strtab + size > (UINT64)cap) {
     return NUC_EINVAL;
+  }
+  /* .bss no longer rides in the flat blob (apps/link.ld puts it last so
+   * objcopy stops at the last PROGBITS byte): when the app has one, pack a
+   * second NUC_SEG_BSS segment and let the loader map it from fresh zero
+   * pages. Without a .bss the image stays the single-segment form. */
+  if (bss != 0u) {
+    seg_count = 2u;
+  } else {
+    strtab = NUC_HDR_SIZE + NUC_SEG_SIZE;
   }
   memset(out, 0, strtab);
   memcpy(out, "NUC!", 4);
@@ -657,7 +667,7 @@ int nuc_pack_blob(const UINT8 *blob, UINT32 size, UINT8 *out, UINT32 cap,
   out[5] = 0x01;
   out[6] = 0x05; /* 64-bit + static */
   put32(out + 8, 0); /* entry: `_start` is the first byte of the text */
-  out[12] = 1; /* one segment */
+  out[12] = seg_count;
   put32(out + 16, strtab);
   put32(out + 20, strtab);
   /* Built-in apps are Rust images with sizeable frames: nsh keeps its
@@ -672,6 +682,14 @@ int nuc_pack_blob(const UINT8 *blob, UINT32 size, UINT8 *out, UINT32 cap,
   put64(out + NUC_HDR_SIZE + 8, 0x400000); /* where mochi links too */
   put64(out + NUC_HDR_SIZE + 16, size);
   put32(out + NUC_HDR_SIZE + 24, 0x0D); /* R + W + X: clients patch data */
+  if (bss != 0u) {
+    put32(out + NUC_HDR_SIZE + NUC_SEG_SIZE + 0, NUC_SEG_BSS);
+    put32(out + NUC_HDR_SIZE + NUC_SEG_SIZE + 4, 0u); /* no file bytes */
+    put64(out + NUC_HDR_SIZE + NUC_SEG_SIZE + 8,
+          0x400000u + ((UINT64)size + 0xFFFu & ~0xFFFu));
+    put64(out + NUC_HDR_SIZE + NUC_SEG_SIZE + 16, bss);
+    put32(out + NUC_HDR_SIZE + NUC_SEG_SIZE + 24, 0x06u); /* R + W */
+  }
 
   memcpy(out + strtab, blob, size);
   if (out_size != 0) {
@@ -681,21 +699,21 @@ int nuc_pack_blob(const UINT8 *blob, UINT32 size, UINT8 *out, UINT32 cap,
 }
 
 int nuc_spawn_blob(const char *name, const UINT8 *blob, UINT32 size,
-                   UINT32 entry) {
-  /* Header + one segment entry + the blob. The image is built in a
+                   UINT32 entry, UINT32 bss) {
+  /* Header + two segment entries + the blob. The image is built in a
    * static buffer: the loader copies it into the new address space
    * before returning, so nothing has to outlive this call. 256 KB covers
-   * the largest built-in application (nsh, which carries the shell and the
-   * Nuomi interpreter and has grown past 128 KB), so a growing app is a
-   * build-time size check, not a runtime surprise - the size guard below
+   * the largest app that can spawn straight from the embedded blob - the
+   * bigger ones (nsh, cmd, browser, the interpreter) run from the seeded
+   * /Novus/bin copy, which this packing also serves. The size guard below
    * returns NUC_EINVAL rather than truncating. */
-  static UINT8 img[NUC_HDR_SIZE + NUC_SEG_SIZE + 262144u];
+  static UINT8 img[NUC_HDR_SIZE + 2u * NUC_SEG_SIZE + 262144u];
   UINT32       total = 0u;
 
   if (blob == 0 || size == 0u || entry >= size) {
     return NUC_EINVAL;
   }
-  if (nuc_pack_blob(blob, size, img, (UINT32)sizeof(img), &total) != 0) {
+  if (nuc_pack_blob(blob, size, img, (UINT32)sizeof(img), &total, bss) != 0) {
     return NUC_EINVAL;
   }
   if (entry != 0u) {

@@ -145,7 +145,8 @@ int sysapps_seed(void) {
       continue;
     }
     sysapps_path(path, name);
-    if (nuc_pack_blob(apps_data(i), apps_size(i), img, cap, &len) != 0) {
+    if (nuc_pack_blob(apps_data(i), apps_size(i), img, cap, &len,
+                      apps_bss(i)) != 0) {
       kputs("[SYSAPP] cannot pack ");
       kputs(name);
       kputs("\n");
