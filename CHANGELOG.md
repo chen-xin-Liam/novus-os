@@ -6,7 +6,7 @@
 > 当前版本：**0.0.2（V0.0.2）**，开发中；**0.0.1 已发布（tag `v0.0.1`）**
 > 配套：[ROADMAP.md](ROADMAP.md)、[COMPATIBILITY.md](COMPATIBILITY.md)、[SECURITY.md](SECURITY.md)、[changes.md](changes.md)
 >
-> 本文件采用 Keep a Changelog 风格，但针对操作系统项目增加了一条核心规则：**ABI break 必须高亮标记，并视为 OS 级重大事件**。仓库没有 git tag 或正式发布日期记录，因此历史按开发里程碑（M0～M12）与 `changes.md` 顺序组织；里程碑编号不等同于发布版本号。
+> ABI BREAK 必須醒目標示。早期歷史按開發里程碑及 `changes.md` 順序整理，里程碑編號與發行標籤分開記錄。
 
 ---
 
@@ -57,7 +57,7 @@
 
 ## 2. Unreleased（未发布）
 
-> 以下为当前工作树中**尚未收口**的问题；含一个 **[ABI-PENDING]** 发布阻塞项。
+> 以下為開發中的變更，尚未達到正式發行條件。
 
 ### Added
 
@@ -89,24 +89,25 @@
 - 修复窗口重绘半帧闪烁：CLEAR/SHAPE/TEXT 不再逐条重绘，改由帧尾 `INVALIDATE` 一次性提交。
 - 修复 e1000e MAC 读取顺序、igb 描述符结构与 SRRCTL 偏移、rtl8139 CAPR 写入值、DHCP 超时重发循环。
 
-### [ABI-PENDING] 发布阻塞项
+### 首發準備與待驗事項
 
 > [!CAUTION]
-> **[ABI-PENDING] 更新包头部长度跨端不一致：内核冻结 128 B，`tools/novupkg` 使用 144 B。**
-> 这是当前最严重的未关闭契约冲突：字段偏移虽兼容，但头长与 `meta_offset` 不一致，
-> 可能导致更新包被内核拒绝。修复方案见 ROADMAP P0-02；**在此项关闭前不得发布正式版本**。
+> **[ABI-FIX]** 0.0.2 開發版已統一更新包的 128 B 標頭與欄位偏移。舊包可能在清單前保留 16 B，使用包內偏移處理。仍需端對端驗收。
 
-- **[ABI-PENDING]** 更新包契约：见上方告警。
-- **[ABI-PENDING]** rootfs 目录数：`rootfs_layout.h` 为 78，`fsinfo` 与 `check_rootfs.py` 为 77（ROADMAP P0-04）。
-- **[ABI-PENDING]** WM 协议版本：代码 `0x00020000`，文档标题与注释仍写 1.0（ROADMAP P0-01）。
-- **[ABI-PENDING]** NUC 栈上限：内核 64 KiB–4 MiB，`cppcc README` 写 64–256 KiB。
-- **[ABI-PENDING]** 硬编码开发公钥仍在 `apps/src/shell/update.rs`、`novu_verify.h`（ROADMAP P0-03）。
+- **新增**　候選打包、驗收報表和阻塞檢查，詳見[發行流程](docs/发布流程说明.md)。
+- **改進**　瀏覽器 F1 開啟離線說明與回報入口，`nsh` 支援搜尋說明、WinApps 移除與系統診斷。修正閘道檢查把已送出誤判為成功的狀態。
+- **修復**　校驗工具從 VERSION 取檔名，安裝器只換算一次 4Kn 磁區，拒絕重疊或超出範圍的分割計畫。
+- **安全**　未找到 GPT 時檢查頭尾中繼資料，不自動覆寫已有分割區的磁碟。電源指令的說明不會執行電源操作。
+- **已知問題**　見 [KI-30 至 KI-34](docs/已知问题.md)。本版未放行。
+- **[DOC-ERRATA]** WM 2.0、NUC 堆疊 64 KiB–4 MiB 與 rootfs 83 個目錄已同步。
+
+- **[ABI-PENDING]** 更新驗證仍有開發用公鑰路徑，正式發行公鑰及輪替流程尚待確認（ROADMAP P0-03）。
 
 ---
 
 ## 3. Release Notes：0.0.2（当前，开发中）
 
-> 这是当前冻结正式版的发布说明。精确保留"已实现"与"规范目标"的区分；安全口径以 [SECURITY.md §5](SECURITY.md) 为准。
+> 本節記錄開發版的變更與限制。正式版仍待放行評審。安全範圍見 [SECURITY.md `5](SECURITY.md)。
 
 ### 3.1 本版本亮点
 
@@ -114,7 +115,7 @@
 - **内核**：PMM/MM/堆/每进程页表、抢占调度、syscall ABI、NUC 加载器、IPC。
 - **文件系统**：NovusFS（WAL + Merkle + 双超级块）、VFS 单根、FAT/ISO9660/ext4 只读后端。
 - **图形**：NovusDisplay、nvgui、Win11 风格桌面、全 Unicode 字形、中文拼音 IME、Fluent 主题、中英双语。
-- **应用**：9 个内置应用（fileman/taskman/settings/netman/session/setup/nsh/devmgmt/dwm）、novusd、Nuomi。
+- **應用**　桌面版包含檔案管理、工作管理、設定、網路、安裝、終端機、瀏覽器等應用。實際組合由 `Makefile` 的 `APPS_NAMES` 和建置設定決定。
 - **工具链**：cppcc 三目标（NUC/PE32+/ELF64）、主机镜像工具、本地 CI 入口。
 - **兼容层**：Win32 PE32+ 原型（141 条 API）、图形安装向导、分级增量更新体系。
 
@@ -128,8 +129,8 @@
 | 内核 IPC | magic `0x4E495043` | 稳定 |
 | Novus-WM IPC | `0x00020000`（2.0） | 追加 v1.1/v1.2/v1.3/v2 消息 **[ABI-ADDITIVE]** |
 | Debug 接口 | 文件名 V1.0 / 内容 V1.1 | 接口基线冻结；实现差异已登记 |
-| 更新补丁体系 | V1.0 | 头长契约冲突未关闭 **[ABI-PENDING]** |
-| rootfs 布局 | `rootfs_layout.h` 真源 | 目录数不一致 **[ABI-PENDING]** |
+| 更新補丁體系 | V1.0 | 128 B，舊包依偏移讀取，跨版實測未完成（P0-02） |
+| rootfs 布局 | `rootfs_layout.h` | 目錄表、`fsinfo` 與映像工具共用來源（P0-04） |
 | 共享内存 | NVSH v1.1，8 KiB | 冻结字段未动；追加日志环 carve-out **[ABI-ADDITIVE]** |
 | 系统调用 | 稀疏编号冻结 | 只追加新编号 **[ABI-ADDITIVE]** |
 
@@ -140,14 +141,14 @@
 - 硬件 2D / Mini-DWM 硬件后端缺失；无 vblank 中断；多输出仅镜像。
 - NTFS 无后端；ext4 只读 + mkfs；无 `seek`/`truncate`/owner-rwx 权限。
 - 通用 `./app.nuc` exec 未实现，当前只有 boot-stage 固定 `APPS/DEMO.NUC`。
-- Win32 兼容层是原型：无磁盘 DLL、32 位 PE32、多线程与 SEH。
+- Win32 相容層仍屬原型。`nsh install` 只接受 i386 PE32，檔案通過安裝前檢查不代表匯入的 API 齊全或能正常執行。
 - M0–M11 历史镜像不保证安全修复回溯；不提供商业支持或合同 SLA。
 
 ### 3.4 升级注意事项
 
 1. 升级前核对 [COMPATIBILITY.md](COMPATIBILITY.md) 的冻结清单与当前契约冲突。
 2. 冻结格式主版本未变 ⇒ 旧镜像、旧 NUC 应用、旧 NKM 模块应可继续加载。
-3. 更新包头长冲突关闭前，不要用 `novupkg` 产物做真实更新验证。
+3. 正式發行公鑰、升級與回復尚待驗收。勿在實機套用開發包。
 4. 任何 `E2E` 构建与生产构建不得混用对象；切换标志前 `make clean`。
 5. 升级后执行 `make check-rootfs` 与 QEMU 冒烟，并确认无新增 `[WARN]`。
 
@@ -170,7 +171,7 @@
 
 - 新增 NovusFS（双超级块、块位图、inode 表、WAL 64 块 CRC-32）。
 - 新增 VFS 分派层、标准根目录树、`.novusfs/fsinfo` 与 `mounts.json`。
-- **[ABI-PENDING]** 目录数真源 78 与校验工具 77 的漂移尚未消除。
+- **[DOC-ERRATA]** 歷史目錄數差異已更正，現行檢查工具讀取 `NOVUS_LAYOUT_DIR_COUNT`。
 - 冻结：NovusFS 版本 `0x00030000`、4 KiB 块、56 B 文件名。
 
 ### M3 — Merkle、NKM、ISO Live、安装器
@@ -207,7 +208,7 @@
 
 - 新增 cppcc C++ 子集编译器、NUC/PE32+/ELF64 三后端、C ABI 库。
 - **[DOC-ERRATA]** NUC 头长按偏移表与既有实现统一为 48 B（`reserved` 16 B），明确标注"未改变字段偏移与 ABI 主版本"。
-- **[ABI-PENDING]** cppcc 文档记载 NUC 栈 64–256 KiB，与内核 clamp 64 KiB–4 MiB 不一致。
+- **[DOC-ERRATA]** 已同步 cppcc 與 NUC 載入器的 64 KiB–4 MiB 堆疊範圍。
 - **[ABI-PENDING]** 通用 `./app.nuc` exec 未实现，仅 boot-stage 固定 `APPS/DEMO.NUC`。
 
 ### M8 — 内置系统应用
@@ -243,7 +244,7 @@
 - **[ABI-ADDITIVE]** Novus-WM v1.3：模态窗口标志 `NWM_F_CREATE_MODAL`；窗口上限提升到 10，显示列表提升到 120 图元/160 文字。
 - **[ABI-ADDITIVE]** Novus-WM v2.0 (`0x00020000`)：新增 `SURFACE_CREATE/DESTROY`、`FLIP_PRESENT`、`BLT_SUBMIT`、`SET_EXCLUSIVE`、`THUMBNAIL` 消息；像素不跨 IPC 边界。
 - **[ABI-ADDITIVE]** 系统调用追加 28–37：vmem/present/vsync/exclusive/cursor/query/mode。
-- **[ABI-PENDING]** 规范文档仍写协议 1.0 与 8 窗口，与代码 2.0/10 窗不一致。
+- **[DOC-ERRATA]** WM 規格已對齊程式碼的 2.0 和 10 個視窗上限，保留既有文件路徑。
 
 ### 当前工作树（M12 之后）
 
@@ -275,7 +276,7 @@
 | WM v2.0 surface 重定向 | M12 | [ABI-ADDITIVE] | DWM 与 v2 客户端 | 已同步；文档待勘误 |
 | 系统调用追加 28–37 | M12 | [ABI-ADDITIVE] | Mini-DWM | 已同步 |
 | 日志环 carve-out | 当前 | [ABI-ADDITIVE] | 引导 ↔ splash | 冻结字段未动 |
-| 更新包头长 128 vs 144 | 当前 | **[ABI-PENDING]** | 更新包跨端契约 | **未关闭，阻塞发布** |
+| 更新包標頭 128 B | 0.0.2 開發版 | **[ABI-FIX]** | 保留欄位與偏移語意 | 相容性實測仍阻塞發行 |
 
 ---
 

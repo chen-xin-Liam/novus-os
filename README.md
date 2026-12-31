@@ -1,5 +1,13 @@
 # Novus OS
 
+[安裝與系統需求](docs/安装指南.md) · [使用手冊](docs/用户手册.md) · [軟體安裝與移除](docs/软件安装与卸载指南.md) · [更新與回復](docs/系统更新指南.md) · [已知問題](docs/已知问题.md)
+
+[首發驗收報告](docs/首次正式发行验收报告.md) · [發行與校驗](docs/发布流程说明.md) · [應用交付](docs/應用交付指南.md) · [參與專案](CONTRIBUTING.md)
+
+<a id="support"></a>
+
+若遇到停止畫面，請記下停止碼和最後一步操作。重新開機後可在終端機輸入 `help bsod`，或在內建瀏覽器按 F1 查看離線說明。另見[停止碼與故障排查](docs/故障排查.md)、[問題回報](https://github.com/chen-xin-Liam/novus-os/issues/new/choose)與[私密安全回報](SECURITY.md)。
+
 **一个从零自研的 x86_64 UEFI 桌面操作系统。**
 
 内核、文件系统、图形栈、窗口管理器、可执行格式、模块签名、更新体系——全部自研。外部来源的代码与数据集中在 `third_party/`（见该目录 README）。GPLv2 开源。
