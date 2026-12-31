@@ -11,7 +11,7 @@
 |---|---|---|
 | UEFI 表面（`include/uefi/uefi.h`） | **可移植**。协议、状态码、引导服务与 GOP/Simple Text 共享；`EFIAPI` 在 RV64 下使用平台默认 AAPCS 兼容约定（非 x86 `ms_abi`） | `include/uefi/uefi.h`、`arch/riscv64/entry.c` |
 | RISC-V CPU 层 | **可编译**。`arch/riscv64/cpu.h` / `cpu.c` 提供 `fence.i`、`sfence.vma`、`wfi` 与 CSR 读取（`mvendorid`、`marchid`、`mimpid`、`mhartid`、`misa`、`mstatus`），`riscv64_boot_prepare()` 完成早期屏障 | `arch/riscv64/cpu.h`、`arch/riscv64/cpu.c` |
-| RISC-V 入口 | **可编译、可链接、可校验**。`arch/riscv64/entry.c` 报告 hart/MISA/vendor、内存映射与 GOP 模式，并以 `EFI_UNSUPPORTED` 如实返回 | `arch/riscv64/entry.c`、`scripts/check_riscv64_image.py` |
+| RISC-V 入口 | **可编译、可链接、可校验**。`arch/riscv64/entry.c` 报告 hart/MISA/vendor、内存映射与 GOP 模式；返回 `EFI_SUCCESS`（bring-up 已跑完，返回 `EFI_UNSUPPORTED` 会让固件报 "failed to start" 并落到 "No bootable option"） | `arch/riscv64/entry.c`、`scripts/check_riscv64_image.py` |
 | 向量式陷阱表 | **可汇编、可链接、可校验**。`arch/riscv64/trap.S` 提供 256 字节对齐的 16×4 字节 `jal` 向量表 + `mret` 桩，`arch/riscv64/link.ld` 固定在 `0x80002000` | `arch/riscv64/trap.S`、`arch/riscv64/link.ld` |
 | 可移植驱动/UI 子集 | **可编译**：`drivers/reference/**`、`graphics/nvgui.c`、`graphics/nd_lang.c` 共 20 个源文件在 RV64GC 下以 `-Werror` 通过 | `scripts/riscv64-portability.sh` |
 | 内核核心 | **未移植**。`kernel/` 仍含 x86 内联汇编（`cli/sti`、`rdmsr/wrmsr`）、x86 页表构建、SMP 唤醒与端口 I/O | `kernel/irq.h`、`kernel/msr.h`、`kernel/mm.c` |

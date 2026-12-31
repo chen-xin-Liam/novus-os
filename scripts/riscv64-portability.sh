@@ -58,7 +58,7 @@ for src in arch/riscv64/entry.c arch/riscv64/cpu.c arch/riscv64/trap.S; do
       echo "[FAIL] riscv64-portability: $src does not assemble" >&2
       fail=$((fail + 1))
     fi
-  elif ! "$CLANG" "$RV_TARGET" "${RV_FLAGS[@]}" -Iinclude -Iarch/riscv64 \
+  elif ! "$CLANG" "$RV_TARGET" "${RV_FLAGS[@]}" -Iinclude -Iinclude/uefi -Iarch/riscv64 \
         -c "$src" -o "$obj"; then
     echo "[FAIL] riscv64-portability: $src does not compile for RV64GC" >&2
     fail=$((fail + 1))

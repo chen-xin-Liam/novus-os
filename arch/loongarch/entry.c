@@ -8,131 +8,47 @@
  * display/memory, and states plainly that the LoongArch kernel core is not
  * finished. It never pretends to boot the x86 kernel.
  *
- * Note: lld-link does not accept a LoongArch machine type, so this
- * baseline produces an ELF64 image (not a PE32+ EFI application). The UEFI
- * PE32+ conversion is tracked in docs/LoongArch 移植说明.md.
+ * It returns EFI_SUCCESS: the bring-up ran to completion. Returning
+ * EFI_UNSUPPORTED made the firmware announce a failed start and then
+ * "No bootable option or device was found".
+ *
+ * Note: lld-link has no LoongArch machine type, so the EFI image is produced
+ * by converting an ELF with loongarch64-linux-gnu-objcopy and then adding a
+ * .reloc section (scripts/pe_reloc.py); see docs/LoongArch 移植说明.md.
  */
 
+#include "console.h"
 #include "cpu.h"
+#include "system_info.h"
 
-#define LOONGARCH_MEM_DESC_MAX 64u
-
-static EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *g_con;
-
-/* The firmware console takes UTF-16; the port prints ASCII only. */
-static VOID loongarch_put(const char *s) {
-  CHAR16 buf[128];
-  UINT32 n = 0;
-
-  if (g_con == 0 || g_con->OutputString == 0) {
-    return;
-  }
-  while (s[n] != '\0' && n < 120u) {
-    buf[n] = (CHAR16)(UINT8)s[n];
-    n++;
-  }
-  buf[n] = 0;
-  g_con->OutputString(g_con, buf);
-}
-
-static VOID loongarch_put_hex(UINT64 v) {
-  static const char digits[] = "0123456789ABCDEF";
-  CHAR16            buf[19];
-  UINT32            i;
-
-  for (i = 0u; i < 16u; i++) {
-    buf[15u - i] = (CHAR16)(UINT8)digits[v & 0xFu];
-    v >>= 4;
-  }
-  buf[16] = 0;
-  if (g_con != 0 && g_con->OutputString != 0) {
-    g_con->OutputString(g_con, buf);
-  }
-}
-
-/* Total bytes the firmware reports, summed over the memory map. */
-static UINT64 loongarch_memory_total(EFI_BOOT_SERVICES *bs) {
-  EFI_MEMORY_DESCRIPTOR desc[LOONGARCH_MEM_DESC_MAX];
-  UINTN                 size      = sizeof(desc);
-  UINTN                 key       = 0;
-  UINTN                 desc_size = 0;
-  UINT32                desc_ver  = 0;
-  UINT32                i;
-  UINT64                total = 0;
-
-  if (bs == 0 || bs->GetMemoryMap == 0) {
-    return 0u;
-  }
-  if (bs->GetMemoryMap(&size, desc, &key, &desc_size, &desc_ver) !=
-      EFI_SUCCESS) {
-    return 0u;
-  }
-  if (desc_size == 0u) {
-    desc_size = sizeof(EFI_MEMORY_DESCRIPTOR);
-  }
-  for (i = 0; i < size / desc_size; i++) {
-    const EFI_MEMORY_DESCRIPTOR *d =
-      (const EFI_MEMORY_DESCRIPTOR *)((const UINT8 *)desc +
-                                      (UINT64)i * desc_size);
-
-    total += d->Pages * 4096u;
-  }
-  return total;
-}
-
-static VOID loongarch_report_display(EFI_BOOT_SERVICES *bs) {
-  EFI_GUID                              gop_guid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
-  EFI_GRAPHICS_OUTPUT_PROTOCOL         *gop      = 0;
-  UINTN                                 size     = 0;
-  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info     = 0;
-
-  if (bs == 0 || bs->LocateProtocol == 0) {
-    return;
-  }
-  if (EFI_ERROR(bs->LocateProtocol(&gop_guid, 0, (VOID **)&gop)) ||
-      gop == 0 || gop->QueryMode == 0) {
-    loongarch_put("[LA64] no Graphics Output Protocol\n");
-    return;
-  }
-  if (EFI_ERROR(gop->QueryMode(gop, gop->Mode->Mode, &size, &info)) ||
-      info == 0) {
-    loongarch_put("[LA64] GOP mode query failed\n");
-    return;
-  }
-  loongarch_put("[LA64] display ");
-  loongarch_put_hex((UINT64)info->HorizontalResolution);
-  loongarch_put("x");
-  loongarch_put_hex((UINT64)info->VerticalResolution);
-  loongarch_put(" pitch ");
-  loongarch_put_hex((UINT64)info->PixelsPerScanLine);
-  loongarch_put("\n");
-}
+#define LOONGARCH_TAG "[LA64] "
 
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *st) {
-  loongarch_cpu_info_t cpu;
-  UINT64               memory;
+  EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *con;
+  loongarch_cpu_info_t             cpu;
 
   (VOID) ImageHandle;
   if (st == 0) {
     return EFI_INVALID_PARAMETER;
   }
-  g_con = st->ConOut;
-  loongarch_put("\nNovus OS: LoongArch (LA64) UEFI bring-up\n");
+  con = st->ConOut;
+  uefi_con_put(con, "\nNovus OS: LoongArch (LA64) UEFI bring-up\n");
+
   loongarch_cpu_info(&cpu);
   loongarch_boot_prepare();
-  loongarch_put("[LA64] CPUCFG=");
-  loongarch_put_hex(cpu.cpucfg);
-  loongarch_put(" CRMD=");
-  loongarch_put_hex(cpu.crmd);
-  loongarch_put(" ERA=");
-  loongarch_put_hex(cpu.era);
-  loongarch_put("\n");
-  memory = loongarch_memory_total(st->BootServices);
-  loongarch_put("[LA64] firmware memory ");
-  loongarch_put_hex(memory);
-  loongarch_put(" bytes\n");
-  loongarch_report_display(st->BootServices);
-  loongarch_put("[LA64] port status: UEFI bring-up OK, kernel core still x86_64\n");
-  loongarch_put("[LA64] see docs/LoongArch 移植说明.md for the remaining work\n");
-  return EFI_UNSUPPORTED;
+  uefi_con_put(con, LOONGARCH_TAG "CPUCFG=");
+  uefi_con_put_hex(con, cpu.cpucfg);
+  uefi_con_put(con, " CRMD=");
+  uefi_con_put_hex(con, cpu.crmd);
+  uefi_con_put(con, " ERA=");
+  uefi_con_put_hex(con, cpu.era);
+  uefi_con_put(con, "\n");
+
+  uefi_report_memory(con, st->BootServices, LOONGARCH_TAG);
+  uefi_report_display(con, st->BootServices, LOONGARCH_TAG);
+  uefi_con_put(con, LOONGARCH_TAG
+               "port status: UEFI bring-up OK, kernel core still x86_64\n");
+  uefi_con_put(con, LOONGARCH_TAG
+               "see docs/LoongArch port notes for the remaining work\n");
+  return EFI_SUCCESS;
 }

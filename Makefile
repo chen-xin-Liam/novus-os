@@ -65,6 +65,7 @@
 #   make riscv64-iso           -> out/novus-riscv64.iso (ELF payload)
 #   make ARCH=loongarch        -> LoongArch (LA64) ELF + exception table
 #   make loongarch-iso         -> out/novus-loongarch.iso (PE32+ payload)
+#   make arm64-boot            -> boot the ARM64 image under EDK2 in QEMU
 #   make loongarch-boot        -> boot the LoongArch image under EDK2 in QEMU
 ARCH ?= x86_64
 ifeq ($(filter $(ARCH),x86_64 arm64 riscv64 loongarch),)
@@ -88,8 +89,8 @@ $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e
 else ifneq ($(filter-out clean modules module-list module-% cppcc cppcc-demo cppcc-cabi cppcc-to-win64 cppcc-to-linux cppcc-tools check-host \
           precheck precheck-all precheck-env precheck-changes precheck-static precheck-files precheck-summary \
           arm64-efi arm64 check-portability riscv64-efi riscv64 check-riscv64 \
-          loongarch-efi loongarch check-loongarch loongarch-boot arm64-iso \
-          riscv64-iso loongarch-iso check-port-iso,$(MAKECMDGOALS)),)
+          loongarch-efi loongarch check-loongarch loongarch-boot arm64-boot \
+          arm64-iso riscv64-iso loongarch-iso check-port-iso,$(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
 endif
 endif
@@ -962,7 +963,7 @@ else ifeq ($(ARCH),loongarch)
 endif
 
 .PHONY: arm64-efi arm64 check-portability riscv64-efi riscv64 check-riscv64 \
-        loongarch-efi loongarch check-loongarch loongarch-boot \
+        loongarch-efi loongarch check-loongarch loongarch-boot arm64-boot \
         arm64-iso riscv64-iso loongarch-iso check-port-iso
 
 arm64-efi arm64:
@@ -1008,6 +1009,12 @@ check-loongarch:
 # qemu-system-loongarch64 or the firmware package is missing.
 loongarch-boot:
 	bash scripts/loongarch-boot-test.sh
+
+# End-to-end proof for the ARM64 port: firmware loads the PE32+/ARM64 image
+# and efi_main prints its report with correct line endings, a real memory
+# figure and a success exit status.
+arm64-boot:
+	bash scripts/arm64-boot-test.sh
 
 loongarch-iso:
 	bash scripts/port-iso.sh loongarch

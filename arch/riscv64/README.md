@@ -10,7 +10,7 @@ What lives here today:
   neutral UEFI definitions (`include/uefi/uefi.h`) and the CPU layer below:
   it reports hart/MISA/vendor, runs `riscv64_boot_prepare()`, reads the
   firmware memory map and Graphics Output mode, prints the port status and
-  returns `EFI_UNSUPPORTED`. It never pretends to boot the x86_64 kernel.
+  returns `EFI_SUCCESS`. It never pretends to boot the x86_64 kernel.
 - `cpu.h` / `cpu.c` - RV64 fence, WFI and CSR helpers (`mvendorid`,
   `marchid`, `mimpid`, `mhartid`, `misa`, `mstatus`), the eventual
   replacement for x86-specific inline assembly in `kernel/irq.h` and
