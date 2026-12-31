@@ -253,18 +253,25 @@ static int gif_lzw(const UINT8 *file, UINT32 len, UINT32 pos, int min_size,
       gif_prefix[next] = (UINT16)prev;
       gif_suffix[next] = (UINT8)first;
       next++;
-      /* The decoder is always one entry behind the encoder (it learns an
-       * entry from the next code), so it must widen one entry earlier than
-       * the encoder does: codes up to 2^size-2 are what a 2^size-wide table
-       * still has room for here. */
-      if (next + 1 == (1 << size) && size < 12) size++;
+      /* Codes up to 2^size-1 fit in the current width; the first code
+       * that no longer does is the one after the table reaches 2^size. */
+      if (next == (1 << size) && size < 12) size++;
     }
     prev = code;
     if (f->done > limit) return -1;
   }
   /* Whatever the encoder left after the end code is not ours to interpret,
-   * but the next block starts after the chain's terminator. */
-  *out_pos = gif_skip_blocks(file, len, b.pos);
+   * but the next block starts after the chain's terminator. If the end code
+   * arrived before the last data byte of a sub-block, skip the rest of that
+   * sub-block before walking to its terminator. */
+  if (b.ended) {
+    *out_pos = b.pos;
+  } else {
+    UINT32 p = b.pos + b.left;
+
+    if (p > len) p = len;
+    *out_pos = gif_skip_blocks(file, len, p);
+  }
   return 0;
 }
 
@@ -302,8 +309,9 @@ static int imgview_is_gif(const UINT8 *file, UINT32 len) {
   return (file[4] == '7' || file[4] == '9') && file[5] == 'a';
 }
 
-int imgview_gif_decode(const UINT8 *file, UINT32 len, UINT32 *pixels,
-                       UINT32 pixel_cap, UINT32 dims[2]) {
+static int gif_decode_core(const UINT8 *file, UINT32 len, UINT32 want_frame,
+                           UINT32 *pixels, UINT32 pixel_cap, UINT32 dims[2],
+                           UINT32 *out_frames, UINT32 *out_delay) {
   UINT32 sw, sh, packed, pos, gct_n = 0u;
   const UINT8 *gct = NULL;
   UINT32 cw, ch, canvas_px, bg = 0xFFFFFFFFu;
@@ -314,6 +322,8 @@ int imgview_gif_decode(const UINT8 *file, UINT32 len, UINT32 *pixels,
   int disposal = 0, transparent = -1;
   int have_frame = 0;
   UINT32 frames = 0u;
+  UINT32 frame_delay = 100u;
+  UINT32 last_delay = 100u;
 
   if (file == NULL || pixels == NULL || dims == NULL || len < 13u) return -1;
   sw = (UINT32)file[6] | ((UINT32)file[7] << 8);
@@ -360,9 +370,13 @@ int imgview_gif_decode(const UINT8 *file, UINT32 len, UINT32 *pixels,
         if (n > len - pos) return -1;
         if (n == 4u) {
           UINT32 p = file[pos];
+          UINT32 d = (UINT32)file[pos + 1u] |
+                     ((UINT32)file[pos + 2u] << 8);
 
           disposal = (int)((p >> 2) & 7u);
           transparent = (p & 1u) ? (int)file[pos + 3u] : -1;
+          frame_delay = d * 10u;
+          if (frame_delay == 0u) frame_delay = 100u;
         }
         pos += n;
         pos = gif_skip_blocks(file, len, pos);
@@ -464,13 +478,112 @@ int imgview_gif_decode(const UINT8 *file, UINT32 len, UINT32 *pixels,
       prev_rect[3] = rect[3];
       have_frame = 1;
       frames++;
+      last_delay = frame_delay;
+      frame_delay = 100u;
       disposal = 0; /* a control block applies to one image only */
       transparent = -1;
+      if (want_frame != 0xFFFFFFFFu && frames - 1u == want_frame) {
+        memcpy(pixels, canvas, (UINTN)canvas_px * sizeof(UINT32));
+        dims[0] = cw;
+        dims[1] = ch;
+        if (out_frames != NULL) *out_frames = 0u;
+        if (out_delay != NULL) *out_delay = last_delay;
+        return 0;
+      }
     }
   }
   if (frames == 0u) return -1;
   memcpy(pixels, canvas, (UINTN)canvas_px * sizeof(UINT32));
   dims[0] = cw;
   dims[1] = ch;
+  if (out_frames != NULL) *out_frames = frames;
+  if (out_delay != NULL) *out_delay = last_delay;
+  return 0;
+}
+
+int imgview_gif_decode(const UINT8 *file, UINT32 len, UINT32 *pixels,
+                       UINT32 pixel_cap, UINT32 dims[2]) {
+  return gif_decode_core(file, len, 0xFFFFFFFFu, pixels, pixel_cap, dims,
+                         NULL, NULL);
+}
+
+int imgview_gif_decode_at(const UINT8 *file, UINT32 len, UINT32 frame,
+                          UINT32 *pixels, UINT32 pixel_cap, UINT32 dims[2],
+                          UINT32 *delay_ms) {
+  return gif_decode_core(file, len, frame, pixels, pixel_cap, dims, NULL,
+                         delay_ms);
+}
+
+/* Structure-only pass: count frames and read the first frame's delay without
+ * running LZW, so the playback UI can set up transport controls cheaply. */
+static int imgview_gif_info(const UINT8 *file, UINT32 len, UINT32 *frames,
+                            UINT32 *delay_ms, UINT32 *width, UINT32 *height) {
+  UINT32 sw, sh, packed, pos, gct_n = 0u, n = 0u;
+  UINT32 first_delay = 100u;
+  int pending_delay = 0;
+
+  if (file == NULL || len < 13u) return -1;
+  sw = (UINT32)file[6] | ((UINT32)file[7] << 8);
+  sh = (UINT32)file[8] | ((UINT32)file[9] << 8);
+  packed = file[10];
+  if (sw == 0u || sh == 0u || sw > GIF_MAX_SIDE || sh > GIF_MAX_SIDE) return -1;
+  pos = 13u;
+  if (packed & 0x80u) {
+    gct_n = 1u << ((packed & 7u) + 1u);
+    if (gct_n * 3u > len - pos) return -1;
+    pos += gct_n * 3u;
+  }
+  while (pos < len) {
+    UINT8 tag = file[pos++];
+    if (tag == 0x3Bu) break;
+    if (tag == 0x00u) continue;
+    if (tag == 0x21u) {
+      UINT8 label;
+      if (pos >= len) return -1;
+      label = file[pos++];
+      if (label == 0xF9u) {
+        UINT32 b;
+        if (pos >= len) return -1;
+        b = file[pos++];
+        if (b > len - pos) return -1;
+        if (b == 4u) {
+          UINT32 d = (UINT32)file[pos + 1u] |
+                     ((UINT32)file[pos + 2u] << 8);
+          pending_delay = (int)d;
+        }
+        pos += b;
+        pos = gif_skip_blocks(file, len, pos);
+      } else {
+        pos = gif_skip_blocks(file, len, pos);
+      }
+      if (pos >= len) return -1;
+      continue;
+    }
+    if (tag != 0x2Cu) return -1;
+    if (len - pos < 10u) return -1;
+    {
+      UINT32 ipacked = file[pos + 8u];
+      pos += 9u;
+      if (ipacked & 0x80u) {
+        UINT32 cn = 1u << ((ipacked & 7u) + 1u);
+        if (cn * 3u > len - pos) return -1;
+        pos += cn * 3u;
+      }
+      pos++;
+      pos = gif_skip_blocks(file, len, pos);
+    }
+    if (n == 0u) {
+      first_delay = (UINT32)pending_delay * 10u;
+      if (first_delay == 0u) first_delay = 100u;
+    }
+    pending_delay = 0;
+    n++;
+    if (pos > len) return -1;
+  }
+  if (n == 0u) return -1;
+  if (frames != NULL) *frames = n;
+  if (delay_ms != NULL) *delay_ms = first_delay;
+  if (width != NULL) *width = sw;
+  if (height != NULL) *height = sh;
   return 0;
 }
