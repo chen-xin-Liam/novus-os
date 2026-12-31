@@ -161,7 +161,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 ### 3.4 图形、窗口与输入
 
 - 帧缓冲 HAL：最多 4 路 GOP 输出、EDID 首选时序、主屏 + 其余镜像；离屏合成 → 整帧呈现；光标合成覆盖层；VGA `0x3DA` 回扫探测 + 定时器兜底。
-- Unicode 全量点阵：114,397 字形、3.5 MB `nd_font_data.bin`、稀疏页索引；严格 UTF-8；`Ctrl+Shift+U` 码点直输；`Ctrl+Space` 拼音 IME（单音节、≤6 候选）；TTF 轮廓字体（仅 glyf）。
+- Unicode 全量点阵：114,397 字形、3.5 MB `nd_font_data.bin`、稀疏页索引；严格 UTF-8；`Ctrl+Shift+U` 码点直输；`Ctrl+Space` 拼音 IME（多音节短语、235 词、分页候选）；TTF 轮廓字体（仅 glyf）。
 - 主题令牌（浅色/深色/跟随时间）、中英双语即时切换与持久化、壁纸包 `NWPK` v1（当前实际使用渐变回退）。
 - nvgui 固定池 192 控件；WM 协议 2.0（surface redirection / Mini-DWM），10 窗、120 图元/160 文字、帧尾 `INVALIDATE` 提交；事件路由与前台权重。
 

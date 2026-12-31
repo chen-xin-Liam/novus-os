@@ -216,16 +216,25 @@ pub extern "C" fn _start() -> ! {
                             }
                             wm::KEY_BACK => {
                                 if filter_n > 0 {
-                                    filter_n -= 1;
+                                    let mut i = filter_n - 1;
+                                    while i > 0 && filter[i] & 0xC0 == 0x80 {
+                                        i -= 1;
+                                    }
+                                    filter_n = i;
                                     build_view(&log, sev, &filter[..filter_n], &mut view);
                                 }
                                 redraw = true;
                             }
-                            c @ 0x20..=0x7E => {
-                                if filter_n + 1 < filter.len() {
-                                    filter[filter_n] = c as u8;
-                                    filter_n += 1;
-                                    build_view(&log, sev, &filter[..filter_n], &mut view);
+                            c if (0x20..=0x10FFFF).contains(&c) && c != 0x7F => {
+                                if let Some(ch) = core::char::from_u32(c) {
+                                    let mut enc = [0u8; 4];
+                                    let bytes = ch.encode_utf8(&mut enc).as_bytes();
+                                    if filter_n + bytes.len() < filter.len() {
+                                        filter[filter_n..filter_n + bytes.len()]
+                                            .copy_from_slice(bytes);
+                                        filter_n += bytes.len();
+                                        build_view(&log, sev, &filter[..filter_n], &mut view);
+                                    }
                                 }
                                 redraw = true;
                             }

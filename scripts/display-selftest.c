@@ -361,6 +361,119 @@ static void check_textbox_enter_action(nd_surface_t *s) {
   ng_shutdown();
 }
 
+/* ---- IME: multi-syllable phrases, paging and Unicode commit ------------- */
+
+static void ime_clear_box(char *text, size_t cap, ng_widget_t *edit) {
+  memset(text, 0, cap);
+  edit->u.edit.len = 0;
+  edit->u.edit.cursor = 0;
+  nd_ime_cancel();
+}
+
+static void ime_tap(UINT32 key) {
+  nd_event_t ev;
+
+  memset(&ev, 0, sizeof(ev));
+  ev.type = ND_EV_KEY;
+  ev.key = key;
+  ng_dispatch(&ev);
+}
+
+static void ime_type(const char *s) {
+  while (*s != '\0') {
+    ime_tap((UINT32)(unsigned char)*s);
+    s++;
+  }
+}
+
+static void check_ime_chinese(nd_surface_t *s) {
+  char        text[64] = "";
+  ng_ctx_t   *ctx = ng_init(s);
+  ng_widget_t *edit;
+
+  REQUIRE(ctx != NULL);
+  edit = ng_textbox(ng_create(ctx->root, NG_TEXTBOX, 20, 20, 400, 34),
+                    text, sizeof(text), 0);
+  ng_layout();
+  ng_focus_set(edit);
+  nd_ime_init();
+
+  /* Multi-syllable phrase hit: "nihao" -> 你好, committed as one word. */
+  ime_type("nihao");
+  REQUIRE(nd_ime_active());
+  ime_tap(' ');
+  REQUIRE(!nd_ime_active());
+  REQUIRE(strcmp(text, "\xE4\xBD\xA0\xE5\xA5\xBD") == 0); /* 你好 */
+
+  /* A letter that cannot extend any segmentation is refused without
+   * corrupting the buffer: "nihx" stays "nih", then "ao" completes 你好. */
+  ime_clear_box(text, sizeof(text), edit);
+  ime_type("nihxao");
+  REQUIRE(nd_ime_active());
+  ime_tap(' ');
+  REQUIRE(strcmp(text, "\xE4\xBD\xA0\xE5\xA5\xBD") == 0);
+
+  /* Phrase-table entries win over character-by-character fallback. */
+  ime_clear_box(text, sizeof(text), edit);
+  ime_type("zhongguo");
+  ime_tap(' ');
+  REQUIRE(strcmp(text, "\xE4\xB8\xAD\xE5\x9B\xBD") == 0); /* 中国 */
+
+  ime_clear_box(text, sizeof(text), edit);
+  ime_type("shijie");
+  ime_tap(' ');
+  REQUIRE(strcmp(text, "\xE4\xB8\x96\xE7\x95\x8C") == 0); /* 世界 */
+
+  /* Three-syllable input with no phrase entry uses the deterministic
+   * top-character fallback: wo+ai+ni -> 我爱你. */
+  ime_clear_box(text, sizeof(text), edit);
+  ime_type("woaini");
+  ime_tap(' ');
+  REQUIRE(strcmp(text, "\xE6\x88\x91\xE7\x88\xB1\xE4\xBD\xA0") == 0); /* 我爱你 */
+
+  /* "xian" has 1 phrase (西安) + 6 single chars = 7 candidates: page 1
+   * shows 西安..现, page 2 holds 县. PgDn/PgUp and digit selection work
+   * across pages. */
+  ime_clear_box(text, sizeof(text), edit);
+  ime_type("xian");
+  ime_tap(ND_KEY_PGDN);
+  ime_tap('1');
+  REQUIRE(strcmp(text, "\xE5\x8E\xBF") == 0); /* 县 */
+
+  ime_clear_box(text, sizeof(text), edit);
+  ime_type("xian");
+  ime_tap(ND_KEY_PGDN);
+  ime_tap(ND_KEY_PGUP);
+  ime_tap(' ');
+  REQUIRE(strcmp(text, "\xE8\xA5\xBF\xE5\xAE\x89") == 0); /* 西安 */
+
+  /* Left/right selection walks the candidate list; the selected entry is
+   * what space commits. ni = 你 呢 ..., so Right picks 呢. */
+  ime_clear_box(text, sizeof(text), edit);
+  ime_type("ni");
+  ime_tap(ND_KEY_RIGHT);
+  ime_tap(' ');
+  REQUIRE(strcmp(text, "\xE5\x91\xA2") == 0); /* 呢 */
+
+  /* Esc drops the composition and leaves the keyboard to the text box. */
+  ime_clear_box(text, sizeof(text), edit);
+  ime_type("ni");
+  ime_tap(ND_KEY_ESC);
+  REQUIRE(!nd_ime_active());
+  ime_tap(' ');
+  REQUIRE(strcmp(text, " ") == 0);
+
+  /* Latin mode passes letters straight through and starts no composition. */
+  ime_clear_box(text, sizeof(text), edit);
+  nd_ime_set_en(1);
+  ime_tap('a');
+  REQUIRE(!nd_ime_active());
+  REQUIRE(strcmp(text, "a") == 0);
+  nd_ime_set_en(0);
+
+  ng_shutdown();
+}
+
 /* The middle button is not the left button.
  *
  * Every press used to land in the left-button path: the widget under the
@@ -805,6 +918,7 @@ int main(int argc, char **argv) {
   check_placeholder_bounds(&surface);
   check_multibyte_insert(&surface);
   check_textbox_enter_action(&surface);
+  check_ime_chinese(&surface);
   check_middle_button_inert(&surface);
   check_tile_disabled_ink(&surface);
   check_repaints(&surface);
