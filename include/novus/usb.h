@@ -117,6 +117,12 @@ int usb_find_hid_iface(const UINT8 *cfg, UINT32 len, UINT8 want_protocol,
  * its root ports. Never fatal; returns the number of disks registered.
  * The other entry points are called from the shared USB poll / device
  * manager paths in usb.c. */
+int   ehci_init(void);
+void  ehci_hid_poll(void);
+int   ehci_kbd_set_leds(hid_kbd_led_t *led);
+UINTN ehci_device_count(void);
+int   ehci_device_info(UINTN index, usb_info_t *out);
+
 int   uhci_init(void);
 void  uhci_hid_poll(void);
 int   uhci_kbd_set_leds(hid_kbd_led_t *led);
