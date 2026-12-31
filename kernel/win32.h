@@ -32,8 +32,10 @@
  *
  *   0x50000000  PE image (relocated from its preferred base)
  *   0x42000000  TEB: two pages, installed as MSR_FS_BASE on every switch
- *   0x60000000  two pages of API thunks
- *   0x60002000  module TLS data (per-process, copied from the PE template)
+ *   0x60000000  8 pages of API thunks (682 slots)
+ *   0x60008000  user-mode dispatch stub page
+ *   0x6000C000  CRT data symbols (msvcrt _commode/_fmode/__initenv)
+ *   0x60010000  module TLS data (per-process, copied from the PE template)
  *   0x70000000  command line / image name
  *   0x90000000  return trampoline: ExitProcess(RAX)
  *   0xA0000000  user stack top (64 KiB below it)
@@ -41,11 +43,21 @@
 #define WIN32_IMAGE_BASE  0x0000000050000000ULL
 #define WIN32_TEB_VA      0x0000000042000000ULL
 #define WIN32_THUNK_VA    0x0000000060000000ULL
-#define WIN32_TLS_DATA_VA 0x0000000060002000ULL
+#define WIN32_THUNK_PAGES 8u
+#define WIN32_TLS_DATA_VA 0x0000000060010000ULL
 #define WIN32_ARGV_VA     0x0000000070000000ULL
 #define WIN32_TRAMPOLINE  0x0000000090000000ULL
 #define WIN32_STACK_TOP   0x00000000A0000000ULL
 #define WIN32_STACK_MIN   0x0000000000010000ULL
+#define WIN32_DATA_VA     0x000000006000C000ULL
+#define WIN32_DATA_COMMODE_OFF 0x00u
+#define WIN32_DATA_FMODE_OFF   0x04u
+#define WIN32_DATA_INITENV_OFF 0x08u
+#define WIN32_DATA_ARGC_OFF    0x10u
+#define WIN32_DATA_ARGV_OFF    0x18u
+#define WIN32_DATA_ERRNO_OFF   0x20u
+#define WIN32_DATA_RAND_OFF    0x24u
+#define WIN32_DATA_CLOCK_OFF   0x28u
 
 /* Parked Sleep() waits here; nothing ever sends to it, so only the tick
  * deadline can wake the task. */
@@ -57,7 +69,7 @@
 /* ExitProcess .. GetTextMetricsA, indexed by id. Every id now has exactly one
  * row: GetLocalTime stopped aliasing GetSystemTime when the kernel grew a
  * time zone, so this counts ids and rows at once. */
-#define WIN32_API_COUNT 144u
+#define WIN32_API_COUNT 300u
 
 /* TEB field offsets, as the x64 ABI defines them: the self pointer at 0x30,
  * ClientId at 0x40 with both ids pointer-wide, StackBase/StackLimit at
@@ -87,7 +99,7 @@
  *   0x000  stub code
  *   0xF00  table: 16 function pointers, indexed by HWND & 0xF
  */
-#define WIN32_GUI_STUB_VA  0x0000000060003000ULL
+#define WIN32_GUI_STUB_VA  0x0000000060008000ULL
 #define WIN32_GUI_TABLE_VA (WIN32_GUI_STUB_VA + 0xF00ULL)
 #define WIN32_GUI_SLOTS    16u
 
@@ -116,5 +128,31 @@ void win32_thunk_bytes(UINT32 api_id, UINT8 out[WIN32_THUNK_LEN]);
  * the stub page instead, because only the program's own ring may call the
  * program's own function pointers. */
 UINT64 win32_api_entry(UINT32 api_id);
+
+/* 1 when `name` (case-insensitive, path stripped) names a DLL whose exports
+ * are provided by the built-in API table rather than a file on disk. API-set
+ * names (api-ms-win-*, ext-ms-win-*) resolve through the same table. */
+int win32_builtin_dll(const char *name);
+
+/* Resolve a Windows-style path (backslashes, drive letter, mixed case) to an
+ * existing canonical VFS path. Returns 0 and fills `resolved` plus the inode,
+ * or -1 when no such entry exists. */
+int win32_resolve_vfs_path(const char *path, char *resolved, UINT32 cap,
+                           UINT32 *ino_out);
+
+/* Fixed address of a CRT data import such as _commode, _fmode or __initenv,
+ * or 0 for an ordinary function import. */
+UINT64 win32_data_symbol(const char *dll, const char *name);
+
+/* On-disk PE32+ DLL loader for the Win32 layer. See kernel/pe.c. */
+struct task;
+UINT64 pe_dll_load(struct task *t, const char *path, const char *logical_name);
+UINT64 pe_dll_get_proc(struct task *t, UINT64 base, const char *name,
+                       UINT32 ordinal, int by_ordinal);
+int    pe_dll_release(struct task *t, UINT64 base);
+UINT64 pe_dll_get_module(struct task *t, const char *name);
+int    pe_dll_get_path(struct task *t, UINT64 base, char *out, UINT32 cap);
+void   pe_dll_owner_exit(UINT64 pid);
+int    pe_dll_is_module(UINT64 base);
 
 #endif /* NOVUS_WIN32_H */

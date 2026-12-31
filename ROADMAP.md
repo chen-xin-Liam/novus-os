@@ -126,7 +126,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | M6 | Novus-WM + IPC 协议 | [已完成] | 共享内存路径、强鉴权、协议文档升版到 2.0 |
 | M7 | cppcc C++98 子集 + NUC 后端 | [部分] | C++11 阶段 2/3、多 TU、通用 `./app.nuc` |
 | M8 | 内置系统应用 | [已完成] | 设置项不持久化（FS 只读约束） |
-| M9 | Win32 兼容层原型 + Win11 中文桌面 | [部分] | EXE 任意路径、32 位 PE32、DLL/TLS/SEH、完整沙箱 |
+| M9 | Win32 兼容层原型 + Win11 中文桌面 | [部分] | 32 位 PE32、16 位 COM/NE、SEH、多线程、完整 COM/浏览器/Office 兼容；第二十四块已接通磁盘 PE32+ DLL、延迟导入、默认 msvcrt CRT 与 300 API |
 | M10 | 全系统整合、镜像打包、Fluent 主题、图形安装向导 | [部分] | NTFS/ext4 安装、USB 集线器/UASP、安装后 ESP 载荷 |
 | M11 | 多语言、会话分流、I/O 阶段 1 | [部分] | USB 批量传输完善、多显示器独立桌面、原生显示驱动 |
 | M12 | 设备管理器 + 模态属性窗 + devtab | [已完成] | `power_state` 多数驱动为空、休眠阈值无用户入口 |
@@ -178,7 +178,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 - Nuomi：`apps/src/nuomi.rs` 是 `no_std` 无堆移植（256 KiB arena / 6 KiB 源码 / 约 500 层递归）；`third_party/nuomi_pl/` 是带 GC 的宿主 C 参考实现与 NUC 工具链。
 - cppcc：主机端 Rust C++ 子集编译器，NUC V1.0 / Win64 PE32+ / Linux ELF64 三后端；阶段 2（C++11 核心）进行中。
 - novusd：6 阶段交付（检测核心、Rust 平台层、CLI、隔离、更新、E2E）；设备内能力降级（文件事件/进程追踪/审计/沙盒/argv）。
-- Win32：PE32+ 映射到 `0x50000000`，DIR64 重定位、按名 IAT、32 B syscall thunk；首批 15 个 API + 后续 GUI/ws2_32 原型；注册表持久化。
+- Win32：PE32+ 主 EXE 与磁盘 PE32+ DLL 映射/重定位/导出解析（按名/序号/forwarder）、主 EXE 导入绑定磁盘 DLL 与延迟导入、300 条 API（GUI/控件/菜单/资源/ws2_32/Unicode/文件 W/CRT）、默认 MinGW msvcrt 启动可用；32 位/SEH/多线程/COM 完整兼容仍未做（`docs/M9 Win32 兼容层原型.md` 第 24 节）。
 
 ### 3.7 工具与验证
 
@@ -234,7 +234,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | G-F05 | 安装器只支持 NovusFS；NTFS/ext4 仅 ABI 占位；不支持 USB 集线器/UAS/热插拔/USB3 流；安装后 ESP 无 `ESP.IMG`（`图形安装向导...md:239-247`） | 目标磁盘选择受限 | P1 |
 | G-F06 | novusd 设备侧 5 项能力降级，缺内核文件事件/审计源/强制沙盒（`NOVUS_PORTING.md:32-51`） | 主动防护弱 | P1/P2 |
 | G-F07 | cppcc 阶段 2/3 未完：类/继承/虚表/模板/多 TU/constexpr/异常/RTTI/new/浮点/STL（`C++11 支持矩阵.md:35-45`） | C++ 生态受限 | P2 |
-| G-F08 | Win32：磁盘 EXE、PE32 32 位、16 位 COM/NE/LE、序号/延迟导入、真实 DLL、TLS、多线程、SEH 未实现（`M9 Win32 兼容层原型.md:32-45,620`） | 原型边界 | P2/P3 |
+| G-F08 | Win32：32 位 PE32、16 位 COM/NE/LE、SEH、多线程、完整 COM/Office/Chromium/微信兼容未实现；磁盘 PE32+ DLL、延迟导入、默认 CRT 已接通部分（`M9 Win32 兼容层原型.md` 第 24 节） | 原型边界 | P2/P3 |
 | G-F09 | Nuomi 宿主实现缺 HTTP/进程（非 Windows）、ZIP、SHA-1、并发下载、GUI 窗口；宏/模块/异常未实现（`third_party/nuomi_pl/README.md:225-236`） | 语言生态受限 | P2/P3 |
 | G-F10 | MicroPython 仅 README 路线图，无源码/构建目标；Mochi 子模块缺失（`CONTRIBUTING.md:51,114,421`） | 规划未落地 | P3 |
 | G-F11 | C++98 STL/异常测试移植：122 个导入 API 仅约 20 个实现，85 个 `msvcrt.dll` 全缺（`C++98 测试程序移植说明.md:13-15`） | 兼容性非常有限 | P3 |
@@ -345,7 +345,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | P4-02 | cppcc 阶段 3 | G-F07 | 异常/RTTI、`new/delete`、浮点、最小 STL 兼容头与运行时；Win64 CRT 与 glibc PLT 完整支持 | P4-01 |
 | P4-03 | NUC dump/调试工具 | `cppcc 构建与端到端验证.md:17` | `nucdump` 可对任意 NUC Dump 头/段/符号/重定位；纳入 cppcc 测试 | P1-01 |
 | P4-04 | Nuomi 宿主能力补齐 | G-F09 | HTTP/进程/ZIP/SHA-1/并发下载/GUI 窗口；宏/模块/异常处理；注意自研边界 | P2-04 |
-| P4-05 | Win32 兼容层扩展 | G-F08 | 磁盘 EXE 任意路径、PE32 32 位执行器、真实 DLL 映射、TLS/SEH、更多 API；每批 API 同步 thunk/白名单/注册表布局 | P2-04 |
+| P4-05 | Win32 兼容层扩展 | G-F08 | 已完成磁盘 PE32+ DLL 映射、导出表/forwarder、延迟导入、Unicode/文件 W API 与默认 msvcrt CRT（300 API）；余项：PE32 32 位执行器、SEH、多线程、完整 COM/GUI 兼容；每批 API 同步 thunk/白名单/注册表布局 | P2-04 |
 | P4-06 | C++98 移植兼容补齐 | G-F11 | 122 个导入 API 的实现优先级表；`msvcrt.dll` 85 个逐项落地或明确不支持；异常处理嵌套与 `catch` 类型匹配 | P4-01 |
 | P4-07 | MicroPython 运行时 | G-F10 | 先开 Issue 确定自研边界与 NUC 打包方式，再实现最小运行时 + GUI API | P1-05 |
 | P4-08 | Mochi 工具链 | G-F10 | 补 `user/mochi` 子模块或正式移除配置；规范与实现二选一对齐 | — |

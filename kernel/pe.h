@@ -28,6 +28,10 @@
  * own code instead of a generic format error. */
 #define PE_E32      -8
 
+/* On-disk DLL arena inside the Win32 task address space. */
+#define PE_DLL_ARENA_BASE  0x0000000030000000ULL
+#define PE_DLL_ARENA_END   0x0000000040000000ULL
+
 /* What an image is, independent of whether this layer can run it. The probe
  * reads the DOS/NT headers only, so it answers for PE32, PE32+, x86, x86-64
  * and ARM64 alike - which is what a "will this run here" report needs. */
@@ -57,6 +61,11 @@ int pe_describe(const UINT8 *img, UINT32 size, char *out, UINT32 cap);
 /* Validate `img` and start it as a Win32 compatibility process. Returns 0
  * on success, or one of the PE_E* codes. */
 int pe_load(const char *name, const UINT8 *img, UINT32 size);
+
+/* Load an executable file from the VFS. Probes the machine/magic first:
+ * PE32+ images go through pe_load(), PE32/i386 images through the WOW32
+ * loader, anything else is refused with the probe's error code. */
+int pe_exec_path(const char *name, const char *path);
 
 /* Feed two malformed images through the validator. Returns 0 when both are
  * refused. */
