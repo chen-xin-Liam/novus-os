@@ -45,6 +45,41 @@ pub fn parse(v: &[u8]) -> Option<u32> {
     crate::html_color::rgb(v)
 }
 
+/// `background:` 简写里找颜色：`#fff url(x.png) no-repeat`、`transparent
+/// linear-gradient(...)` 这类值整串不是颜色，但第一个顶层记号往往就是。
+/// 只扫描括号外的记号，渐变/图片函数里的颜色不会冒充纯色底。
+pub fn parse_shorthand(v: &[u8]) -> Option<u32> {
+    let v = trim(v);
+    if let Some(c) = parse(v) {
+        return Some(c);
+    }
+    let mut i = 0usize;
+    while i < v.len() {
+        while i < v.len() && (v[i].is_ascii_whitespace() || v[i] == b',') {
+            i += 1;
+        }
+        let start = i;
+        let mut depth = 0i32;
+        while i < v.len() {
+            let c = v[i];
+            if c == b'(' {
+                depth += 1;
+            } else if c == b')' && depth > 0 {
+                depth -= 1;
+            } else if depth == 0 && (c.is_ascii_whitespace() || c == b',') {
+                break;
+            }
+            i += 1;
+        }
+        if i > start {
+            if let Some(c) = parse(&v[start..i]) {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
 pub fn eq_ci(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len()
         && a.iter()
