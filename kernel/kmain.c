@@ -1025,7 +1025,13 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * serial port gives us, so every coarse phase leaves one line: when a
    * boot stops, the last beacon names the call it stopped in instead of
    * leaving it to be guessed from the surrounding driver chatter. */
+#if CONFIG_NOVUS_DISPLAY
   klog_emit(KLOG_INFO, "[BOOT] display bound");
+#else
+  /* The server edition has no display stack at all: say what actually
+   * happened, so the log does not claim a screen it never touched. */
+  klog_emit(KLOG_INFO, "[BOOT] display: none (server edition, serial console only)");
+#endif
 
   power_init(mmap_addr, map_size, desc_size);
   kbm(7u, 0xFFu, 0x8Cu, 0x00u); /* orange: power init done */
@@ -1650,6 +1656,36 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   }
 #endif
 
+
+#if CONFIG_NOVUS_SERVER
+  /* Server edition: no graphics stack is compiled into this image at all.
+   * The console is the serial line: con_init(0) leaves the framebuffer
+   * unbound, so SYS_CONSOLE reads fall back to the UART and writes are
+   * mirrored there. nsh then runs in its console mode, since no WM port
+   * exists to open a window on. */
+  {
+    usb_hub_probe_all();
+    novus_timeline("usb hub done");
+    usblog_retry();
+    (void)net_init();
+    net_ntp_init();
+    devtab_refresh();
+    sysinfo_init();
+    con_init(0);
+    session_init();
+    novus_timeline("session init");
+    klog_emit(KLOG_INFO, "[BOOT] server edition: serial console ready");
+    g_console_session = 1;
+    boot_deferred();
+    {
+      int rc = apps_launch_name("nsh");
+
+      kputs("[BOOT] server: nsh launch rc=");
+      kputs_hex((UINT64)(UINT32)rc);
+      kputs("\n");
+    }
+  }
+#endif
 
 #if CONFIG_NOVUS_FILEIO_SELFTEST && CONFIG_NOVUS_APPS
   if (session_live() && apps_launch_name("nsh") < 0)

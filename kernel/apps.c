@@ -31,25 +31,51 @@ typedef struct {
 
 #if CONFIG_NOVUS_APPS
 static const app_t g_apps[] = {
+#ifdef NOVUS_APP_fileman
     {"fileman", k_app_fileman, &k_app_fileman_len},
+#endif
+#ifdef NOVUS_APP_taskman
     {"taskman", k_app_taskman, &k_app_taskman_len},
+#endif
+#ifdef NOVUS_APP_settings
     {"settings", k_app_settings, &k_app_settings_len},
+#endif
+#ifdef NOVUS_APP_netman
     {"netman", k_app_netman, &k_app_netman_len},
+#endif
+#ifdef NOVUS_APP_session
     {"session", k_app_session, &k_app_session_len},
+#endif
+#ifdef NOVUS_APP_setup
     {"setup", k_app_setup, &k_app_setup_len},
+#endif
+#ifdef NOVUS_APP_nsh
     {"nsh", k_app_nsh, &k_app_nsh_len},
+#endif
+#ifdef NOVUS_APP_devmgmt
     {"devmgmt", k_app_devmgmt, &k_app_devmgmt_len},
-#if CONFIG_NOVUS_NOVUSD
+#endif
+#if defined(NOVUS_APP_novusd) && CONFIG_NOVUS_NOVUSD
     {"novusd", k_app_novusd, &k_app_novusd_len},
 #endif
+#ifdef NOVUS_APP_dwm
     {"dwm", k_app_dwm, &k_app_dwm_len},
+#endif
     /* 图形应用最小示例：docs/应用图形化开发指南.md 的配套程序。
      * 追加在表尾，前面的索引不动 —— /apps 的顺序和 spawn 的 ID 都吃索引。 */
+#ifdef NOVUS_APP_hello
     {"hello", k_app_hello, &k_app_hello_len},
+#endif
+#ifdef NOVUS_APP_imgview
     {"imgview", k_app_imgview, &k_app_imgview_len},
+#endif
     /* 首次开机引导：持久盘上没有账户时由 kmain 拉起。 */
+#ifdef NOVUS_APP_oobe
     {"oobe", k_app_oobe, &k_app_oobe_len},
+#endif
+#ifdef NOVUS_APP_browser
     {"browser", k_app_browser, &k_app_browser_len},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
@@ -223,6 +249,7 @@ const UINT8 *apps_data(UINT32 i) { (void)i; return 0; }
 int apps_find(const char *name) { (void)name; return -1; }
 int apps_launch(UINT32 i) { (void)i; return -1; }
 int apps_launch_service(const char *name) { (void)name; return -1; }
+int apps_launch_name(const char *name) { (void)name; return -1; }
 
 #endif /* CONFIG_NOVUS_APPS */
 
