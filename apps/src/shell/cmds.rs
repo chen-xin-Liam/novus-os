@@ -18266,6 +18266,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("kill", super::applets::cmd_kill),
     ("reboot", super::applets::cmd_reboot),
     ("poweroff", super::applets::cmd_poweroff),
+    ("shutdown", super::applets::cmd_shutdown),
     ("yes", super::applets::cmd_yes),
     ("test", super::applets::cmd_test),
     ("[", super::applets::cmd_test),
