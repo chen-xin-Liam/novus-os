@@ -1103,6 +1103,10 @@ void nd_demo_idle(void) {
   /* The search box writes into its own buffer; nothing else runs when it
    * changes, so the card reads it here, once per tick. */
   menu_search_apply();
+  /* Advance the widget state animations one tick (hover fade, press).
+   * This runs at the shell's 100 Hz tick, which is what NG_ANIM_*_TICKS
+   * are counted in; changed widgets add their own damage. */
+  (void)ng_tick();
 }
 
 static void overlays_close(void) {
@@ -2576,6 +2580,7 @@ void nd_demo_tick(void) {
       nd_input_trace();
     }
   }
+  (void)ng_tick();
   nd_damage_reset(&dmg);
   nd_demo_take_damage_region(&dmg);
   if (nd_cursor_take_damage(&cd)) {
