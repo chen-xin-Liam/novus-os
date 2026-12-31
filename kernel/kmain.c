@@ -683,6 +683,63 @@ static void storage_mount_ahci_novusfs(void) {
  * must never wait for a disk. It has to run before any real-disk probe, and
  * it has to survive firmware placing the reserved pages above the direct-map
  * window (mm_map_phys maps them on demand). */
+/* ---- 5-10 (完成度总表): tmpfs -------------------------------------------
+ *
+ * A memory-backed /tmp mount built entirely from pieces the system already
+ * trusts: kmalloc'd pages become a memory-image block device
+ * (blkdev_memimg_init_va), the image is formatted as a fresh NovusFS
+ * volume and mounted at /tmp through the normal mount table. No new file
+ * system back end, no second implementation to keep in sync — tmpfs is
+ * the same NovusFS the live root uses, with a RAM device instead of a
+ * disk.
+ *
+ * The round-trip probe (write /tmp/.probe, read back, compare) is the
+ * evidence the completion table asks for: it exercises the mount table
+ * dispatch, the NovusFS block layer over RAM pages, and the commit path
+ * in one go. Apps clean their scratch files from here (cleandisk scans
+ * /tmp), so the mount doubles as the missing scratch namespace. */
+static novusfs_fs_t g_tmpfs;
+static vfs_fs_t     g_tmpfs_view;
+
+static void ktmpfs_mount(void) {
+  UINT64    bytes = 4u << 20; /* 4 MiB: enough scratch, cheap pages */
+  void     *va;
+  blkdev_t *dev;
+  UINT8     probe[8];
+  UINT8     back[8];
+
+  va = kmalloc(bytes);
+  if (va == NULL) {
+    klog_emit(KLOG_WARN, "[TMPFS] stage alloc: kmalloc failed, /tmp absent");
+    return;
+  }
+  memset(va, 0, bytes);
+  dev = blkdev_memimg_init_va("tmpimg", va, bytes);
+  if (dev == NULL) {
+    klog_emit(KLOG_WARN, "[TMPFS] stage dev: blkdev_memimg_init_va failed");
+    return;
+  }
+  /* novusfs_format() leaves the volume mounted (super_read refuses a
+   * still-mounted session), so there is no separate mount call here. */
+  if (novusfs_format(&g_tmpfs, dev) != 0) {
+    klog_emit(KLOG_WARN, "[TMPFS] stage format: novusfs_format failed");
+    return;
+  }
+  vfs_novusfs_init(&g_tmpfs_view, &g_tmpfs);
+  if (vfs_mount_add("/tmp", &g_tmpfs_view, "tmpimg", "novusfs", 0) != 0) {
+    klog_emit(KLOG_WARN, "[TMPFS] stage table: vfs_mount_add(/tmp) failed");
+    return;
+  }
+  memcpy(probe, "TMPFS01", 8);
+  if (vfs_write_file(&g_tmpfs_view, "/.probe", probe, sizeof(probe)) == 0 &&
+      vfs_read_file(&g_tmpfs_view, "/.probe", back, sizeof(back)) == 0 &&
+      memcmp(probe, back, sizeof(probe)) == 0) {
+    klog_emit(KLOG_INFO, "[TMPFS] /tmp mounted: 4 MiB RAM-backed novusfs, round-trip PASS");
+  } else {
+    klog_emit(KLOG_WARN, "[TMPFS] mounted but round-trip failed");
+  }
+}
+
 static int adopt_live_root(void) {
   shared_mem_t *shm = shared_mem_get();
   UINT64        base;
@@ -1316,6 +1373,8 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * This runs before lang_init / win32_init / session_init, so every
    * consumer of a canonical path sees the finished VFS. */
   (void)mountcfg_apply();
+  /* 5-10: the RAM-backed /tmp scratch mount, before any app can run. */
+  ktmpfs_mount();
   /* System applications live in the tree as NUC files: publish them once
    * the root volume is mounted, before anything tries to start one. A
    * volume that refuses the write is not fatal - the embedded images stay
