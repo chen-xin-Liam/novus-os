@@ -45,6 +45,57 @@ path = "src/bin/dwm.rs"
 name = "hello"
 path = "src/bin/hello.rs"
 [[bin]]
+name = "calc"
+path = "src/bin/calc.rs"
+[[bin]]
+name = "notepad"
+path = "src/bin/notepad.rs"
+[[bin]]
+name = "paint"
+path = "src/bin/paint.rs"
+[[bin]]
+name = "charmap"
+path = "src/bin/charmap.rs"
+[[bin]]
+name = "fontview"
+path = "src/bin/fontview.rs"
+[[bin]]
+name = "clock"
+path = "src/bin/clock.rs"
+[[bin]]
+name = "perfmon"
+path = "src/bin/perfmon.rs"
+[[bin]]
+name = "eventvwr"
+path = "src/bin/eventvwr.rs"
+[[bin]]
+name = "resmon"
+path = "src/bin/resmon.rs"
+[[bin]]
+name = "services"
+path = "src/bin/services.rs"
+[[bin]]
+name = "regedit"
+path = "src/bin/regedit.rs"
+[[bin]]
+name = "diskmgmt"
+path = "src/bin/diskmgmt.rs"
+[[bin]]
+name = "cleandisk"
+path = "src/bin/cleandisk.rs"
+[[bin]]
+name = "cmd"
+path = "src/bin/cmd.rs"
+[[bin]]
+name = "control"
+path = "src/bin/control.rs"
+[[bin]]
+name = "winver"
+path = "src/bin/winver.rs"
+[[bin]]
+name = "taskbar"
+path = "src/bin/taskbar.rs"
+[[bin]]
 name = "imgview"
 path = "src/bin/imgview.rs"
 

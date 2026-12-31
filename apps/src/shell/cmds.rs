@@ -405,6 +405,10 @@ fn source_leaf(src: &[u8]) -> &[u8] {
 const KNOWN_APPS: &[&str] = &[
     "fileman", "taskman", "settings", "netman", "session", "setup", "nsh", "devmgmt", "novusd",
     "dwm", "hello", "imgview", "oobe", "browser",
+    /* 应用套件：与 g_apps 表尾保持同步。 */
+    "calc", "notepad", "paint", "charmap", "fontview", "clock", "perfmon", "eventvwr",
+    "resmon", "services", "regedit", "diskmgmt", "cleandisk", "cmd", "control", "winver",
+    "taskbar",
 ];
 
 /// Where the kernel seeds those applications (`kernel/sysapps.h`): one NUC

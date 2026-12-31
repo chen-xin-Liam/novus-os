@@ -194,6 +194,8 @@ SRC := arch/x86_64/boot/main.c \
     kernel/session.c \
     kernel/con.c \
     kernel/gfxstub.c \
+    kernel/sync.c \
+    kernel/pci_msi.c \
     kernel/boot_menu.c \
     kernel/sched.c \
        kernel/clock.c \
@@ -695,7 +697,7 @@ $(RUST_LIB): $(RUST_DEPS)
 APPS_DIR    := apps
 APPS_TARGET := $(CURDIR)/build/rust-apps
 APPS_STAMP  := build/apps.stamp
-APPS_NAMES  := fileman taskman settings netman session setup nsh devmgmt novusd dwm hello imgview nuspython oobe browser
+APPS_NAMES  := fileman taskman settings netman session setup nsh devmgmt novusd dwm hello calc notepad paint charmap fontview clock perfmon eventvwr resmon services regedit diskmgmt cleandisk cmd control winver taskbar imgview nuspython oobe browser
 APPS_NAMES  := $(if $(filter 1,$(ENABLE_apps)),$(filter-out $(if $(filter 0,$(ENABLE_novusd)),novusd),$(APPS_NAMES)))
 # The server edition ships the text shell only: no GUI applications.
 ifeq ($(SERVER),1)
