@@ -177,7 +177,7 @@ L430 是当前在跟的一台真机目标，且是**独显版**：HM76/QM77、�
 
 | 部件 | 现状 | 依据 / 说明 |
 |---|---|---|
-| 引导 | 可用 | 仅 UEFI（`Makefile` 产出 PE32+ `NOVUS.EFI`，El Torito no-emulation）；需要在 BIOS 关掉 CSM/Legacy 才能启动 |
+| 引导 | 可用 | 仅 UEFI（`Makefile` 产出 PE32+ `NOVUS.EFI`，El Torito no-emulation）；需要在 UEFI 固件设置中关闭 CSM/Legacy 才能启动 |
 | 显示 | 可用（软件绘制） | 面板挂在核显上，GOP 帧缓冲直接沿用；HD 4000（`0166`，gen7）与 HD 3000（`0102/0116/0126`，gen6）已进识别表；ring/GGTT 只对 Gen8/Gen9 开门，不会向这两代提交命令流 |
 | 独显 NVS 5400M | 仅识别，不驱动 | `gpu.c` 命名表加了 `10de:0def`；没有 NVIDIA 驱动，也不会去写它的 BAR/命令流。Optimus 机器上扫描输出在核显，选中的是核显，dGPU 只出现在设备列表里；它常驻供电带来的耗电/发热没有 ACPI `_DSM`/PR3 处理 |
 | 硬盘 | 可用 | HM76/QM77 走 AHCI（`kernel/ahci.c`）；NCQ、多 command slot、IRQ 完成未实现，顺序轮询 |

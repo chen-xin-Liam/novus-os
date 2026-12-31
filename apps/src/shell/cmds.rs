@@ -18100,6 +18100,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("help", cmd_help),
     ("man", cmd_man),
     ("dmesg", cmd_dmesg),
+    ("journalctl", cmd_dmesg),
     ("seektest", cmd_seektest),
     ("iotest", cmd_iotest),
     ("hwinfo", cmd_hwinfo),
