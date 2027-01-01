@@ -1791,6 +1791,44 @@ static void sys_netproto_call(trap_frame_t *f) {
   sys_netproto_call_body(f);
 }
 
+/* SYS_FTPD: control the built-in FTP server. op 0 start(port), 1 stop,
+ * 2 status (copies user_ftp_status_t to rdx when rcx is large enough). */
+static void sys_ftpd_call(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT64 op = f->rdi;
+  UINT16 port = (UINT16)f->rsi;
+
+  if (op == 0u) {
+    f->rax = (UINT64)(INT64)net_ftp_start(port);
+    return;
+  }
+  if (op == 1u) {
+    net_ftp_stop();
+    f->rax = 0u;
+    return;
+  }
+  if (op == 2u) {
+    user_ftp_status_t st;
+    if (t == NULL || f->rcx < sizeof(st) || f->rdx == 0u) {
+      f->rax = (UINT64)-1;
+      return;
+    }
+    st.active = (UINT32)net_ftp_active();
+    st.port = (UINT32)net_ftp_port();
+    st.data_connected = (UINT32)net_ftp_data_connected();
+    st.commands = net_ftp_commands();
+    st.files_sent = net_ftp_files_sent();
+    st.files_recv = net_ftp_files_recv();
+    if (user_copy(t->cr3, f->rdx, &st, sizeof(st), 1) != 0) {
+      f->rax = (UINT64)-1;
+      return;
+    }
+    f->rax = 0u;
+    return;
+  }
+  f->rax = (UINT64)-1;
+}
+
 /* Serial console for the no-graphics shell. op 0 writes a byte buffer to
  * COM1 (raw: the driver turns '\\n' into CRLF); op 1 drains the RX queue
  * into a buffer, non-blocking, and returns the byte count (0 when empty).
@@ -2258,6 +2296,7 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_NCGL, "ncgl", ncgl_sys_call},
     {SYS_SANDBOX, "sandbox", sys_sandbox},
     {SYS_NETPROTO, "netproto", sys_netproto_call},
+    {SYS_FTPD, "ftpd", sys_ftpd_call},
     {SYS_DMESG, "dmesg", sys_dmesg},
     {SYS_LSEEK, "lseek", sys_fs_lseek},
     {SYS_PS, "ps", sys_ps},

@@ -438,6 +438,9 @@ OPTIONAL_SHELL = (
     # Generic SYS_NETPROTO TCP/UDP request-reply exchange loop: handshake,
     # transmit, bounded receive, idle completion and invalid-request guards.
     "net-proto-selftest.sh",
+    # Built-in FTP server loopback test: banner/login, PASV, RETR, STOR,
+    # LIST, path commands, rename/delete and QUIT over the real server code.
+    "ftp-srv-selftest.sh",
     # IPv4 fragments: a datagram split by the path MTU is reassembled (in any
     # order, with the byte count as the completion test) instead of having its
     # tail dropped and its head handed up as a whole datagram whose transport

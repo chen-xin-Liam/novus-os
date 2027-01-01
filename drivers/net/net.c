@@ -525,6 +525,7 @@ static void net_dispatch_ip(UINT8 proto, const UINT8 *payload, UINT32 plen,
     break;
   case IP_TCP:
     net_tcp_input(payload, plen, src);
+    net_ftp_input(payload, plen, src);
     break;
   default:
     break;
@@ -932,6 +933,7 @@ void net_tick(void) {
   net_dhcp_tick();
   net_icmp_tick();
   net_tcp_tick();
+  net_ftp_tick();
   net_dns_tick();
   net_ntp_tick();
   net_ncsi_tick();

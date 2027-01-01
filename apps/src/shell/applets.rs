@@ -1730,6 +1730,69 @@ pub fn cmd_netreq(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut d
     2
 }
 
+pub fn cmd_ftpd(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc == 2 && (cmd.argv[1] == b"--help" || cmd.argv[1] == b"-h") {
+        super::cmds::help_print_topic(b"ftpd", out);
+        return 0;
+    }
+    let sub: &[u8] = if cmd.argc >= 2 { cmd.argv[1] } else { b"start" };
+    if sub == b"stop" {
+        let rc = sys::ftpd_stop();
+        if rc == 0 {
+            puts(out, "ftpd: stopped\n");
+            return 0;
+        }
+        puts(out, "ftpd: stop failed\n");
+        return 1;
+    }
+    if sub == b"status" {
+        let mut st = sys::FtpdStatus::default();
+        if sys::ftpd_status(&mut st) != 0 {
+            puts(out, "ftpd: status unavailable\n");
+            return 1;
+        }
+        if st.active == 0 {
+            puts(out, "ftpd: inactive\n");
+        } else {
+            puts(out, "ftpd: active port=");
+            put_dec(out, st.port as u64);
+            puts(out, " data=");
+            puts(out, if st.data_connected != 0 { "connected" } else { "idle" });
+            puts(out, " commands=");
+            put_dec(out, st.commands as u64);
+            puts(out, " sent=");
+            put_dec(out, st.files_sent as u64);
+            puts(out, " recv=");
+            put_dec(out, st.files_recv as u64);
+            puts(out, "\n");
+        }
+        return 0;
+    }
+    if sub == b"start" && (cmd.argc == 2 || cmd.argc == 3) {
+        let mut port: u16 = 21;
+        if cmd.argc == 3 {
+            match np_u16(cmd.argv[2]) {
+                Some(p) if p != 0 => port = p,
+                _ => {
+                    puts(out, "ftpd: invalid port\n");
+                    return 2;
+                }
+            }
+        }
+        let rc = sys::ftpd_start(port);
+        if rc == 0 {
+            puts(out, "ftpd: listening on port ");
+            put_dec(out, port as u64);
+            puts(out, " (anonymous, passive mode; kernel root filesystem)\n");
+            return 0;
+        }
+        puts(out, "ftpd: failed to start (check network link)\n");
+        return 1;
+    }
+    puts(out, "usage: ftpd [start [PORT]|stop|status]\n");
+    2
+}
+
 /// Shareable, allow-listed counters only. No logs, paths, task names,
 /// identity, adapter identifiers, addresses or environment variables.
 pub fn cmd_health(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {

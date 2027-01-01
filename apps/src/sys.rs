@@ -119,7 +119,7 @@ pub fn transport_call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
 pub fn is_transport(nr: u64) -> bool {
     matches!(nr, 1 | 2 | 4 | 5 | 6 | 7 | 27 | 38 | 40 |
                  44 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 59 |
-                 60 | 66 | 67 | 83 | 84 | 85)
+                 60 | 66 | 67 | 83 | 84 | 85 | 86)
 }
 
 /// One operation, by whichever path it travels on.
@@ -188,8 +188,39 @@ pub fn netproto(req: &NetprotoReq, out: &mut [u8]) -> i64 {
     )
 }
 
-pub fn write(bytes: &[u8]) -> i64 {
-    call(2, 1, bytes.as_ptr() as u64, bytes.len() as u64, 0)
+/* ---- built-in FTP server (SYS_FTPD) ---- */
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FtpdStatus {
+    pub active: u32,
+    pub port: u32,
+    pub data_connected: u32,
+    pub commands: u32,
+    pub files_sent: u32,
+    pub files_recv: u32,
+}
+
+const _: [(); 24] = [(); core::mem::size_of::<FtpdStatus>()];
+
+pub fn ftpd_start(port: u16) -> i64 {
+    call(86, 0, port as u64, 0, 0)
+}
+
+pub fn ftpd_stop() -> i64 {
+    call(86, 1, 0, 0, 0)
+}
+
+pub fn ftpd_status(status: &mut FtpdStatus) -> i64 {
+    call(
+        86,
+        2,
+        0,
+        status as *mut FtpdStatus as u64,
+        core::mem::size_of::<FtpdStatus>() as u64,
+    )
+}
+
+pub fn write(bytes: &[u8]) -> i64 {    call(2, 1, bytes.as_ptr() as u64, bytes.len() as u64, 0)
 }
 
 pub fn hwcap(buf: &mut [u8]) -> i64 {

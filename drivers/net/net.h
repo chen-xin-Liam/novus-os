@@ -131,14 +131,35 @@ const UINT8 *net_tcp_rx_data(void);
 int  net_tcp_send(const UINT8 *data, UINT32 len);
 void net_tcp_consume(UINT32 n);
 
+/* ---- built-in FTP server (passive mode, anonymous login) ---------------- */
+
+typedef struct {
+  UINT32 active;
+  UINT32 port;
+  UINT32 data_connected;
+  UINT32 commands;
+  UINT32 files_sent;
+  UINT32 files_recv;
+} user_ftp_status_t;
+
+int    net_ftp_start(UINT16 port);   /* 0 ok, -1 no active NIC */
+void   net_ftp_stop(void);
+int    net_ftp_active(void);
+UINT16 net_ftp_port(void);
+UINT32 net_ftp_commands(void);
+UINT32 net_ftp_files_sent(void);
+UINT32 net_ftp_files_recv(void);
+int    net_ftp_data_connected(void);
+void   net_ftp_input(const UINT8 *p, UINT32 len, UINT32 src);
+void   net_ftp_tick(void);
+
 /* ---- DNS: one A query over UDP ---------------------------------------- */
 
 /* Fixed local port for the single outstanding query; UDP replies are matched
  * on it in net_udp_input(). */
 #define NET_DNS_LOCAL_PORT 5353u
 
-void   net_dns_set_server(UINT32 ip);
-UINT32 net_dns_server(void);
+void   net_dns_set_server(UINT32 ip);UINT32 net_dns_server(void);
 /* 0 = query started, -1 = no link or no server configured. */
 int    net_dns_resolve(const char *name);
 /* Names that must not reach the resolver: an IPv4 literal (a fourth dot is the

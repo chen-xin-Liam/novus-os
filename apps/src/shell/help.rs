@@ -49,6 +49,7 @@ pub(super) const TOPICS: &[(&str, &str)] = &[
     ("ifconfig", "Usage: ifconfig\nDisplay the active adapter, IPv4 settings and packet counters.\n"),
     ("ping", "Usage: ping gateway\nCheck the configured IPv4 gateway. Only an ICMP reply counts as success.\n"),
     ("netreq", "Usage: netreq tcp|udp HOST PORT TEXT...\n       netreq http HOST PORT PATH\n       netreq whois DOMAIN\n       netreq ftp HOST USER PASS\n       netreq smtp HOST FROM TO SUBJECT BODY\n       netreq pop3 HOST USER PASS\n       netreq imap HOST USER PASS\n       netreq mqtt HOST TOPIC MESSAGE\n       netreq tftp HOST FILE\nGeneric TCP/UDP request tool with plaintext/binary protocol presets.\n"),
+    ("ftpd", "Usage: ftpd [start [PORT]|stop|status]\nBuilt-in FTP server serving the kernel root filesystem in passive mode.\nAnonymous login (user anonymous or ftp, any password). Supports PWD, CWD/CDUP,\nLIST/NLST, RETR/STOR, DELE, MKD/RMD, RNFR/RNTO, SIZE, PASV/EPSV and QUIT.\nRuns in the background on port 21 by default; set another port with start PORT.\nActive mode (PORT/EPRT) and TLS (AUTH TLS) are not supported.\n"),
     ("health", "Usage: health [--report]\nShow version, memory, IPC, disk and link status.\nAdd --report for build, displays and network counters without paths or addresses.\n"),
     ("reboot", "Usage: reboot\nRestart the system immediately. Save your work first.\n"),
     ("poweroff", "Usage: poweroff\nTurn the system off immediately. Save your work first.\n"),

@@ -436,3 +436,4 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | v1.3 | 2027-01-01 | ARM64 桌面版与服务器版 UEFI 应用：新增 `arch/arm64/port/` 共享平台/图形/命令层、`NOVUS-ARM64-DESKTOP.EFI`、`NOVUS-ARM64-SERVER.EFI` 及 smoke 镜像，配套 Desktop/Server ISO、CI 构建与 `arm64-port-selftest.sh` 宿主机回归；内核核心/Rust 应用仍未移植。 |
 | v1.5 | 2027-01-01 | 第 695 批：NovusDefender 变异病毒实时监控防护（内置变异家族指纹、启发式扩展、事件全路径扫描并自动隔离）、在线查杀（SHA-256/协议/Novus SYS_HTTPS）、内核 SYS_SANDBOX 强制沙盒（fork+execve、策略位拦截）。Windows make all 与 ABI/组件检查通过，Linux nd-tests 14/14 通过，QEMU 新 EFI 启动到桌面无异常；交互式 CLI 与真实 TLS 未实机联调。 |
 | v1.6 | 2027-01-01 | 第 696 批：通用网络协议传输层 SYS_NETPROTO=85（TCP/UDP 请求-响应）与 nsh netreq 多协议预设（HTTP/WHOIS/FTP/SMTP/POP3/IMAP/MQTT/TFTP），CAP_NET 与 DENY_NET 沙盒拦截；make all、check_svc_abi 17/17、net-proto-selftest 3/3 通过；无 QEMU/公网端到端联调。 |
+| v1.7 | 2027-01-01 | 第 697 批：内置 FTP 服务器（匿名、被动模式 PASV/EPSV、LIST/RETR/STOR/目录与重命名删除等），SYS_FTPD=86 与 shell tpd 后台启停/状态；回环 TCP 宿主机回归 35/35、make all 与 check_svc_abi 17/17 通过；未做 QEMU/公网 FTP 客户端端到端。 |
