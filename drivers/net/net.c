@@ -79,6 +79,24 @@ netdev_t *net_dev(int i) {
 
 netdev_t *net_active(void) { return g_active; }
 
+void net_io_stats(UINT64 *rx_bytes, UINT64 *tx_bytes) {
+  UINT32 i;
+  UINT32 n = (g_ndev > 0) ? (UINT32)g_ndev : 0u;
+  UINT64 rx = 0;
+  UINT64 tx = 0;
+
+  for (i = 0; i < n; i++) {
+    rx += g_devs[i].rx_bytes;
+    tx += g_devs[i].tx_bytes;
+  }
+  if (rx_bytes != (UINT64 *)0) {
+    *rx_bytes = rx;
+  }
+  if (tx_bytes != (UINT64 *)0) {
+    *tx_bytes = tx;
+  }
+}
+
 const net_cfg_t *net_cfg(void) { return &g_cfg; }
 
 UINT8 net_dhcp_state(void) { return g_dhcp_state; }
@@ -125,6 +143,7 @@ int net_send_frame(const UINT8 *frame, UINT32 len) {
     return -1;
   }
   g_active->tx_pkts++;
+  g_active->tx_bytes += len;
   return 0;
 }
 
@@ -918,6 +937,7 @@ void net_tick(void) {
     }
     if (len > ETH_HDR) {
       g_active->rx_pkts++;
+      g_active->rx_bytes += len;
       net_eth_input(g_rx, len);
     } else {
       g_active->rx_drop++;
@@ -1043,6 +1063,10 @@ void net_tick(void) {}
 int net_count(void) { return 0; }
 netdev_t *net_dev(int i) { (void)i; return 0; }
 netdev_t *net_active(void) { return 0; }
+void net_io_stats(UINT64 *r, UINT64 *t) {
+  if (r != (UINT64 *)0) *r = 0u;
+  if (t != (UINT64 *)0) *t = 0u;
+}
 const net_cfg_t *net_cfg(void) { static net_cfg_t c; return &c; }
 UINT8 net_dhcp_state(void) { return 0; }
 UINT32 net_dhcp_leased_ms(void) { return 0; }

@@ -51,6 +51,11 @@
 
 static blkdev_t *blkdev_table[BLKDEV_MAX_DEVICES];
 static UINTN     blkdev_used;
+/* Successful whole-disk transfers since boot, for the task manager. Only
+ * non-partition devices are counted so a read through a partition view is
+ * not counted twice (once for the view and once for the parent disk). */
+static UINT64    g_blk_read_bytes;
+static UINT64    g_blk_write_bytes;
 
 /* Device names are short static strings; a local compare keeps this
  * file independent of a general string library. */
@@ -173,7 +178,14 @@ int blkdev_read(blkdev_t *dev, UINT64 sector, UINTN count, void *buf) {
    * the middle of a read. */
   dev->last_active_tick = sched_ticks();
   dev->power = BLKDEV_POWER_ACTIVE;
-  return dev->read(dev->ctx, sector, count, buf);
+  {
+    int rc = dev->read(dev->ctx, sector, count, buf);
+
+    if (rc == 0 && (dev->flags & BLKDEV_FLAG_PARTITION) == 0) {
+      g_blk_read_bytes += (UINT64)count * BLKDEV_SECTOR_SIZE;
+    }
+    return rc;
+  }
 }
 
 int blkdev_write(blkdev_t *dev, UINT64 sector, UINTN count,
@@ -193,7 +205,14 @@ int blkdev_write(blkdev_t *dev, UINT64 sector, UINTN count,
   }
   dev->last_active_tick = sched_ticks();
   dev->power = BLKDEV_POWER_ACTIVE;
-  return dev->write(dev->ctx, sector, count, buf);
+  {
+    int rc = dev->write(dev->ctx, sector, count, buf);
+
+    if (rc == 0 && (dev->flags & BLKDEV_FLAG_PARTITION) == 0) {
+      g_blk_write_bytes += (UINT64)count * BLKDEV_SECTOR_SIZE;
+    }
+    return rc;
+  }
 }
 
 /* ---- automatic spin-down ---------------------------------------------- */
@@ -208,6 +227,15 @@ static UINT32 g_idle_seconds = BLKDEV_IDLE_SECONDS_DEFAULT;
 static UINT32 g_spin_fail_mask;
 
 void blkdev_set_idle_timeout(UINT32 seconds) { g_idle_seconds = seconds; }
+
+void blkdev_io_stats(UINT64 *read_bytes, UINT64 *write_bytes) {
+  if (read_bytes != NULL) {
+    *read_bytes = g_blk_read_bytes;
+  }
+  if (write_bytes != NULL) {
+    *write_bytes = g_blk_write_bytes;
+  }
+}
 
 UINT32 blkdev_idle_timeout(void) { return g_idle_seconds; }
 
