@@ -1,5 +1,6 @@
 /**
- * Novus OS - read-only FAT adapter for the VFS.
+ * Novus OS - FAT VFS adapter. The back end supports read-only media and full
+ * read-write operation; `view->readonly` reflects the device state.
  */
 #include "fat.h"
 
@@ -24,43 +25,34 @@ static int a_readdir(vfs_fs_t *fs, UINT32 dir, vfs_readdir_cb cb, void *arg) {
   return fat_readdir(ctx(fs), dir, cb, arg);
 }
 
-static int a_unlink(vfs_fs_t *fs, UINT32 dir, const char *name) {
-  (void)fs;
-  (void)dir;
-  (void)name;
-  return -1;
+static UINT32 a_creat(vfs_fs_t *fs, UINT32 dir, const char *name) {
+  return fat_creat(ctx(fs), dir, name);
 }
 
-static UINT32 a_none(vfs_fs_t *fs, UINT32 dir, const char *name) {
-  (void)fs;
-  (void)dir;
-  (void)name;
-  return 0;
+static UINT32 a_mkdir(vfs_fs_t *fs, UINT32 dir, const char *name) {
+  return fat_mkdir(ctx(fs), dir, name);
+}
+
+static int a_unlink(vfs_fs_t *fs, UINT32 dir, const char *name) {
+  return fat_unlink(ctx(fs), dir, name);
 }
 
 static INT64 a_write(vfs_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
                      UINT32 len) {
-  (void)fs;
-  (void)ino;
-  (void)off;
-  (void)buf;
-  (void)len;
-  return -1;
+  return fat_write(ctx(fs), ino, off, buf, len);
+}
+
+static int a_trunc(vfs_fs_t *fs, UINT32 ino) {
+  return fat_trunc(ctx(fs), ino);
 }
 
 static int a_rename(vfs_fs_t *fs, UINT32 od, const char *on, UINT32 nd,
                     const char *nn) {
-  (void)fs;
-  (void)od;
-  (void)on;
-  (void)nd;
-  (void)nn;
-  return -1;
+  return fat_rename(ctx(fs), od, on, nd, nn);
 }
 
 static int a_sync(vfs_fs_t *fs) {
-  (void)fs;
-  return 0;
+  return fat_sync(ctx(fs));
 }
 
 /* Volume size and free space. Without this hook `vfs_space_path()` answered
@@ -79,14 +71,15 @@ void fat_vfs_init(vfs_fs_t *view, fat_fs_t *fs) {
   view->kind = VFS_KIND_FAT;
   view->ctx = fs;
   view->root = FAT_ROOT_INO;
-  view->persistent = 0;
-  view->readonly = 1;
+  view->persistent = fs->writable ? 1 : 0;
+  view->readonly = fs->writable ? 0 : 1;
   view->lookup = a_lookup;
-  view->creat = a_none;
-  view->mkdir = a_none;
+  view->creat = a_creat;
+  view->mkdir = a_mkdir;
   view->unlink = a_unlink;
   view->read = a_read;
   view->write = a_write;
+  view->trunc = a_trunc;
   view->stat = a_stat;
   view->readdir = a_readdir;
   view->sync = a_sync;

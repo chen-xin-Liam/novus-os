@@ -164,7 +164,7 @@ v2 追加消息不改变 v1.x 语义：v2 客户端用 `SYS_VMEM_ALLOC` 分配�
 | 挂载项 | 固定 8 项；路径绝对且唯一；`/` 不可卸载；跨挂载 `rename` 拒绝 |
 | 路径上限 | 256 字节；不做 `..` 穿越消除；目录无 `..` 条目 |
 | 文件类型位 | `VFS_MODE_FILE=1`、`VFS_MODE_DIR=2` |
-| 后端 | NovusFS（可写）、FAT（只读 8.3）、ISO9660/Joliet（只读）、ext4（读+mkfs）、NTFS（仅枚举值，无后端） |
+| 后端 | NovusFS（可写）、FAT12/16/32（可写，含 VFAT 长名）、exFAT（可写，需有效分配位图）、ISO9660/Joliet（只读）、ext4（读写）、NTFS（部分写） |
 | 元数据 | `/.novusfs/mounts.json` ≤4 KiB / ≤8 条；运行时 `mount`/`umount` 不回写 |
 
 **未实现**：`seek`、`truncate`、owner/rwx 权限、跨后端 `rename`。

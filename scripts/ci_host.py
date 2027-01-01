@@ -347,6 +347,11 @@ OPTIONAL_SHELL = (
     # ESP, USB stick and exFAT card answered "unknown" to `df` while Windows
     # answered the number at once.
     "fat-statfs-selftest.sh", "exfat-statfs-selftest.sh",
+    # FAT12/16/32 and exFAT are no longer read-only VFS mounts: these drive
+    # create/write/sparse/mkdir/unlink/rename/trunc through the public VFS
+    # adapter, remount to verify on-disk persistence, and cover directory
+    # growth plus the read-only-device refusal path.
+    "fat-rw-selftest.sh", "exfat-rw-selftest.sh",
     # Rewriting a file released its old cluster chain before the new image was
     # on the medium: a rewrite that did not fit, or one device write that
     # answered -1, left the directory entry naming clusters already back on the

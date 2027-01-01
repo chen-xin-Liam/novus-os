@@ -95,6 +95,13 @@ int blkdev_read(blkdev_t *d, UINT64 sector, UINTN count, void *buf) {
 }
 
 /* A whole-volume device has no partition table to read. */
+int blkdev_write(blkdev_t *d, UINT64 sector, UINTN count, const void *buf) {
+  (void)d; (void)sector; (void)count; (void)buf;
+  fprintf(stderr, "FAIL device: write attempted by a read-only test\n");
+  failures++;
+  return -1;
+}
+
 int gpt_read(blkdev_t *dev, gpt_table_t *out) {
   (void)dev;
   (void)out;
