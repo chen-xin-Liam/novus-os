@@ -10,120 +10,120 @@ fileio-selftest = []
 # turned into a raw blob and embedded in the kernel image (M8).
 [[bin]]
 name = "fileman"
-path = "src/bin/fileman.rs"
+path = "src/bin/fileman/main.rs"
 
 [[bin]]
 name = "taskman"
-path = "src/bin/taskman.rs"
+path = "src/bin/taskman/main.rs"
 
 [[bin]]
 name = "settings"
-path = "src/bin/settings.rs"
+path = "src/bin/settings/main.rs"
 
 [[bin]]
 name = "netman"
-path = "src/bin/netman.rs"
+path = "src/bin/netman/main.rs"
 
 [[bin]]
 name = "session"
-path = "src/bin/session.rs"
+path = "src/bin/session/main.rs"
 
 [[bin]]
 name = "nsh"
-path = "src/bin/nsh.rs"
+path = "src/bin/nsh/main.rs"
 
 [[bin]]
 name = "devmgmt"
-path = "src/bin/devmgmt.rs"
+path = "src/bin/devmgmt/main.rs"
 
 [[bin]]
 name = "dwm"
-path = "src/bin/dwm.rs"
+path = "src/bin/dwm/main.rs"
 
 # Demo: the smallest GUI app, documented in docs/应用图形化开发指南.md.
 [[bin]]
 name = "hello"
-path = "src/bin/hello.rs"
+path = "src/bin/hello/main.rs"
 [[bin]]
 name = "calc"
-path = "src/bin/calc.rs"
+path = "src/bin/calc/main.rs"
 [[bin]]
 name = "notepad"
-path = "src/bin/notepad.rs"
+path = "src/bin/notepad/main.rs"
 [[bin]]
 name = "paint"
-path = "src/bin/paint.rs"
+path = "src/bin/paint/main.rs"
 [[bin]]
 name = "charmap"
-path = "src/bin/charmap.rs"
+path = "src/bin/charmap/main.rs"
 [[bin]]
 name = "fontview"
-path = "src/bin/fontview.rs"
+path = "src/bin/fontview/main.rs"
 [[bin]]
 name = "clock"
-path = "src/bin/clock.rs"
+path = "src/bin/clock/main.rs"
 [[bin]]
 name = "perfmon"
-path = "src/bin/perfmon.rs"
+path = "src/bin/perfmon/main.rs"
 [[bin]]
 name = "eventvwr"
-path = "src/bin/eventvwr.rs"
+path = "src/bin/eventvwr/main.rs"
 [[bin]]
 name = "resmon"
-path = "src/bin/resmon.rs"
+path = "src/bin/resmon/main.rs"
 [[bin]]
 name = "services"
-path = "src/bin/services.rs"
+path = "src/bin/services/main.rs"
 [[bin]]
 name = "regedit"
-path = "src/bin/regedit.rs"
+path = "src/bin/regedit/main.rs"
 [[bin]]
 name = "diskmgmt"
-path = "src/bin/diskmgmt.rs"
+path = "src/bin/diskmgmt/main.rs"
 [[bin]]
 name = "cleandisk"
-path = "src/bin/cleandisk.rs"
+path = "src/bin/cleandisk/main.rs"
 [[bin]]
 name = "cmd"
-path = "src/bin/cmd.rs"
+path = "src/bin/cmd/main.rs"
 [[bin]]
 name = "control"
-path = "src/bin/control.rs"
+path = "src/bin/control/main.rs"
 [[bin]]
 name = "winver"
-path = "src/bin/winver.rs"
+path = "src/bin/winver/main.rs"
 [[bin]]
 name = "taskbar"
-path = "src/bin/taskbar.rs"
+path = "src/bin/taskbar/main.rs"
 [[bin]]
 name = "imgview"
-path = "src/bin/imgview.rs"
+path = "src/bin/imgview/main.rs"
 [[bin]]
 name = "calendar"
-path = "src/bin/calendar.rs"
+path = "src/bin/calendar/main.rs"
 [[bin]]
 name = "dxdiag"
-path = "src/bin/dxdiag.rs"
+path = "src/bin/dxdiag/main.rs"
 [[bin]]
 name = "unitconv"
-path = "src/bin/unitconv.rs"
+path = "src/bin/unitconv/main.rs"
 [[bin]]
 name = "stopwatch"
-path = "src/bin/stopwatch.rs"
+path = "src/bin/stopwatch/main.rs"
 [[bin]]
 name = "worldclock"
-path = "src/bin/worldclock.rs"
+path = "src/bin/worldclock/main.rs"
 [[bin]]
 name = "colorpick"
-path = "src/bin/colorpick.rs"
+path = "src/bin/colorpick/main.rs"
 [[bin]]
 name = "game2048"
-path = "src/bin/game2048.rs"
+path = "src/bin/game2048/main.rs"
 
 # nus-python: MicroPython-level Python 3.x interpreter built into Novus OS.
 [[bin]]
 name = "nuspython"
-path = "src/bin/nuspython.rs"
+path = "src/bin/nuspython/main.rs"
 
 [profile.release]
 panic = "abort"
@@ -134,8 +134,8 @@ strip = true
 
 [[bin]]
 name = "oobe"
-path = "src/bin/oobe.rs"
+path = "src/bin/oobe/main.rs"
 
 [[bin]]
 name = "browser"
-path = "src/bin/browser.rs"
+path = "src/bin/browser/main.rs"
