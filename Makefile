@@ -704,7 +704,7 @@ $(RUST_LIB): $(RUST_DEPS)
 APPS_DIR    := apps
 APPS_TARGET := $(CURDIR)/build/rust-apps
 APPS_STAMP  := build/apps.stamp
-APPS_NAMES  := fileman taskman settings netman session setup nsh devmgmt novusd dwm hello calc notepad paint charmap fontview clock perfmon eventvwr resmon services regedit diskmgmt cleandisk cmd control winver taskbar imgview nuspython oobe browser tictactoe life snake display timer base64tool hashtool minesweeper game2048 colorpick worldclock calendar dxdiag unitconv stopwatch
+APPS_NAMES  := fileman taskman settings netman session setup nsh devmgmt novusd dwm hello calc notepad paint charmap fontview clock perfmon eventvwr resmon services regedit diskmgmt cleandisk cmd control winver taskbar imgview nuspython oobe browser tetris tictactoe life snake display timer base64tool hashtool minesweeper game2048 colorpick worldclock calendar dxdiag unitconv stopwatch
 APPS_NAMES  := $(if $(filter 1,$(ENABLE_apps)),$(filter-out $(if $(filter 0,$(ENABLE_novusd)),novusd),$(APPS_NAMES)))
 # The server edition ships the text shell only: no GUI applications.
 ifeq ($(SERVER),1)
