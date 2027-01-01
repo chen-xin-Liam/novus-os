@@ -503,6 +503,9 @@ void nd_liquid_sheen(nd_surface_t *s, nd_rect_t r, INT32 radius, UINT8 alpha);
 /* A floating surface: fill + sheen + rim, i.e. the dock, the start menu,
  * quick settings and context menus. */
 void nd_liquid_panel(nd_surface_t *s, nd_rect_t r, INT32 radius);
+/* Same glass with an explicit fill strength (0 = clear, 255 = opaque). */
+void nd_liquid_panel_alpha(nd_surface_t *s, nd_rect_t r, INT32 radius,
+                           UINT8 fill_alpha);
 /* Fluent Mica desktop gradient: base grad + accent tint + noise grain. */
 void nd_mica_rect(nd_surface_t *s, nd_rect_t r);
 void nd_blit(nd_surface_t *dst, INT32 x, INT32 y, const nd_surface_t *src,

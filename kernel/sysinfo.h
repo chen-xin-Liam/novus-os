@@ -43,6 +43,7 @@
 #define SYSINFO_REQ_INSTALL   0x031Fu /* are the installer payloads staged? */
 #define SYSINFO_REQ_TERMS     0x0321u /* get / accept the Terms of Use */
 #define SYSINFO_REQ_COMPONENT 0x0323u /* one component's version by index */
+#define SYSINFO_REQ_DOCK      0x0327u /* dock shell config, query or set */
 
 typedef struct {
   UINT32 lang;    /* 0 zh, 1 en */
@@ -93,6 +94,7 @@ typedef struct {
 #define SYSINFO_RSP_INSTALL  0x0320u
 #define SYSINFO_RSP_TERMS    0x0322u
 #define SYSINFO_RSP_COMPONENT 0x0324u
+#define SYSINFO_RSP_DOCK    0x0328u
 #define SYSINFO_RSP_ERR    0x03FFu
 
 /* Directories the file manager can browse. */
@@ -171,6 +173,27 @@ typedef struct {
   UINT32 resolved;
   UINT32 version;
 } sysinfo_theme_rsp_t;
+
+/* Dock shell configuration. id is ND_DOCK_SET_*; the reply carries the
+ * full record so clients can redraw their controls in one round trip. */
+typedef struct {
+  UINT8  id;
+  UINT8  pad[3];
+  UINT32 value;
+} sysinfo_dock_t;
+
+typedef struct {
+  UINT32 version;
+  UINT8  align;
+  UINT8  size;
+  UINT8  opacity;
+  UINT8  auto_hide;
+  UINT8  show_search;
+  UINT8  show_tray;
+  UINT8  show_clock;
+  UINT8  show_dots;
+  UINT8  pad[4];
+} sysinfo_dock_rsp_t;
 
 /* The graphics outputs the firmware offered: one entry per display, with
  * the mode in use, the mode the display would prefer, and whether the
