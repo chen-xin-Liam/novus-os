@@ -186,6 +186,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_roman
     {"roman", k_app_roman, &k_app_roman_len, &k_app_roman_bss},
 #endif
+#ifdef NOVUS_APP_prime
+    {"prime", k_app_prime, &k_app_prime_len, &k_app_prime_bss},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
