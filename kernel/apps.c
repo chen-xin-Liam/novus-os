@@ -171,6 +171,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_life
     {"life", k_app_life, &k_app_life_len, &k_app_life_bss},
 #endif
+#ifdef NOVUS_APP_tictactoe
+    {"tictactoe", k_app_tictactoe, &k_app_tictactoe_len, &k_app_tictactoe_bss},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
