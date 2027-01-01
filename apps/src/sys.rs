@@ -187,6 +187,17 @@ pub fn wait(pid: u64) -> Result<i32, i64> {
     if status < 0 { Err(status) } else { Ok(status as i32) }
 }
 
+/// Replace the current task image with a NUC executable from the VFS.
+/// Only returns on failure (negative errno); on success this task restarts
+/// at the new image's entry point with the same pid.
+pub fn execve(path: &str) -> i64 {
+    let mut buf = [0u8; 256];
+    let b = path.as_bytes();
+    if b.len() >= buf.len() { return -22; }
+    buf[..b.len()].copy_from_slice(b);
+    call(50, buf.as_ptr() as u64, 0, 0, 0)
+}
+
 /// Read the advances of codepoints 0..255 from the renderer's active face.
 /// Returns 0 on success; a kernel without this operation leaves the table
 /// untouched and the caller keeps its built-in metrics.

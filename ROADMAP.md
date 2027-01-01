@@ -105,7 +105,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | 自研 TLS 1.2/1.3 + CA + 更新服务 | [部分] | `security/tls/*`、`security/novu/*`；非完整 WebPKI |
 | NKM Ed25519 签名加载 | [部分] | `security/nkm/nkm.c`；仅开发公钥、无轮换 |
 | 网络栈与 4 种 QEMU 网卡 | [部分] | `kernel/net*.c`；单 TCP、轮询收包、WiFi 仅识别 |
-| xHCI 大容量存储、HID、触摸板 | [部分] | `kernel/usb.c`、`hid.c`；BOT 非 UASP，EHCI 不支持 |
+| xHCI/EHCI 大容量存储、HID、触摸板 | [部分] | `drivers/usb/xhci/usb.c`、`drivers/usb/ehci/ehci.c`；BOT 非 UASP，EHCI 无 split 事务 |
 | 8+ 内置 GUI 应用、nsh、Nuomi、设备管理器 | [部分] | `apps/src/bin/*`、`apps/src/shell/*`、`apps/src/nuomi.rs` |
 | 图形安装向导、多语言、会话分流 | [部分] | `apps/src/bin/setup.rs`、`kernel/install.c`、`kernel/lang.c` |
 | Win32 PE32+ 原型 | [部分] | `kernel/pe.c`、`pe32.c`、`wow32.c`、`win32.c` |
@@ -126,7 +126,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | M6 | Novus-WM + IPC 协议 | [已完成] | 共享内存路径、强鉴权、协议文档升版到 2.0 |
 | M7 | cppcc C++98 子集 + NUC 后端 | [部分] | C++11 阶段 2/3、多 TU、通用 `./app.nuc` |
 | M8 | 内置系统应用 | [已完成] | 设置项不持久化（FS 只读约束） |
-| M9 | Win32 兼容层原型 + Win11 中文桌面 | [部分] | EXE 任意路径、32 位 PE32、DLL/TLS/SEH、完整沙箱 |
+| M9 | Win32 兼容层原型 + Win11 中文桌面 | [部分] | 32 位 PE32、16 位 COM/NE、SEH、多线程、完整 COM/浏览器/Office 兼容；第二十四块已接通磁盘 PE32+ DLL、延迟导入、默认 msvcrt CRT 与 300 API |
 | M10 | 全系统整合、镜像打包、Fluent 主题、图形安装向导 | [部分] | NTFS/ext4 安装、USB 集线器/UASP、安装后 ESP 载荷 |
 | M11 | 多语言、会话分流、I/O 阶段 1 | [部分] | USB 批量传输完善、多显示器独立桌面、原生显示驱动 |
 | M12 | 设备管理器 + 模态属性窗 + devtab | [已完成] | `power_state` 多数驱动为空、休眠阈值无用户入口 |
@@ -178,7 +178,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 - Nuomi：`apps/src/nuomi.rs` 是 `no_std` 无堆移植（256 KiB arena / 6 KiB 源码 / 约 500 层递归）；`third_party/nuomi_pl/` 是带 GC 的宿主 C 参考实现与 NUC 工具链。
 - cppcc：主机端 Rust C++ 子集编译器，NUC V1.0 / Win64 PE32+ / Linux ELF64 三后端；阶段 2（C++11 核心）进行中。
 - novusd：6 阶段交付（检测核心、Rust 平台层、CLI、隔离、更新、E2E）；设备内能力降级（文件事件/进程追踪/审计/沙盒/argv）。
-- Win32：PE32+ 映射到 `0x50000000`，DIR64 重定位、按名 IAT、32 B syscall thunk；首批 15 个 API + 后续 GUI/ws2_32 原型；注册表持久化。
+- Win32：PE32+ 主 EXE 与磁盘 PE32+ DLL 映射/重定位/导出解析（按名/序号/forwarder）、主 EXE 导入绑定磁盘 DLL 与延迟导入、300 条 API（GUI/控件/菜单/资源/ws2_32/Unicode/文件 W/CRT）、默认 MinGW msvcrt 启动可用；32 位/SEH/多线程/COM 完整兼容仍未做（`docs/M9 Win32 兼容层原型.md` 第 24 节）。
 
 ### 3.7 工具与验证
 
@@ -234,7 +234,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | G-F05 | 安装器只支持 NovusFS；NTFS/ext4 仅 ABI 占位；不支持 USB 集线器/UAS/热插拔/USB3 流；安装后 ESP 无 `ESP.IMG`（`图形安装向导...md:239-247`） | 目标磁盘选择受限 | P1 |
 | G-F06 | novusd 设备侧 5 项能力降级，缺内核文件事件/审计源/强制沙盒（`NOVUS_PORTING.md:32-51`） | 主动防护弱 | P1/P2 |
 | G-F07 | cppcc 阶段 2/3 未完：类/继承/虚表/模板/多 TU/constexpr/异常/RTTI/new/浮点/STL（`C++11 支持矩阵.md:35-45`） | C++ 生态受限 | P2 |
-| G-F08 | Win32：磁盘 EXE、PE32 32 位、16 位 COM/NE/LE、序号/延迟导入、真实 DLL、TLS、多线程、SEH 未实现（`M9 Win32 兼容层原型.md:32-45,620`） | 原型边界 | P2/P3 |
+| G-F08 | Win32：32 位 PE32、16 位 COM/NE/LE、SEH、多线程、完整 COM/Office/Chromium/微信兼容未实现；磁盘 PE32+ DLL、延迟导入、默认 CRT 已接通部分（`M9 Win32 兼容层原型.md` 第 24 节） | 原型边界 | P2/P3 |
 | G-F09 | Nuomi 宿主实现缺 HTTP/进程（非 Windows）、ZIP、SHA-1、并发下载、GUI 窗口；宏/模块/异常未实现（`third_party/nuomi_pl/README.md:225-236`） | 语言生态受限 | P2/P3 |
 | G-F10 | MicroPython 仅 README 路线图，无源码/构建目标；Mochi 子模块缺失（`CONTRIBUTING.md:51,114,421`） | 规划未落地 | P3 |
 | G-F11 | C++98 STL/异常测试移植：122 个导入 API 仅约 20 个实现，85 个 `msvcrt.dll` 全缺（`C++98 测试程序移植说明.md:13-15`） | 兼容性非常有限 | P3 |
@@ -251,7 +251,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | G-H05 | 存储能力缺：AHCI NCQ/多 slot/IRQ 完成、NVMe PRP list 与更深队列（现 4）、IDE DMA（现 PIO）、USB BOT reset recovery、ATAPI、HDD `power_state`（存储驱动文档:62-69） | 吞吐/兼容/休眠受限 | P2 |
 | G-H06 | 网卡缺：igc(I225/I226)、r8168/8125、vmxnet3/ne2k_pci/pcnet、virtio 1.0-only；igb 在 QEMU 下因不置 LU 收不到包（`changes.md:54,81-82`） | 真机网卡覆盖有限 | P2 |
 | G-H07 | WiFi 仅识别命名，无固件加载/802.11/WPA2 关联（`net_wifi.c:78`） | 无线不可用 | P2/P3 |
-| G-H08 | USB EHCI-only 高速设备不支持，xHCI 磁盘仅 BOT 非 UASP（`uhci.h:8-11`、`usb.c:2103-2105`） | 老设备/高速存储受限 | P2 |
+| G-H08 | EHCI 已支持控制/BOT/周期 HID 与 Hub 枚举，但无 split 事务（Hub 后全/低速设备不可用）；xHCI/EHCI 磁盘仅 BOT 非 UASP | 老设备/高速存储受限 | P2 |
 | G-H09 | 网络单 TCP 会话、无窗口缩放/选项/拥塞控制、1s 重传 3 次、DNS 单事务、收包轮询（`net_tcp.c:2-10`、`net.h:130-131`、`net.c:522-524`） | 不能作为通用网络栈 | P2 |
 | G-H10 | SMP 默认启用但只有 A/B 两核，SIPI 失败降级单核；多 AP 未实现（`smp.c:34-36,184-192`） | 多核扩展受限 | P2 |
 | G-H11 | WC 真机吞吐未测、帧预算未系统化（`GPU 2D 文档:66-70`） | 性能基线缺失 | P2 |
@@ -330,7 +330,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | P3-05 | 存储驱动能力补齐 | G-H05 | AHCI NCQ/IRQ 完成、NVMe PRP/更深队列、IDE DMA、BOT reset recovery、ATAPI、各驱动 `power_state` 与用户休眠阈值 | — |
 | P3-06 | 网卡覆盖扩展 | G-H06 | igc(I225/I226)、r8168/8125、vmxnet3/ne2k/pcnet、virtio 1.0；igb 在无 LU 平台改用可行判定 | — |
 | P3-07 | 无线上线 | G-H07 | 固件加载、802.11 关联、WPA2、扫描/连接 UI；先明确自研边界 | P2-02 |
-| P3-08 | USB 3 / UASP / EHCI | G-H08 | UASP、集线器、USB 3 流、EHCI-only 高速设备支持或明确拒绝路径 | — |
+| P3-08 | USB 3 / UASP / EHCI | G-H08 | UASP、USB 3 流、EHCI split 事务（Hub 后全/低速设备）、EHCI ISO 传输 | — |
 | P3-09 | 网络栈通用化 | G-H09 | 多 TCP 连接、窗口缩放、拥塞控制、监听端、DNS 并发查询、中断收包；保留 poll 兼容路径 | — |
 | P3-10 | 多 AP SMP | G-H10 | 枚举并唤醒全部 AP、拓扑感知、负载均衡；失败降级策略保留 | — |
 | P3-11 | 性能基线与剖析 | G-H11 | 真机 WC 吞吐、帧预算（图元/文字/呈现）、启动时间、内存占用形成基线数据并纳入回归 | P3-01、P2-06 |
@@ -345,7 +345,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | P4-02 | cppcc 阶段 3 | G-F07 | 异常/RTTI、`new/delete`、浮点、最小 STL 兼容头与运行时；Win64 CRT 与 glibc PLT 完整支持 | P4-01 |
 | P4-03 | NUC dump/调试工具 | `cppcc 构建与端到端验证.md:17` | `nucdump` 可对任意 NUC Dump 头/段/符号/重定位；纳入 cppcc 测试 | P1-01 |
 | P4-04 | Nuomi 宿主能力补齐 | G-F09 | HTTP/进程/ZIP/SHA-1/并发下载/GUI 窗口；宏/模块/异常处理；注意自研边界 | P2-04 |
-| P4-05 | Win32 兼容层扩展 | G-F08 | 磁盘 EXE 任意路径、PE32 32 位执行器、真实 DLL 映射、TLS/SEH、更多 API；每批 API 同步 thunk/白名单/注册表布局 | P2-04 |
+| P4-05 | Win32 兼容层扩展 | G-F08 | 已完成磁盘 PE32+ DLL 映射、导出表/forwarder、延迟导入、Unicode/文件 W API 与默认 msvcrt CRT（300 API）；余项：PE32 32 位执行器、SEH、多线程、完整 COM/GUI 兼容；每批 API 同步 thunk/白名单/注册表布局 | P2-04 |
 | P4-06 | C++98 移植兼容补齐 | G-F11 | 122 个导入 API 的实现优先级表；`msvcrt.dll` 85 个逐项落地或明确不支持；异常处理嵌套与 `catch` 类型匹配 | P4-01 |
 | P4-07 | MicroPython 运行时 | G-F10 | 先开 Issue 确定自研边界与 NUC 打包方式，再实现最小运行时 + GUI API | P1-05 |
 | P4-08 | Mochi 工具链 | G-F10 | 补 `user/mochi` 子模块或正式移除配置；规范与实现二选一对齐 | — |
@@ -433,4 +433,5 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | v1.0 | 2026-11-27 | 首次全量盘点：覆盖全部源码目录、31 份 `docs/`、SECURITY/CONTRIBUTING/README/changes、`.trae/specs/` 与 `.codebuddy/plans/`；建立 M0–M12 状态表、12 项文档漂移清单、40+ 条差距条目与 P0–P5 分阶段任务。 |
 | v1.1 | 2026-12-31 | 第 691 批浏览器现代网页渲染：HTTP 响应上限 16KB→128KB 并发送 HTTP/1.1 桌面请求头；重写 CSS 解析支持 `@media`/`@supports`/`@layer` 与 CSS 变量 `var()`；支持 `:root/:not/:is/:where`、Tailwind 转义类名、作者字体/字号覆盖、`background` 简写取色与 `.sr-only` 隐藏；隐藏 `hidden`/`inert`/`aria-hidden`/关闭 `<dialog>`，跳过 `template/svg/canvas`，补 `iframe/video/audio` 占位；外链 CSS/JS 解压。验证见 `docs/第691批-浏览器现代网页渲染媒体查询CSS变量与HTML5语义.md`。 |
 | v1.2 | 2026-12-31 | 第 692 批：新增 NCOpenGL CPU 固定点 OpenGL 1.x 子集（`include/ncgl/ncgl.h`、`include/ncgl/ncgl.hpp`、`drivers/gpu/drm/ncgl.c`）、`SYS_NCGL=83` 内核网关与 cppcc `ncgl_call` 内建；宿主 C/C++ 用例 55 checks + PASS，`check_svc_abi` 17/17；G-H12/P5-01 更新为部分。 |
+| v1.3 | 2027-01-01 | ARM64 桌面版与服务器版 UEFI 应用：新增 `arch/arm64/port/` 共享平台/图形/命令层、`NOVUS-ARM64-DESKTOP.EFI`、`NOVUS-ARM64-SERVER.EFI` 及 smoke 镜像，配套 Desktop/Server ISO、CI 构建与 `arm64-port-selftest.sh` 宿主机回归；内核核心/Rust 应用仍未移植。 |
 

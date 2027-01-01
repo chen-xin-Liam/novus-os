@@ -90,7 +90,12 @@ jobs:
           path: |
             build/arm64/NOVUS-ARM64.EFI
             build/arm64/NOVUS-ARM64.elf
+            build/arm64/NOVUS-ARM64-DESKTOP.EFI
+            build/arm64/NOVUS-ARM64-SERVER.EFI
+            build/arm64/NOVUS-ARM64-DESKTOP-SMOKE.EFI
+            build/arm64/NOVUS-ARM64-SERVER-SMOKE.EFI
             out/novus-arm64.iso
+            out/novus-arm64-server.iso
           retention-days: 90
 
   # RISC-V 64-bit port baseline: RV64GC portable subset and vectored trap
@@ -199,11 +204,12 @@ jobs:
         run: |
           SHORT_SHA=${GITHUB_SHA:0:7}
           mkdir -p out/port-isos
-          for arch in arm64 riscv64 loongarch; do
+          for arch in arm64 arm64-server riscv64 loongarch; do
             test -s "out/novus-${arch}.iso"
             cp "out/novus-${arch}.iso" "out/port-isos/novus-${arch}_${SHORT_SHA}.iso"
           done
           python3 scripts/check_port_iso.py "out/novus-arm64.iso" arm64
+          python3 scripts/check_port_iso.py "out/novus-arm64-server.iso" arm64-server
           python3 scripts/check_port_iso.py "out/novus-riscv64.iso" riscv64
           python3 scripts/check_port_iso.py "out/novus-loongarch.iso" loongarch
           ( cd out/port-isos && sha256sum *.iso > SHA256SUMS && cat SHA256SUMS )

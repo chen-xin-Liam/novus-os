@@ -36,6 +36,7 @@
 #include "win32.h"
 #include "wow32.h"
 #include "pe32.h"
+#include "pe.h"
 #if CONFIG_NOVUS_DWM
 #include "dwmsys.h"
 #include "gfx3d.h"
@@ -1375,7 +1376,7 @@ static void sys_pe32_exec(trap_frame_t *f) {
   }
   name[n] = '\0';
   if (n == 0u) { f->rax = (UINT64)-1; return; }
-  f->rax = (pe32_load_path(name, path) == 0) ? 0u : (UINT64)-1;
+  f->rax = (pe_exec_path(name, path) == 0) ? 0u : (UINT64)-1;
 }
 
 typedef void (*sys_fn_t)(trap_frame_t *);
@@ -1626,6 +1627,18 @@ static void sys_https_call_body(trap_frame_t *f) {
                               : "[HTTP] sending HTTPS request");
   if (plain) {
     rc = http_get_ex(ip, dport, req.host, req.path, req.cookie, g_https_buf, cap);
+  } else if ((req.reserved & NOVU_HTTP_FLAG_H3) != 0u) {
+    /* Try HTTP/3 over QUIC first, then fall back to HTTPS over TCP/TLS.
+     * The flag is a preference, not a requirement: a server without QUIC or
+     * a UDP-blocked network still gets the page through the TLS path. */
+    klog_emit(KLOG_DEBUG, "[HTTP] trying HTTP/3 (QUIC)");
+    rc = https_get_h3_ex(ip, dport, req.host, req.path, req.cookie, 0u,
+                         g_https_buf, cap);
+    if (rc <= 0) {
+      kputs("[HTTP] h3 failed, fallback tls\n");
+      rc = https_get_ex(ip, dport, req.host, req.path, req.cookie, 0u,
+                        g_https_buf, cap);
+    }
   } else {
     rc = https_get_ex(ip, dport, req.host, req.path, req.cookie, 0u, g_https_buf, cap);
   }

@@ -7,6 +7,7 @@
 #include "sched.h"
 #include "pci.h"
 #include "net.h"
+#include "net_http3.h"
 
 #if CONFIG_NOVUS_NET
 
@@ -871,6 +872,10 @@ void net_udp_input(const UINT8 *p, UINT32 len, UINT32 src) {
   }
   if (dport == NET_NTP_LOCAL_PORT) { /* reply from the SNTP server */
     net_ntp_input(p + 8, ulen - 8u, src, get16(p));
+    return;
+  }
+  if (dport == NET_H3_LOCAL_PORT) { /* HTTP/3 over QUIC reply */
+    net_h3_input(p + 8, ulen - 8u, src, get16(p));
     return;
   }
   (void)src;

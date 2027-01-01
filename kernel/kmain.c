@@ -1641,6 +1641,9 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
        * maps its MMIO/aperture windows but leaves GOP in charge of scanout,
        * so the desktop is never blanked by a register rewrite. */
       intel_gpu_init();
+      /* Panel backlight PWM (Sandy/Ivy Bridge PCH). Keeps the UEFI duty
+       * on enable, then exposes a software brightness control. */
+      intel_backlight_init();
       /* 2D engine seam: decide who performs spans and blits before the
        * first window is painted. The software path runs on the CPU over the
        * firmware framebuffer; a vendor engine plugs in here when it exists. */

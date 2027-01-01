@@ -199,6 +199,10 @@ NOVU_ABI_ASSERT(sizeof(user_update_info_t) == 84u, "update info ABI drift");
  * bare TCP (http://, port 80 by default) and skips the trust-anchor check,
  * because there is no certificate to verify. */
 #define NOVU_HTTP_FLAG_PLAIN 0x01u
+/* Prefer HTTP/3 (QUIC v1 over UDP, TLS 1.3 + QPACK) for an https:// request.
+ * The kernel tries QUIC first and falls back to HTTPS over TCP/TLS 1.3 on
+ * failure, so older callers see no change in the request ABI. */
+#define NOVU_HTTP_FLAG_H3 0x02u
 typedef struct __attribute__((packed)) {
     char   host[128];
     char   path[192];

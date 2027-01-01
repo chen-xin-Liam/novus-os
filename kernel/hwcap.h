@@ -106,6 +106,8 @@ typedef struct {
   UINT32 imu;
   UINT32 als;
   UINT32 fan;
+  UINT32 backlight;
+  UINT32 brightness;
 } hwcap_facts_t;
 
 typedef struct {

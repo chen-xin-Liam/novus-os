@@ -184,6 +184,11 @@ int install_set_plan(const install_part_t *parts, UINT32 count) {
          parts[i].fs != INSTALL_FS_NOVUS && parts[i].fs != INSTALL_FS_NTFS)) {
       return -1;
     }
+    if (parts[i].role == INSTALL_PART_SYSTEM &&
+        parts[i].fs != INSTALL_FS_NOVUS) {
+      /* The boot path persists a NovusFS system volume as the root. */
+      return -1;
+    }
     if (parts[i].role == INSTALL_PART_ESP) {
       esp++;
     } else if (parts[i].role == INSTALL_PART_SYSTEM) {
@@ -276,11 +281,11 @@ int install_begin(UINT8 index, UINT8 fs) {
   if (!install_available()) {
     return -1;
   }
-  if (fs != INSTALL_FS_NOVUS && fs != INSTALL_FS_NTFS) {
+  if (fs != INSTALL_FS_NOVUS) {
     memset(&g_prog, 0, sizeof(g_prog));
     g_prog.phase = INSTALL_PHASE_FAIL;
     g_prog.err = INSTALL_ERR_FS;
-    kputs("[INST] file system not supported\n");
+    kputs("[INST] bootable root requires NovusFS\n");
     return -1;
   }
   g_fs_kind = fs;

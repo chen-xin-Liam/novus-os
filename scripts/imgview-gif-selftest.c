@@ -144,11 +144,17 @@ static UINT32 lzw_encode(const UINT8 *src, UINT32 n, int min, UINT8 *out) {
       pf[next] = (UINT16)prev;
       sf[next] = (UINT8)c;
       next++;
-      if (next == (1 << size) && size < 12) size++;
+      /* The decoder builds its table one code behind the encoder, so the
+       * width used for the next emitted code grows once the dictionary is
+       * one entry past the 2^size boundary. Real encoders emit that way. */
+      if (next == (1 << size) + 1 && size < 12) size++;
     }
     prev = c;
   }
   if (prev >= 0) bw_code(&w, prev, size);
+  /* The decoder learns one more table entry from that tail code, so its
+   * width can grow once more before it reads the end code. */
+  if (next == (1 << size) && size < 12) size++;
   bw_code(&w, end, size);
   if (w.bits > 0) {
     w.out[w.n++] = (UINT8)(w.acc & 0xFFu);
@@ -297,6 +303,33 @@ int main(int argc, char **argv) {
     expect_px("static r0c3", 3, 0, BLACK);
     expect_px("static r1c0", 0, 1, BLUE);
     expect_px("static r2c2", 2, 2, RED);
+  }
+
+  /* ---- 1b. LZW width growth crosses 9 -> 10 bits (PIL-style GIFs) ------- */
+  {
+    UINT32 x, y, i, bad = 0u;
+
+    for (y = 0; y < 32u; y++) {
+      for (x = 0; x < 64u; x++) {
+        UINT32 v = (x * 73u + y * 151u + (x ^ y) * 29u) & 3u;
+        idx[y * 64u + x] = (UINT8)v;
+      }
+    }
+    gif_start("GIF89a", 64, 32, CT4, 4, 0);
+    gif_image(0, 0, 64, 32, NULL, 0, 0, 8, idx, 64u * 32u);
+    gif_end();
+    n = gn;
+    CHECK(decode_gif(n) == 0);
+    CHECK(dims[0] == 64u && dims[1] == 32u);
+    for (i = 0; i < 64u * 32u; i++) {
+      UINT32 want = ((i % 64u) * 73u + (i / 64u) * 151u +
+                     ((i % 64u) ^ (i / 64u)) * 29u) & 3u;
+      UINT32 got = pixels[i] & 0xFFFFFFu;
+      UINT32 want_rgb = want == 0u ? BLACK : want == 1u ? RED :
+                        want == 2u ? GREEN : BLUE;
+      if (got != want_rgb) bad++;
+    }
+    CHECK(bad == 0u);
   }
 
   /* ---- 2. transparent index keeps the frame below ----------------------- */

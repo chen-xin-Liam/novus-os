@@ -187,12 +187,12 @@ L430 是当前在跟的一台真机目标，且是**独显版**：HM76/QM77、�
 | 音频（ALC3202） | 部分 | `kernel/hda.c` 按 codec 无关的方式枚举 widget、找第一个输出 converter + pin，能出提示音；没有混音器、没有应用层 PCM 流 |
 | 键盘 / 指点杆 / 触控板 / ThinkLight | 键鼠可用，灯不可控 | PS/2 路径（`graphics/nd_input.c`，IRQ1/IRQ12，含 Synaptics/ALPS 识别与 4 字节包）；ThinkLight 由 EC 控制，没有对应通路 |
 | USB 3.0（1 口） | 可用 | xHCI（`kernel/usb.c`，1.1 命令/事件环 + BOT + HID） |
-| USB 2.0（3 口） | 不可用 | 没有 EHCI 驱动（`kernel/uhci.c` 开头明确写 EHCI 0C/03/20 被忽略）；L430 的 USB2 口后挂 Rate Matching Hub，需要 EHCI + hub + split 事务 |
-| 内置蓝牙 / 摄像头 / 指纹 | 不可用 | 三者都挂在那三个 USB2 口后面，先卡在 EHCI；即使通了也还分别缺 HCI/UVC/指纹协议 |
-| 读卡器 / ExpressCard / TPM | 不可用 | 无 SDHCI、无 PCIe 热插拔枚举、无 TPM 栈 |
-| 亮度 / Fn 热键 | 未验证 | 没有走 ACPI EC 的背光通路，`kernel/acpi.c` 未处理 `_BCM` |
+| USB 2.0（3 口） | 部分可用 | 新增 EHCI 驱动（`drivers/usb/ehci/ehci.c`，PCI `0C/03/20`，最多 2 控制器），支持异步 QH/qTD 控制传输、Bulk BOT 大容量存储（READ CAPACITY/READ/WRITE/SYNCHRONIZE CACHE，注册 `usbNN` 块设备）、Hub 枚举、周期性中断端点 boot HID 键盘/鼠标与键盘 LED；QEMU `usb-ehci` 已验证键盘枚举/周期中断与 USB 存储注册/读取。**未实现 split 事务（siTD）**：L430 USB2 口后挂 Rate Matching Hub 的全速/低速下游设备仍无法枚举，高速设备不受影响 |
+| 内置蓝牙 / 摄像头 / 指纹 | 不可用 | 挂在 USB2 口后（多为全速设备，仍需 EHCI split 事务），且仍分别缺 HCI/UVC/指纹协议 |
+| 读卡器 / ExpressCard / TPM | 不可用 | Realtek RTS5229 是专有 `rtsx_pci` 协议而非标准 SDHCI，无驱动；无 PCIe 热插拔枚举、无 TPM 栈 |
+| 亮度 / Fn 热键 | 部分可用 | 新增 Intel PCH/CPU 背光驱动（`drivers/gpu/drm/intel_backlight.c`）：Gen6 Sandy Bridge / Gen7 Ivy Bridge 读初始 duty 并写 `BLC_PWM_*`/PCH CTL 调节；hwcap 419/420 由事实探测置为支持；未接 ACPI/EC，Fn 亮度热键与 ThinkLight 仍不可用；未在 L430 真机验证 |
 
-**结论**：这台独显版 L430 现在可以装、可以进桌面、可以用有线网、键盘/指点杆/触控板、USB3 口；**但“全部兼容”还差无线、USB2（连带蓝牙/摄像头/指纹）、读卡器、背光四块驱动**，其中 USB2 是唯一卡住多个设备的那一环。独显在这台机器上只做识别，不参与绘制，也不会被错误地当成主显卡。
+**结论**：这台独显版 L430 现在可以装、可以进桌面、可以用有线网、键盘/指点杆/触控板、USB3 口，并可驱动 USB2 高速设备（HID 与 BOT 存储）及核显/PCH PWM 背光；**仍未做到“全部兼容”**：无线 2200/2230 缺固件与 802.11/WPA2 协议栈，USB2 Hub 后全/低速设备缺 EHCI split 事务（连带蓝牙/摄像头/指纹），RTS5229 读卡器、ExpressCard/TPM、ACPI EC/Fn 热键/ThinkLight 未实现；背光只经过编译与探测路径检查，未在 L430 真机验证。独显在这台机器上只做识别，不参与绘制，也不会被错误地当成主显卡。
 
 ---
 
@@ -222,8 +222,8 @@ flowchart LR
     USB --> FW
     FW --> MENU["启动菜单<br/>live / 安装"]
     MENU --> INST["图形安装向导（7 页）"]
-    INST --> DISK["目标磁盘：NovusFS 可写"]
-    DISK --> NTFS["NTFS / ext4：仅枚举值<br/>选择被内核以 INSTALL_ERR_FS 拒绝"]
+    INST --> DISK["GPT 磁碟，EFI 使用 FAT，系統區使用 NovusFS"]
+    DISK --> DATA["選用資料區，可用 NovusFS 或 NTFS"]
 ```
 
 安装器其他限制：不支持 USB 集线器、UAS、热插拔与 USB 3 流；已有非 Novus 分区表的磁盘一律拒绝；安装后磁盘 ESP 中没有 `ESP.IMG`；安装模式不启动登录与会话。

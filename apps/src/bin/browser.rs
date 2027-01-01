@@ -60,7 +60,8 @@ const MAX_LINES: usize = 3000;
 
 /* Mirrors user_https_req_t in security/novu/novu_format.h: packed, 532 bytes,
  * the host, path and cookie NUL-terminated inside their arrays. `reserved`
- * carries NOVU_HTTP_FLAG_PLAIN for an http:// target. */
+ * carries NOVU_HTTP_FLAG_PLAIN for an http:// target and NOVU_HTTP_FLAG_H3
+ * for an https:// target. */
 #[repr(C, packed)]
 struct HttpsReq {
     host: [u8; 128],
@@ -80,6 +81,9 @@ struct HttpsReq {
 
 /* NOVU_HTTP_FLAG_PLAIN: bare TCP, no TLS, no trust anchor. */
 const HTTP_FLAG_PLAIN: u8 = 0x01;
+/* NOVU_HTTP_FLAG_H3: prefer HTTP/3 over QUIC for https:// requests; the
+ * kernel falls back to TCP/TLS when the server or path has no QUIC. */
+const HTTP_FLAG_H3: u8 = 0x02;
 
 /* The app has one page open; keeping the buffers static keeps a 16 KB
  * response off the small user stack. */
@@ -520,7 +524,7 @@ fn fetch(host: &str, path: &str, port: u16, tls: bool, out: &mut [u8]) -> i64 {
         path: [0; 192],
         port,
         method: 0, /* NOVU_HTTP_GET */
-        reserved: if tls { 0 } else { HTTP_FLAG_PLAIN },
+        reserved: if tls { HTTP_FLAG_H3 } else { HTTP_FLAG_PLAIN },
         range_start: 0,
         range_len: 0,
         response_cap: out.len() as u32,

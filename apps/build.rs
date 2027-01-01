@@ -50,6 +50,14 @@ fn main() {
     );
     for input in [
         "imgview_jpeg.c",
+        "imgview_gif.c",
+        "imgview_png.c",
+        "imgview_bmp.c",
+        "imgview_pnm.c",
+        "imgview_tga.c",
+        "imgview_qoi.c",
+        "imgview_ico.c",
+        "imgview_avi.c",
         "../graphics/nd_jpeg.c",
         "../graphics/nd_jpeg.h",
         "../graphics/nd.h",
