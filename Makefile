@@ -715,6 +715,10 @@ APPS_DEPS   := $(shell find $(APPS_DIR)/src -type f 2>/dev/null | sort) \
                $(APPS_DIR)/Cargo.toml $(APPS_DIR)/link.ld \
                $(APPS_DIR)/.cargo/config.toml $(APPS_DIR)/build.rs \
                $(APPS_DIR)/imgview_jpeg.c $(APPS_DIR)/imgview_gif.c \
+               $(APPS_DIR)/imgview_png.c $(APPS_DIR)/imgview_bmp.c \
+               $(APPS_DIR)/imgview_pnm.c $(APPS_DIR)/imgview_tga.c \
+               $(APPS_DIR)/imgview_qoi.c $(APPS_DIR)/imgview_ico.c \
+               $(APPS_DIR)/imgview_avi.c \
                graphics/nd_jpeg.c graphics/nd_jpeg.h \
                graphics/nd.h kernel/kernel.h kernel/heap.h arch/x86_64/include/uefi.h
 

@@ -48,8 +48,23 @@ fn main() {
         expect(&format!("app_for({})", name), app_for(name), want, &mut bad);
         checks += 1;
     }
-    const NOT_IMAGES: [&str; 8] = [
-        "photo.png",
+    /* The viewer grew PNG/BMP/PNM/TGA/QOI/ICO plus MJPEG/AVI playback;
+     * these extensions must route there in any case. */
+    const MEDIA: [&str; 21] = [
+        "shot.png", "SHOT.PNG", "pic.bmp", "PIC.BMP", "scan.ppm", "scan.pgm",
+        "scan.pbm", "scan.pnm", "icon.tga", "ICON.TGA", "tiny.qoi",
+        "favicon.ico", "FAVICON.ICO", "clip.avi", "CLIP.AVI", "cam.mjpeg",
+        "cam.mjpg", "cam.MJPG", "a.b.PnG", "x.jpg", "x.gif",
+    ];
+    for name in MEDIA {
+        expect(&format!("app_for({})", name), app_for(name), Some(VIEWER), &mut bad);
+        checks += 1;
+    }
+    expect("app_for(x.tar.png.2024)", app_for("x.tar.png.2024"), None, &mut bad);
+    checks += 1;
+    const NOT_IMAGES: [&str; 9] = [
+        "photo.webp",
+        "photo.tiff",
         "photo",
         "photo.",
         ".jpg",       /* dotfile: the dot is part of the name */
