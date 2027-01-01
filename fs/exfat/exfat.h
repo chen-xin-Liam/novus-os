@@ -29,11 +29,16 @@
 typedef struct {
   UINT64 size;
   UINT64 valid;
+  UINT64 entry_off; /* primary entry offset inside the parent directory */
   UINT32 first;
   UINT32 parent;
   UINT8 directory;
   UINT8 contiguous;
   UINT8 scanned;
+  UINT8 used;
+  UINT8 set_count;  /* primary + secondary entries; 0 for the root */
+  UINT8 name_len;   /* UTF-16 units in the name */
+  UINT16 pad;
   char name[VFS_NAME_MAX + 1u];
 } exfat_node_t;
 
@@ -42,6 +47,9 @@ typedef struct {
   UINT64 start;
   UINT64 sectors;
   UINT32 fat;
+  UINT32 fat_all;
+  UINT32 fat_len;
+  UINT32 fat_count;
   UINT32 heap;
   UINT32 clusters;
   UINT32 cluster_sectors;
@@ -52,6 +60,11 @@ typedef struct {
   UINT8 up_ok;     /* the table loaded and its checksum matched */
   UINT16 up_from[EXFAT_UPCASE_MAX];
   UINT16 up_to[EXFAT_UPCASE_MAX];
+  /* Allocation bitmap cached from root entry 0x81; required for writes. */
+  UINT32 bitmap_cluster;
+  UINT64 bitmap_len;
+  UINT8 bitmap_ok;
+  UINT8 writable;
   /* Node table: one heap block of node_cap entries, of which `used` are live.
    * Inode numbers are indices into it, so growth copies the live part to a
    * larger block and the numbers stay valid. */

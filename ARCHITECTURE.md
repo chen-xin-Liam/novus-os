@@ -323,8 +323,9 @@ flowchart TB
     MOUNT --> ROOT
     ROOT --> N["NovusFS（可写根）<br/>双 superblock + WAL + Merkle"]
     ROOT --> E["ext4（读 + mkfs + mount）"]
-    ROOT --> F["FAT12/16/32（只读，8.3 短名）"]
+    ROOT --> F["FAT12/16/32（读写，VFAT 长名）"]
     ROOT --> I["ISO9660 / Joliet（只读，优先 Joliet）"]
+    ROOT --> X["exFAT（读写，需分配位图）"]
     ROOT --> NT["NTFS：仅枚举值，无后端"]
 
     CFG["/.novusfs/mounts.json<br/>≤4 KiB · ≤8 条 · 白名单 6 条<br/>启动读取，运行时不回写"] -.-> MOUNT

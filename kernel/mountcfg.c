@@ -517,12 +517,15 @@ static int mount_kind(const char *path, blkdev_t *dev, const char *logical,
   switch (kind) {
   case FS_EXFAT:
     if (exfat_mount(view, &ctx->exfat, dev) != 0) goto mount_failed;
-    readonly = 1;
+    /* exFAT is writable when the medium allows it and a valid allocation
+     * bitmap was loaded; an explicit ro mount or read-only device still
+     * forces the mount table entry read-only. */
+    if (view->readonly != 0u) readonly = 1;
     break;
   case FS_FAT:
     if (fat_mount(&ctx->fat, dev) != 0) goto mount_failed;
     fat_vfs_init(view, &ctx->fat);
-    readonly = 1;
+    if (view->readonly != 0u) readonly = 1;
     break;
   case FS_ISO9660:
     if (iso9660_mount(&ctx->iso, dev) != 0) goto mount_failed;

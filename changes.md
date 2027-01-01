@@ -1,5 +1,13 @@
 # Changes
 
+## FAT12/16/32 与 exFAT 可写 VFS
+
+- `fs/fat/fat.c`：在原有只读 FAT12/16/32 与调试写路径之外补齐完整 VFS 写实现——FAT12/16/32 表项读写（双 FAT 同步、FAT12 12 位表项跨字节保留相邻项）、簇分配/链释放、目录槽查找与扩展、VFAT 长名（LFN）编码与 `~N` 短别名生成、UTF-8 到 UTF-16 转换、`creat/mkdir/unlink/write/trunc/rename/sync`；稀疏写补零、跨簇写与失败回滚。
+- `fs/fat/vfs_fat.c`：挂上读写 hook，`view->readonly`/`persistent` 随可写介质变化；只读设备仍保持只读。
+- `fs/exfat/exfat.c`：补齐 exFAT 可写支持——allocation bitmap 分配与释放、FAT 双副本更新、目录项集（校验和/name hash）生成、UTF-8→UTF-16 长名、目录链扩展、稀疏写与簇链增长、`creat/mkdir/unlink/write/trunc/rename/sync`；修复 `stream_seek` 非连续/连续流回退定位错误（写目录项集时先读后续条目再回写前项会写错簇）。
+- `kernel/mountcfg.c`：不再强制 FAT/exFAT 只读；尊重显式 `ro`、Live 映像、只读设备以及后端自身上报的只读状态（例如缺少分配位图的 exFAT）。
+- 测试：新增 `scripts/fat-rw-selftest.{c,sh}`（FAT12/FAT16/FAT32 三卷合计 303 checks，覆盖读写、稀疏写、长中文名、mkdir/unlink/rename/trunc、根目录扩展、重挂载持久化、只读设备拒绝写）与 `scripts/exfat-rw-selftest.{c,sh}`（92 checks，同样覆盖读写与重挂载持久化）；既有 `fat-write-selftest`（50 checks）、`fat-statfs-selftest`、`exfat-statfs-selftest`（18 checks）、`exfat-upcase-selftest`（404 checks）保持通过；两者登记进 `scripts/ci_host.py`。
+
 ## ARM64：桌面版与服务器版 UEFI 应用
 
 - 新增 `arch/arm64/port/` 共享平台层（UEFI 控制台/GOP/键盘指针/固件时间/ResetSystem/通用定时器 uptime）、帧缓冲绘制与自研 5×7 字模、桌面终端与服务器控制台共用命令引擎，以及 Desktop / Server 两个可引导 PE32+/ARM64 UEFI 前端。
