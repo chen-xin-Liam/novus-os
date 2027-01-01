@@ -43,6 +43,12 @@ int https_get_ex(UINT32 ip, UINT16 port, const char *host, const char *path,
 int https_get(UINT32 ip, UINT16 port, const char *host, const char *path,
               UINT64 now_unix, UINT8 *out, UINT32 cap);
 
+/* HTTP/3 (QUIC v1 over UDP) GET. Returns >0 on success with the same
+ * HTTP/1.1-shaped byte stream as https_get_ex, or -1 on failure so the caller
+ * can fall back to the TCP TLS path. Requires the installed cabundle. */
+int https_get_h3_ex(UINT32 ip, UINT16 port, const char *host, const char *path,
+                    const char *cookie, UINT64 now_unix, UINT8 *out, UINT32 cap);
+
 /* Perform a plain HTTP/1.0 GET over bare TCP and write the raw response (status
  * line, headers, body) into out[cap]. Same request bytes as https_get; there is
  * no handshake and no trust anchor to check, which is what an http:// URL
