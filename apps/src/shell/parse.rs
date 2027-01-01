@@ -479,7 +479,7 @@ fn finish_word(
         } else {
             let o = push_bytes(scratch, spos, &w[..*wlen]);
             match *redir_mode {
-                1 => *in_off = Some(o),
+                1 | 4 => *in_off = Some(o),
                 2 | 3 => {
                     *out_off = Some(o);
                     *append_flag = *redir_mode == 3;
@@ -501,7 +501,7 @@ fn finish_word(
         if *redir_mode != 0 {
             let o = push_bytes(scratch, spos, b"");
             match *redir_mode {
-                1 => *in_off = Some(o),
+                1 | 4 => *in_off = Some(o),
                 2 | 3 => {
                     *out_off = Some(o);
                     *append_flag = *redir_mode == 3;
@@ -535,6 +535,7 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
     let mut redir_mode = 0u8;
     let mut too_long = false;
     let mut bad_fd = false;
+    let mut saw_heredoc = false;
 
     let mut offs: [(usize, usize); MAX_ARGS] = [(0, 0); MAX_ARGS];
     let mut argc = 0usize;
@@ -932,6 +933,18 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
                  * "cmd < file" into "cmd file" with no input redirection. */
                 in_word = false;
             }
+            if i + 1 < len && seg[i + 1] == b'<' {
+                /* `<<DELIM` heredoc: the next word is the delimiter, not a
+                 * path. The body is collected by the line reader
+                 * (Shell::collect_heredoc) before the statement runs. */
+                redir_mode = 4;
+                saw_heredoc = true;
+                i += 2;
+                if i < len && seg[i] == b'-' {
+                    i += 1; /* <<- */
+                }
+                continue;
+            }
             redir_mode = 1;
             i += 1;
             continue;
@@ -1014,6 +1027,7 @@ pub fn parse_command<'a>(shell: &mut Shell, seg: &[u8], scratch: &'a mut [u8]) -
         cmd.redir_out = Some(&scratch[o.0..o.1]);
         cmd.append = append_flag;
     }
+    cmd.heredoc = saw_heredoc;
     cmd
 }
 

@@ -9065,7 +9065,7 @@ pub fn help_list_builtins(out: &mut dyn Sink) {
     putc(out, b'\n');
     puts(
         out,
-        "Pipes (|), redirection (> >> <), command substitution $(...),\nand $VAR expansion are supported. Run `help <name>` or `man <name>` for detailed usage.\n",
+        "Pipes (|), redirection (> >> < <<heredoc), command substitution $(...),\nand $VAR expansion are supported. Run `help <name>` or `man <name>` for detailed usage.\n",
     );
     puts(out, "Topics: about licenses shortcuts software backup bsod feedback\n");
     puts(out, "Search with 'help -k WORD'.\n");
