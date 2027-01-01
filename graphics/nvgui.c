@@ -554,7 +554,10 @@ void ng_menu_open(ng_widget_t *w, INT32 x, INT32 y, INT32 screen_w,
     if (label == 0 || (w->u.menu.flags[i] & NG_MENU_SEPARATOR) != 0u) {
       continue;
     }
-    tw = (INT32)nd_text_width(label, 1) + 30;
+    tw = (INT32)nd_text_width(label, 1) + 32;
+    if ((w->u.menu.flags[i] & NG_MENU_CHECKED) != 0u) {
+      tw += 10;
+    }
     if (tw > mw) {
       mw = tw;
     }
@@ -1825,11 +1828,17 @@ static void draw_menu(ng_widget_t *w) {
       nd_round_rect(s, nd_rect(w->abs.x + 4, yy, w->abs.w - 8, rh - 2), 5,
                     t->ctrl_hover);
     }
+    if ((flags & NG_MENU_CHECKED) != 0u) {
+      nd_round_rect(s, nd_rect(w->abs.x + 8, yy + (rh - 6) / 2, 6, 6), 3,
+                    t->accent);
+    }
     if (label != 0 && label[0] != '\0') {
       nd_color_t fg = (flags & NG_MENU_DISABLED) != 0u ? t->text_dim
                     : (flags & NG_MENU_DANGER) != 0u ? nd_tokens()->danger
                                                      : t->text;
-      nd_text(s, w->abs.x + 16, yy + 5, label, fg, 1);
+      INT32 lx = w->abs.x + ((flags & NG_MENU_CHECKED) != 0u ? 18 : 16);
+
+      nd_text(s, lx, yy + 5, label, fg, 1);
     }
     yy += rh;
   }

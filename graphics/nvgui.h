@@ -103,11 +103,12 @@ typedef enum {
 } ng_type_t;
 
 /* Context menu items are fixed-size static tables: no allocation in the
- * input path, and at most eight actions per popup. */
-#define NG_MENU_MAX 8u
+ * input path. Large enough for rich desktop/application context menus. */
+#define NG_MENU_MAX 20u
 #define NG_MENU_DISABLED 0x01u
 #define NG_MENU_DANGER   0x02u
 #define NG_MENU_SEPARATOR 0x04u
+#define NG_MENU_CHECKED  0x08u
 
 /* Glyphs are drawn from primitives, never loaded from a resource: one
  * monochrome shape set that recolours with the theme and needs no bitmap
