@@ -153,6 +153,32 @@ int    net_ftp_data_connected(void);
 void   net_ftp_input(const UINT8 *p, UINT32 len, UINT32 src);
 void   net_ftp_tick(void);
 
+/* ---- built-in SMB2/SMB 2.1 file server (port 445) ---------------------- */
+
+typedef struct {
+  UINT32 active;
+  UINT32 port;
+  UINT32 connected;
+  UINT32 connections;
+  UINT32 requests;
+  UINT32 reads;
+  UINT32 writes;
+  UINT32 dialect;
+} user_smb_status_t;
+
+int    net_smb_start(UINT16 port);   /* 0 ok, -1 no active NIC */
+void   net_smb_stop(void);
+int    net_smb_active(void);
+UINT16 net_smb_port(void);
+int    net_smb_connected(void);
+UINT32 net_smb_connections(void);
+UINT32 net_smb_requests(void);
+UINT32 net_smb_reads(void);
+UINT32 net_smb_writes(void);
+UINT32 net_smb_dialect(void);
+void   net_smb_input(const UINT8 *p, UINT32 len, UINT32 src);
+void   net_smb_tick(void);
+
 /* ---- DNS: one A query over UDP ---------------------------------------- */
 
 /* Fixed local port for the single outstanding query; UDP replies are matched

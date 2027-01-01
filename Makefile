@@ -273,6 +273,7 @@ kernel/sysapps.c \
        drivers/net/net_http3.c \
        drivers/net/net_proto.c \
        drivers/net/net_ftp.c \
+       drivers/net/net_smb.c \
        wm/novus-wm/nwm.c \
        wm/novus-wm/nwm_demo.c \
        fs/novusfs/super.c \

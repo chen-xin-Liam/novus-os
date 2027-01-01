@@ -1793,6 +1793,71 @@ pub fn cmd_ftpd(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn
     2
 }
 
+pub fn cmd_smbd(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc == 2 && (cmd.argv[1] == b"--help" || cmd.argv[1] == b"-h") {
+        super::cmds::help_print_topic(b"smbd", out);
+        return 0;
+    }
+    let sub: &[u8] = if cmd.argc >= 2 { cmd.argv[1] } else { b"start" };
+    if sub == b"stop" {
+        if sys::smbd_stop() == 0 {
+            puts(out, "smbd: stopped\n");
+            return 0;
+        }
+        puts(out, "smbd: stop failed\n");
+        return 1;
+    }
+    if sub == b"status" {
+        let mut st = sys::SmbdStatus::default();
+        if sys::smbd_status(&mut st) != 0 {
+            puts(out, "smbd: status unavailable\n");
+            return 1;
+        }
+        if st.active == 0 {
+            puts(out, "smbd: inactive\n");
+        } else {
+            puts(out, "smbd: active port=");
+            put_dec(out, st.port as u64);
+            puts(out, " conn=");
+            puts(out, if st.connected != 0 { "connected" } else { "idle" });
+            puts(out, " connections=");
+            put_dec(out, st.connections as u64);
+            puts(out, " requests=");
+            put_dec(out, st.requests as u64);
+            puts(out, " reads=");
+            put_dec(out, st.reads as u64);
+            puts(out, " writes=");
+            put_dec(out, st.writes as u64);
+            puts(out, " dialect=0x");
+            put_hex(out, st.dialect as u64, 4);
+            puts(out, "\n");
+        }
+        return 0;
+    }
+    if sub == b"start" && (cmd.argc == 2 || cmd.argc == 3) {
+        let mut port: u16 = 445;
+        if cmd.argc == 3 {
+            match np_u16(cmd.argv[2]) {
+                Some(p) if p != 0 => port = p,
+                _ => {
+                    puts(out, "smbd: invalid port\n");
+                    return 2;
+                }
+            }
+        }
+        if sys::smbd_start(port) == 0 {
+            puts(out, "smbd: listening on port ");
+            put_dec(out, port as u64);
+            puts(out, " (SMB2.0.2/2.1, anonymous/NTLMSSP guest, kernel root share)\n");
+            return 0;
+        }
+        puts(out, "smbd: failed to start (check network link)\n");
+        return 1;
+    }
+    puts(out, "usage: smbd [start [PORT]|stop|status]\n");
+    2
+}
+
 /// Shareable, allow-listed counters only. No logs, paths, task names,
 /// identity, adapter identifiers, addresses or environment variables.
 pub fn cmd_health(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {

@@ -119,7 +119,7 @@ pub fn transport_call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
 pub fn is_transport(nr: u64) -> bool {
     matches!(nr, 1 | 2 | 4 | 5 | 6 | 7 | 27 | 38 | 40 |
                  44 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 59 |
-                 60 | 66 | 67 | 83 | 84 | 85 | 86)
+                 60 | 66 | 67 | 83 | 84 | 85 | 86 | 87)
 }
 
 /// One operation, by whichever path it travels on.
@@ -217,6 +217,40 @@ pub fn ftpd_status(status: &mut FtpdStatus) -> i64 {
         0,
         status as *mut FtpdStatus as u64,
         core::mem::size_of::<FtpdStatus>() as u64,
+    )
+}
+
+/* ---- built-in SMB2 server (SYS_SMBD) ---- */
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SmbdStatus {
+    pub active: u32,
+    pub port: u32,
+    pub connected: u32,
+    pub connections: u32,
+    pub requests: u32,
+    pub reads: u32,
+    pub writes: u32,
+    pub dialect: u32,
+}
+
+const _: [(); 32] = [(); core::mem::size_of::<SmbdStatus>()];
+
+pub fn smbd_start(port: u16) -> i64 {
+    call(87, 0, port as u64, 0, 0)
+}
+
+pub fn smbd_stop() -> i64 {
+    call(87, 1, 0, 0, 0)
+}
+
+pub fn smbd_status(status: &mut SmbdStatus) -> i64 {
+    call(
+        87,
+        2,
+        0,
+        status as *mut SmbdStatus as u64,
+        core::mem::size_of::<SmbdStatus>() as u64,
     )
 }
 

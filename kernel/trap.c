@@ -1829,6 +1829,46 @@ static void sys_ftpd_call(trap_frame_t *f) {
   f->rax = (UINT64)-1;
 }
 
+/* SYS_SMBD: control the built-in SMB2 server. op 0 start(port), 1 stop,
+ * 2 status (copies user_smb_status_t to rdx when rcx is large enough). */
+static void sys_smbd_call(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT64 op = f->rdi;
+  UINT16 port = (UINT16)f->rsi;
+
+  if (op == 0u) {
+    f->rax = (UINT64)(INT64)net_smb_start(port);
+    return;
+  }
+  if (op == 1u) {
+    net_smb_stop();
+    f->rax = 0u;
+    return;
+  }
+  if (op == 2u) {
+    user_smb_status_t st;
+    if (t == NULL || f->rcx < sizeof(st) || f->rdx == 0u) {
+      f->rax = (UINT64)-1;
+      return;
+    }
+    st.active = (UINT32)net_smb_active();
+    st.port = (UINT32)net_smb_port();
+    st.connected = (UINT32)net_smb_connected();
+    st.connections = net_smb_connections();
+    st.requests = net_smb_requests();
+    st.reads = net_smb_reads();
+    st.writes = net_smb_writes();
+    st.dialect = net_smb_dialect();
+    if (user_copy(t->cr3, f->rdx, &st, sizeof(st), 1) != 0) {
+      f->rax = (UINT64)-1;
+      return;
+    }
+    f->rax = 0u;
+    return;
+  }
+  f->rax = (UINT64)-1;
+}
+
 /* Serial console for the no-graphics shell. op 0 writes a byte buffer to
  * COM1 (raw: the driver turns '\\n' into CRLF); op 1 drains the RX queue
  * into a buffer, non-blocking, and returns the byte count (0 when empty).
@@ -2297,6 +2337,7 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_SANDBOX, "sandbox", sys_sandbox},
     {SYS_NETPROTO, "netproto", sys_netproto_call},
     {SYS_FTPD, "ftpd", sys_ftpd_call},
+    {SYS_SMBD, "smbd", sys_smbd_call},
     {SYS_DMESG, "dmesg", sys_dmesg},
     {SYS_LSEEK, "lseek", sys_fs_lseek},
     {SYS_PS, "ps", sys_ps},

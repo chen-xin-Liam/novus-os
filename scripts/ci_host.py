@@ -441,6 +441,11 @@ OPTIONAL_SHELL = (
     # Built-in FTP server loopback test: banner/login, PASV, RETR, STOR,
     # LIST, path commands, rename/delete and QUIT over the real server code.
     "ftp-srv-selftest.sh",
+    # Built-in SMB2/SMB 2.1 server loopback test: dialect 2.1/2.0.2 negotiate,
+    # anonymous + NTLMSSP/SPNEGO guest session setup, tree connect, create,
+    # read/write/flush/close, query info/directory pagination and glob, echo,
+    # tree disconnect, logoff and restart over the real server code.
+    "smb-srv-selftest.sh",
     # IPv4 fragments: a datagram split by the path MTU is reassembled (in any
     # order, with the byte count as the completion test) instead of having its
     # tail dropped and its head handed up as a whole datagram whose transport
