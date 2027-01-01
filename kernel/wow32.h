@@ -22,7 +22,7 @@
 #define WOW32_STACK_TOP  0x80000000ULL
 #define WOW32_STACK_SIZE 0x00020000ULL
 #define WOW32_THUNK_LEN  16u
-#define WOW32_MAX_APIS   256u
+#define WOW32_MAX_APIS   384u
 
 /* Called by trap_dispatch for the int 0x80 marker. */
 void wow32_syscall(trap_frame_t *f);

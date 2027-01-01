@@ -308,7 +308,8 @@ static int imports(vm_space_t *sp, const pe32_info_t *info, UINT32 base) {
   if (rva == 0u || size < 20u) return 0;
   /* One page of 16-byte thunks. The last slot is the "unsupported import"
    * stub, so the table can never index past the page. */
-  if (map_pages(sp, WOW32_THUNK_VA, 1u, NULL, 0u, 0u,
+  if (map_pages(sp, WOW32_THUNK_VA,
+                (WOW32_MAX_APIS * WOW32_THUNK_LEN + 4095u) / 4096u, NULL, 0u, 0u,
                 VM_PROT_WRITE | VM_PROT_USER | VM_PROT_EXEC) != 0) {
     return PE32_ENOMEM;
   }

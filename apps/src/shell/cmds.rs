@@ -6351,9 +6351,11 @@ fn winapp_path<'a>(leaf: &[u8], buf: &'a mut [u8; PATH_MAX]) -> Option<&'a str> 
     core::str::from_utf8(&buf[..n]).ok()
 }
 
-// Identify the PE32 envelope without loading or running the executable. Full
-// section, import and relocation validation belongs to the kernel loader.
-fn is_pe32(fd: u64, dos: &[u8], size: u64) -> bool {
+// Identify a Windows PE executable envelope without loading or running it.
+// Both 32-bit PE32 (i386, runs through WOW32) and 64-bit PE32+ (amd64, runs
+// through the Win64 PE loader) are accepted; DLLs are refused. Full section,
+// import and relocation validation belongs to the kernel loader.
+fn is_pe_executable(fd: u64, dos: &[u8], size: u64) -> bool {
     if dos.len() < 64 || !dos.starts_with(b"MZ") {
         return false;
     }
@@ -6365,9 +6367,14 @@ fn is_pe32(fd: u64, dos: &[u8], size: u64) -> bool {
     let sections = u16::from_le_bytes([header[6], header[7]]) as u64;
     let optional = u16::from_le_bytes([header[20], header[21]]) as u64;
     let flags = u16::from_le_bytes([header[22], header[23]]);
-    header.starts_with(b"PE\0\0\x4c\x01") && header[24..26] == [0x0b, 0x01]
+    let magic = [header[24], header[25]];
+    let valid_format = header.starts_with(b"PE\0\0")
+        && ((&header[4..6] == b"\x4c\x01" && magic == [0x0b, 0x01] && optional >= 96)
+            || (&header[4..6] == b"\x64\x86" && magic == [0x0b, 0x02] && optional >= 112));
+    valid_format
         && flags & 0x2002 == 0x0002 // executable, not a DLL
-        && sections > 0 && optional >= 96 && off as u64 + 24 + optional + 40 * sections <= size
+        && sections > 0
+        && off as u64 + 24 + optional + 40 * sections <= size
 }
 
 fn copy_executable(input: u64, output: u64, expected: u64, out: &mut dyn Sink) -> Result<(), i64> {
@@ -6403,8 +6410,8 @@ fn install_executable(input: u64, target: &str, preview: bool, out: &mut dyn Sin
     let info = fs::fstat(input)?;
     let mut dos = [0u8; 64];
     if info.mode != fs::MODE_FILE || fs::pread(input, &mut dos, 0) != 64 ||
-        !is_pe32(input, &dos, info.size) {
-        puts(out, "install: expected an i386 PE32 executable\n");
+        !is_pe_executable(input, &dos, info.size) {
+        puts(out, "install: expected a PE32 (x86) or PE32+ (x64) executable\n");
         return Err(sys::SVC_EINVAL);
     }
     if fs::stat(target).is_some() { return Err(sys::SVC_EEXIST); }
