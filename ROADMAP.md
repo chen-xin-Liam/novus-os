@@ -435,3 +435,5 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | v1.2 | 2026-12-31 | 第 692 批：新增 NCOpenGL CPU 固定点 OpenGL 1.x 子集（`include/ncgl/ncgl.h`、`include/ncgl/ncgl.hpp`、`drivers/gpu/drm/ncgl.c`）、`SYS_NCGL=83` 内核网关与 cppcc `ncgl_call` 内建；宿主 C/C++ 用例 55 checks + PASS，`check_svc_abi` 17/17；G-H12/P5-01 更新为部分。 |
 | v1.3 | 2027-01-01 | ARM64 桌面版与服务器版 UEFI 应用：新增 `arch/arm64/port/` 共享平台/图形/命令层、`NOVUS-ARM64-DESKTOP.EFI`、`NOVUS-ARM64-SERVER.EFI` 及 smoke 镜像，配套 Desktop/Server ISO、CI 构建与 `arm64-port-selftest.sh` 宿主机回归；内核核心/Rust 应用仍未移植。 |
 
+
+| v1.4 | 2027-01-01 | 第 694 批：OOBE 首次设置向导体验完善（语言/时区联动、外观预览、条款滚动、账户校验、汇总更改入口）与首次启动修复（SYSAPP_RESERVE_BLOCKS 预留 2 MiB 防止 8 MiB 系统分区写满；mkfat FAT16 32 MiB ESP BPB TotSec32 修复），QEMU q35 全流程与实盘落盘验证通过。 |

@@ -20,6 +20,9 @@ use novus_apps::{ipc, lang, sinfo, sys, terms_text, ui, wm};
 const KEY_BACK: u32 = wm::KEY_BACK;
 const KEY_ENTER: u32 = wm::KEY_ENTER;
 const KEY_TAB: u32 = wm::KEY_TAB;
+const MOD_SHIFT: u8 = 0x01;
+const MOD_CTRL: u8 = 0x02;
+const MOD_ALT: u8 = 0x04;
 
 const DESIGN_W: i16 = 780;
 const DESIGN_H: i16 = 560;
@@ -63,9 +66,24 @@ const TERMS_VISIBLE: usize = 7;
  * override the way the settings swatches are. */
 const ACCENTS: [u32; 5] = [0x2F6FED, 0x0F7B6C, 0x7A4FD0, 0xC0501E, 0xD4A017];
 
+/* Common zones offered as one-click chips on the time-zone page. The ±
+ * stepper above still reaches every whole-hour offset the kernel accepts;
+ * these cover the cities most people pick, without forcing New York or
+ * Los Angeles users to click minus ten or more times. */
+const TZ_PRESETS: [(i64, &str, &str); 6] = [
+    (8, "北京", "Beijing"),
+    (9, "东京", "Tokyo"),
+    (0, "伦敦", "London"),
+    (1, "巴黎", "Paris"),
+    (-5, "纽约", "New York"),
+    (-8, "洛杉矶", "Los Angeles"),
+];
+
 struct State {
     step: usize,
+    max_step: usize, /* furthest page reached; earlier pages stay clickable */
     tz: i64,    /* whole hours, -TZ_MAX .. +TZ_MAX, the range the kernel applies */
+    tz_touched: bool, /* the user chose a zone; do not override it by language */
     mode: u8,   /* 0 light, 1 dark, 2 follow time */
     accent: u32,
     username: [u8; 32],
@@ -75,6 +93,7 @@ struct State {
     confirm: [u8; 64],
     conf_len: usize,
     focus: u8,
+    show_pass: bool,
     terms_accepted: bool,
     terms_scroll: usize,
     error: &'static str,
@@ -161,30 +180,47 @@ fn option_rect(i: usize) -> (i16, i16, i16, i16) {
     (ui::px(CONTENT_X), row_y(i), content_w(), ui::px(54))
 }
 
-/* Whole-hour stepper. The kernel shifts the display by any offset in
- * -RTC_TZ_MAX .. +RTC_TZ_MAX, but this page only ever offered the two rows
- * above, so anyone outside UTC and UTC+8 had to find the shell's `tz`
- * command to set their own zone. */
+/* Time-zone page: a large current-zone card with a whole-hour stepper,
+ * followed by one-click common-city chips. The kernel shifts the display by
+ * any offset in -RTC_TZ_MAX .. +RTC_TZ_MAX; the stepper reaches every one,
+ * while the chips cover the cities people usually choose first. */
 fn tz_box_rect() -> (i16, i16, i16, i16) {
-    (ui::px(CONTENT_X), ui::px(240), content_w(), ui::px(84))
+    (ui::px(CONTENT_X), ui::px(100), content_w(), ui::px(112))
 }
 
 fn tz_dec_rect() -> (i16, i16, i16, i16) {
     let (x, y, w, _) = tz_box_rect();
 
-    (x + w - ui::px(104), y + ui::px(32), ui::px(42), ui::px(30))
+    (x + w - ui::px(118), y + ui::px(42), ui::px(48), ui::px(34))
 }
 
 fn tz_inc_rect() -> (i16, i16, i16, i16) {
     let (x, y, w, _) = tz_box_rect();
 
-    (x + w - ui::px(52), y + ui::px(32), ui::px(42), ui::px(30))
+    (x + w - ui::px(60), y + ui::px(42), ui::px(48), ui::px(34))
+}
+
+fn tz_chip_rect(i: usize) -> (i16, i16, i16, i16) {
+    let gap = ui::px(12);
+    let cw = (content_w() - gap * 2) / 3;
+
+    (ui::px(CONTENT_X) + (i % 3) as i16 * (cw + gap),
+     ui::px(248) + (i / 3) as i16 * ui::px(68), cw, ui::px(58))
 }
 
 fn tz_label<'a>(hours: i64, buf: &'a mut [u8; 9]) -> &'a str {
     let n = novus_apps::tzfmt::format_hours(hours, &mut buf[..]).unwrap_or(0);
 
     core::str::from_utf8(&buf[..n]).unwrap_or("UTC")
+}
+
+fn tz_city(hours: i64) -> &'static str {
+    for (h, zh, en) in TZ_PRESETS {
+        if h == hours {
+            return ui::l(zh, en);
+        }
+    }
+    ui::l("自定义整点偏移", "Custom whole-hour offset")
 }
 
 fn accent_rect(i: usize) -> (i16, i16, i16, i16) {
@@ -197,9 +233,19 @@ fn accent_rect(i: usize) -> (i16, i16, i16, i16) {
      ui::px(336), d, d)
 }
 
+fn appearance_preview_rect() -> (i16, i16, i16, i16) {
+    (ui::px(CONTENT_X), ui::px(388), content_w(), ui::px(80))
+}
+
 fn field_rect(i: usize) -> (i16, i16, i16, i16) {
     (ui::px(CONTENT_X) + ui::px(112), ui::px(126) + i as i16 * ui::px(52),
      ui::px(320), ui::px(32))
+}
+
+/* The account page's "show passwords" toggle, between the last field and
+ * the validation hint. */
+fn show_pass_rect() -> (i16, i16, i16, i16) {
+    (ui::px(CONTENT_X), ui::px(268), ui::px(170), ui::px(22))
 }
 
 /* Terms card, checkbox and page indicator. */
@@ -208,6 +254,21 @@ fn terms_box_rect() -> (i16, i16, i16, i16) {
 }
 fn terms_check_rect() -> (i16, i16, i16, i16) {
     (ui::px(CONTENT_X) + ui::px(16), ui::px(378), ui::px(22), ui::px(22))
+}
+fn terms_toggle_rect() -> (i16, i16, i16, i16) {
+    (ui::px(CONTENT_X), ui::px(372), ui::px(310), ui::px(32))
+}
+
+/* Summary rows are clickable shortcuts back to the page they describe. */
+fn summary_row_rect(i: usize) -> (i16, i16, i16, i16) {
+    (ui::px(CONTENT_X), ui::px(104) + i as i16 * ui::px(38),
+     content_w(), ui::px(34))
+}
+
+/* Completed/visited rail pages stay clickable; future pages do not. */
+fn rail_item_rect(i: usize) -> (i16, i16, i16, i16) {
+    (ui::px(10), ui::px(150) + i as i16 * ui::px(38) - ui::px(6),
+     ui::px(RAIL_W) - ui::px(20), ui::px(32))
 }
 
 /* ---- painting ---------------------------------------------------------- */
@@ -258,36 +319,87 @@ fn field(w: &mut wm::Win, i: usize, label: &str, value: &str, masked: bool,
     }
 }
 
+fn draw_check(w: &mut wm::Win, x: i16, y: i16, color: u32) {
+    /* The frame protocol has no diagonal primitive, so the tick is stepped
+     * from short horizontal strokes. */
+    w.shape(wm::OP_HLINE, x + ui::px(3), y + ui::px(8), ui::px(3), ui::px(2), color);
+    w.shape(wm::OP_HLINE, x + ui::px(5), y + ui::px(10), ui::px(3), ui::px(2), color);
+    w.shape(wm::OP_HLINE, x + ui::px(7), y + ui::px(12), ui::px(3), ui::px(2), color);
+    w.shape(wm::OP_HLINE, x + ui::px(9), y + ui::px(10), ui::px(3), ui::px(2), color);
+    w.shape(wm::OP_HLINE, x + ui::px(11), y + ui::px(8), ui::px(3), ui::px(2), color);
+    w.shape(wm::OP_HLINE, x + ui::px(13), y + ui::px(6), ui::px(3), ui::px(2), color);
+}
+
+fn draw_preview(w: &mut wm::Win) {
+    let (x, y, ww, hh) = appearance_preview_rect();
+
+    w.round_fill(x, y, ww, hh, 8, ui::card_bg());
+    w.round_frame(x, y, ww, hh, 8, ui::line());
+    w.text(x + ui::px(14), y + ui::px(8), ui::dim(), ui::l("实时预览", "Live preview"));
+    let dx = x + ui::px(14);
+    let dy = y + ui::px(30);
+    let dw = ww - ui::px(28);
+    let dh = ui::px(36);
+
+    w.round_fill(dx, dy, dw, dh, 5, ui::canvas());
+    w.round_frame(dx, dy, dw, dh, 5, ui::line());
+    let mx = dx + ui::px(10);
+    let my = dy + ui::px(6);
+
+    w.round_fill(mx, my, ui::px(150), ui::px(24), 4, ui::card_bg());
+    w.round_frame(mx, my, ui::px(150), ui::px(24), 4, ui::line());
+    w.round_fill(mx + ui::px(8), my + ui::px(6), ui::px(12), ui::px(12), 6, ui::accent());
+    w.text(mx + ui::px(26), my + ui::px(5), ui::text(), ui::l("示例窗口", "Sample window"));
+    w.round_fill(mx + ui::px(114), my + ui::px(7), ui::px(28), ui::px(10), 3, ui::accent());
+    if dw > ui::px(250) {
+        w.text(dx + ui::px(174), dy + ui::px(11), ui::dim(),
+               ui::l("主题和强调色即时生效", "Theme and accent apply instantly"));
+    }
+}
+
+fn footer_hint(st: &State) -> &'static str {
+    match st.step {
+        0 => ui::l("方向键选择语言 · Enter 继续", "Arrows select language · Enter continues"),
+        1 => ui::l("←→ 微调 · ↑↓ 常用城市", "←→ fine-tune · ↑↓ common cities"),
+        2 => ui::l("↑↓ 主题 · ←→ 强调色", "↑↓ theme · ←→ accent"),
+        3 => ui::l("↑↓ 滚动条款 · 空格勾选", "↑↓ scroll terms · Space accepts"),
+        4 => ui::l("Tab 切换输入框 · Enter 下一步", "Tab switches fields · Enter continues"),
+        _ => ui::l("点击“更改”可返回调整", "Click Change to adjust"),
+    }
+}
+
 fn draw_rail(w: &mut wm::Win, st: &State) {
-    let cw = ui::cw();
     let ch = ui::ch();
 
     w.fill(0, 0, ui::px(RAIL_W), ch, ui::card_bg());
     w.fill(ui::px(RAIL_W) - 1, 0, 1, ch, ui::line());
     w.text(ui::px(24), ui::px(26), ui::text(), "Novus OS");
     w.text(ui::px(24), ui::px(46), ui::dim(), ui::l("首次设置", "First-run setup"));
-    let _ = cw;
     for i in 0..STEPS {
         let y = ui::px(150) + i as i16 * ui::px(38);
         let sel = i == st.step;
         let done = i < st.step;
+        let visited = i <= st.max_step;
 
         if sel {
             w.round_fill(ui::px(14), y - ui::px(6), ui::px(RAIL_W) - ui::px(28),
                          ui::px(32), 6, ui::row_sel());
         }
-        w.round_fill(ui::px(28), y + ui::px(1), ui::px(18), ui::px(18), 9,
-                     if sel { ui::accent() }
-                     else if done { ui::good() }
-                     else { ui::line() });
-        let n = [b'1' + i as u8];
-        w.text(ui::px(28) + ui::px(6), y + ui::px(4),
-               ui::on_color(if sel { ui::accent() }
-                            else if done { ui::good() }
-                            else { ui::line() }),
-               core::str::from_utf8(&n).unwrap_or(""));
+        let dot = if sel { ui::accent() }
+                  else if done { ui::good() }
+                  else { ui::line() };
+        w.round_fill(ui::px(28), y + ui::px(1), ui::px(18), ui::px(18), 9, dot);
+        if done {
+            draw_check(w, ui::px(28), y + ui::px(1), ui::on_color(dot));
+        } else {
+            let n = [b'1' + i as u8];
+            w.text(ui::px(28) + ui::px(6), y + ui::px(4), ui::on_color(dot),
+                   core::str::from_utf8(&n).unwrap_or(""));
+        }
         w.text(ui::px(56), y + ui::px(4),
-               if sel { ui::text() } else { ui::dim() },
+               if sel { ui::text() }
+               else if visited { ui::dim() }
+               else { ui::line() },
                ui::l(STEP_LABEL[i].0, STEP_LABEL[i].1));
     }
 }
@@ -312,38 +424,54 @@ fn draw(w: &mut wm::Win, st: &State) {
             option(w, 1, "English", "English interface and app captions", !zh);
             w.text(ui::px(CONTENT_X), row_y(2) + ui::px(4), ui::dim(),
                    ui::l("随时可以在设置里切换。", "You can change this later in Settings."));
+            w.text(ui::px(CONTENT_X), row_y(2) + ui::px(28), ui::dim(),
+                   ui::l("只需一两分钟；选择语言后会自动推荐相同时区的常用城市。",
+                         "Takes a minute; picking a language also suggests a matching common time zone."));
         }
         1 => {
-            option(w, 0, "UTC+00:00 · UTC", ui::l("协调世界时", "Coordinated Universal Time"),
-                   st.tz == 0);
-            option(w, 1, "UTC+08:00 · 北京", ui::l("中国标准时间", "China Standard Time"),
-                   st.tz == 8);
-
-            /* Stepper for every other offset the kernel accepts. */
+            /* Current-zone card with the whole-hour stepper. */
             let (bx, by, bw, bh) = tz_box_rect();
             let mut buf = [0u8; 9];
             let n = novus_apps::tzfmt::format_hours(st.tz, &mut buf).unwrap_or(0);
 
             w.round_fill(bx, by, bw, bh, 8, ui::card_bg());
-            w.round_frame(bx, by, bw, bh, 8, if st.tz != 0 && st.tz != 8 {
-                ui::accent()
-            } else {
-                ui::line()
-            });
-            w.text(bx + ui::px(14), by + ui::px(12), ui::dim(),
-                   ui::l("其他时区（整点，−14 … +14）", "Another zone (whole hours, -14 to +14)"));
-            /* Twice the size: this is the value the user is choosing, and at
-             * 12 px the ASCII face read as a thin smear next to the hanzi. */
-            w.text_big(bx + ui::px(14), by + ui::px(40), ui::text(),
+            w.round_frame(bx, by, bw, bh, 8, ui::accent());
+            w.text(bx + ui::px(16), by + ui::px(12), ui::dim(),
+                   ui::l("当前时区（整点，UTC−14 … UTC+14）",
+                         "Current zone (whole hours, UTC-14 to UTC+14)"));
+            w.text_big(bx + ui::px(16), by + ui::px(34), ui::text(),
                        core::str::from_utf8(&buf[..n]).unwrap_or("UTC"));
+            w.text(bx + ui::px(16), by + ui::px(80), ui::dim(), tz_city(st.tz));
             let (dx, dy, dw, dh) = tz_dec_rect();
             let (ix, iy, iw, ih) = tz_inc_rect();
 
             ui::ghost(w, dx, dy, dw, dh, "-");
             ui::ghost(w, ix, iy, iw, ih, "+");
-            w.text(ui::px(CONTENT_X), ui::px(336), ui::dim(),
+            w.text(ui::px(CONTENT_X), ui::px(222), ui::dim(),
+                   ui::l("常用时区", "Common time zones"));
+            for i in 0..TZ_PRESETS.len() {
+                let (h, _, _) = TZ_PRESETS[i];
+                let (x, y, ww, hh) = tz_chip_rect(i);
+                let sel = st.tz == h;
+                let mut hbuf = [0u8; 9];
+                let hn = novus_apps::tzfmt::format_hours(h, &mut hbuf).unwrap_or(0);
+
+                w.round_fill(x, y, ww, hh, 8,
+                             if sel { ui::row_sel() } else { ui::card_bg() });
+                w.round_frame(x, y, ww, hh, 8,
+                              if sel { ui::accent() } else { ui::line() });
+                w.text(x + ui::px(12), y + ui::px(10),
+                       if sel { ui::text() } else { ui::dim() },
+                       ui::l(TZ_PRESETS[i].1, TZ_PRESETS[i].2));
+                w.text(x + ui::px(12), y + ui::px(32), ui::dim(),
+                       core::str::from_utf8(&hbuf[..hn]).unwrap_or("UTC"));
+            }
+            w.text(ui::px(CONTENT_X), ui::px(394), ui::dim(),
                    ui::l("时区只影响显示，不改变硬件时钟。",
                          "The zone changes the clock display, not the hardware clock."));
+            w.text(ui::px(CONTENT_X), ui::px(416), ui::dim(),
+                   ui::l("用 − / + 或 ← → 可按整点微调到任意时区。",
+                         "Use - / + or ← → to fine-tune any whole-hour zone."));
         }
         2 => {
             option(w, 0, ui::l("浅色", "Light"), ui::l("白色窗口和浅色壁纸", "White windows, light wallpaper"),
@@ -370,11 +498,13 @@ fn draw(w: &mut wm::Win, st: &State) {
                                  (inner / 2) as u8, ui::on_color(ACCENTS[i]));
                 }
             }
+            draw_preview(w);
         }
         3 => {
             let lines = terms_text::lines(lang::get());
             let max_scroll = lines.len().saturating_sub(TERMS_VISIBLE);
             let top = st.terms_scroll.min(max_scroll);
+            let visible = TERMS_VISIBLE.min(lines.len().saturating_sub(top));
             let (bx, by, bw, bh) = terms_box_rect();
             w.round_fill(bx, by, bw, bh, 8, ui::card_bg());
             w.round_frame(bx, by, bw, bh, 8, ui::line());
@@ -384,13 +514,48 @@ fn draw(w: &mut wm::Win, st: &State) {
                        ui::dim(), lines[top + i]);
                 i += 1;
             }
+            /* Scrollbar and page counter so the reader always knows how much
+             * text is left instead of discovering it only by wheeling. */
+            let vis = TERMS_VISIBLE.min(lines.len()).max(1);
+            if lines.len() > TERMS_VISIBLE {
+                let sx = bx + bw - ui::px(10);
+                let sy = by + ui::px(14);
+                let sw = ui::px(4);
+                let sh = bh - ui::px(28);
+
+                w.round_fill(sx, sy, sw, sh, 2, ui::line());
+                let thumb_h = ((sh as i32 * vis as i32 / lines.len() as i32).max(12)) as i16;
+                let span = (sh - thumb_h).max(0) as i32;
+                let ty = sy + (span * top as i32 / max_scroll.max(1) as i32) as i16;
+
+                w.round_fill(sx, ty, sw, thumb_h, 2, ui::accent());
+            }
+            let py = by + bh - ui::px(24);
+            let mut b1 = [0u8; 12];
+            let mut b2 = [0u8; 12];
+            let mut b3 = [0u8; 12];
+            let first = ui::fmt_u32((top + 1) as u32, &mut b1);
+            let last = ui::fmt_u32((top + visible) as u32, &mut b2);
+            let total = ui::fmt_u32(lines.len() as u32, &mut b3);
+            let mut px = bx + ui::px(16);
+
+            w.text(px, py, ui::dim(), first);
+            px += ui::width(first);
+            w.text(px, py, ui::dim(), "-");
+            px += ui::width("-");
+            w.text(px, py, ui::dim(), last);
+            px += ui::width(last);
+            w.text(px, py, ui::dim(), " / ");
+            px += ui::width(" / ");
+            w.text(px, py, ui::dim(), total);
+
             let (cx, cy, cw, ch) = terms_check_rect();
             w.round_fill(cx, cy, cw, ch, 5,
                          if st.terms_accepted { ui::accent() } else { ui::card_bg() });
             w.round_frame(cx, cy, cw, ch, 5,
                           if st.terms_accepted { ui::accent() } else { ui::line() });
             if st.terms_accepted {
-                w.shape(wm::OP_HLINE, cx + 5, cy + 11, 13, 1, ui::on_accent());
+                draw_check(w, cx, cy, ui::on_accent());
             }
             w.text(cx + ui::px(34), cy + ui::px(2), ui::text(),
                    ui::l("我已阅读并同意", "I have read and agree"));
@@ -398,20 +563,45 @@ fn draw(w: &mut wm::Win, st: &State) {
                 w.text(ui::px(CONTENT_X), ui::px(416), ui::danger(), st.error);
             } else {
                 w.text(ui::px(CONTENT_X), ui::px(416), ui::dim(),
-                       ui::l("滚轮或上下键浏览条款", "Scroll or use Up/Down to read the terms"));
+                       ui::l("滚轮或 ↑↓ 浏览条款，空格键勾选",
+                             "Scroll or use ↑↓ to read the terms; Space accepts"));
             }
         }
         4 => {
             field(w, 0, ui::l("用户名", "User name"), as_str(&st.username, st.user_len),
                   false, st.focus == 0);
             field(w, 1, ui::l("密码", "Password"), as_str(&st.password, st.pass_len),
-                  true, st.focus == 1);
+                  !st.show_pass, st.focus == 1);
             field(w, 2, ui::l("确认密码", "Confirm password"),
-                  as_str(&st.confirm, st.conf_len), true, st.focus == 2);
+                  as_str(&st.confirm, st.conf_len), !st.show_pass, st.focus == 2);
+
+            let (tx, ty, _, _) = show_pass_rect();
+            let box_w = ui::px(18);
+
+            w.round_fill(tx, ty + ui::px(2), box_w, box_w, 4,
+                         if st.show_pass { ui::accent() } else { ui::card_bg() });
+            w.round_frame(tx, ty + ui::px(2), box_w, box_w, 4,
+                          if st.show_pass { ui::accent() } else { ui::line() });
+            if st.show_pass {
+                draw_check(w, tx, ty + ui::px(2), ui::on_accent());
+            }
+            w.text(tx + ui::px(26), ty + ui::px(4), ui::text(),
+                   ui::l("显示密码", "Show passwords"));
+
+            let mismatch = st.conf_len > 0 && (st.pass_len != st.conf_len
+                || st.password[..st.pass_len] != st.confirm[..st.conf_len]);
+            let hint_y = row_y(3) + ui::px(6);
             if !st.error.is_empty() {
-                w.text(ui::px(CONTENT_X), row_y(3) + ui::px(4), ui::danger(), st.error);
+                w.text(ui::px(CONTENT_X), hint_y, ui::danger(), st.error);
+            } else if mismatch {
+                w.text(ui::px(CONTENT_X), hint_y, ui::danger(),
+                       ui::l("两次输入的密码不一致", "The two passwords do not match"));
+            } else if st.pass_len >= 4 {
+                w.text(ui::px(CONTENT_X), hint_y, ui::good(),
+                       ui::l("密码长度已满足（至少 4 个字符），只保存在本机。",
+                             "Password length is fine (at least 4 characters); stored on this machine only."));
             } else {
-                w.text(ui::px(CONTENT_X), row_y(3) + ui::px(4), ui::dim(),
+                w.text(ui::px(CONTENT_X), hint_y, ui::dim(),
                        ui::l("密码至少 4 个字符，只保存在本机。",
                              "At least 4 characters, stored on this machine only."));
             }
@@ -439,15 +629,29 @@ fn draw(w: &mut wm::Win, st: &State) {
                  }),
                 (ui::l("账户", "Account"), as_str(&st.username, st.user_len)),
             ];
+            let change = ui::l("更改", "Change");
             for (i, (k, v)) in lines.iter().enumerate() {
                 let y = ui::px(104) + i as i16 * ui::px(38);
 
                 w.text(ui::px(CONTENT_X), y, ui::dim(), k);
                 w.text(ui::px(CONTENT_X) + ui::px(120), y, ui::text(), v);
+                if i == 1 {
+                    let city = tz_city(st.tz);
+                    w.text(ui::px(CONTENT_X) + ui::px(120) + ui::width(v) + ui::px(10), y,
+                           ui::dim(), city);
+                }
+                if i == 2 {
+                    let ax = ui::px(CONTENT_X) + ui::px(120) + ui::width(v) + ui::px(12);
+
+                    w.round_fill(ax, y + ui::px(2), ui::px(12), ui::px(12), 6, st.accent);
+                }
+                let cwid = ui::width(change);
+                w.text(ui::px(CONTENT_X) + content_w() - cwid - ui::px(6), y,
+                       ui::accent(), change);
             }
             w.text(ui::px(CONTENT_X), ui::px(280), ui::dim(),
-                   ui::l("按“完成设置”创建账户，随后进入桌面。",
-                         "Finishing creates the account and opens the desktop."));
+                   ui::l("点“更改”可返回调整；完成后创建账户并进入桌面。",
+                         "Click Change to adjust; Finish creates the account and opens the desktop."));
             if !st.error.is_empty() {
                 w.text(ui::px(CONTENT_X), ui::px(306), ui::danger(), st.error);
                 if st.err_rc != 0 {
@@ -467,9 +671,21 @@ fn draw(w: &mut wm::Win, st: &State) {
                   ui::l("上一步", "Back"));
     }
     ui::button(w, next_rect().0, next_rect().1, next_rect().2, next_rect().3,
-               if st.step + 1 == STEPS { ui::l("完成设置", "Finish") }
+               if st.step + 1 == STEPS { ui::l("完成并进入桌面", "Finish and sign in") }
                else { ui::l("下一步", "Next") },
                ui::accent());
+    let hint = footer_hint(st);
+    let hw = ui::width(hint);
+    let left = if st.step > 0 {
+        back_rect().0 + back_rect().2 + ui::px(12)
+    } else {
+        ui::px(CONTENT_X)
+    };
+    let right = next_rect().0 - ui::px(12);
+    if left + hw <= right {
+        w.text(left + (right - left - hw) / 2, footer_y() + ui::px(10),
+               ui::dim(), hint);
+    }
     w.invalidate();
 }
 
@@ -586,6 +802,22 @@ fn create_account(st: &mut State) -> (bool, &'static str) {
     (ok, msg)
 }
 
+fn go_step(st: &mut State, step: usize) {
+    st.step = step.min(STEPS - 1);
+    if st.step > st.max_step {
+        st.max_step = st.step;
+    }
+    st.error = "";
+    st.err_rc = 0;
+    st.err_rc2 = 0;
+}
+
+fn go_back(st: &mut State) {
+    if st.step > 0 {
+        go_step(st, st.step - 1);
+    }
+}
+
 fn next(w: &mut wm::Win, st: &mut State, sys_port: u64) {
     match st.step {
         0 => {
@@ -593,10 +825,10 @@ fn next(w: &mut wm::Win, st: &mut State, sys_port: u64) {
              * must not touch it. This used to flip the language on "Next",
              * so picking 简体中文 and pressing 下一步 produced an English
              * wizard (seen in the first QEMU run of the guide). */
-            st.step = 1;
+            go_step(st, 1);
         }
-        1 => st.step = 2,
-        2 => st.step = 3,
+        1 => go_step(st, 2),
+        2 => go_step(st, 3),
         3 => {
             if st.terms_accepted {
                 /* Persist acceptance through the kernel's sysinfo service so
@@ -604,14 +836,14 @@ fn next(w: &mut wm::Win, st: &mut State, sys_port: u64) {
                 if sys_port != 0 {
                     let _ = sinfo::accept_terms(sys_port);
                 }
-                st.step = 4;
+                go_step(st, 4);
             } else {
                 st.error = ui::l("请先同意使用条款", "Please accept the Terms of Use first");
             }
         }
         4 => {
             if validate(st) {
-                st.step = 5;
+                go_step(st, 5);
             }
         }
         _ => {
@@ -646,6 +878,42 @@ fn set_tz(st: &mut State, hours: i64) {
     sys::tz_set(h);
 }
 
+fn pick_tz(st: &mut State, hours: i64) {
+    st.tz_touched = true;
+    set_tz(st, hours);
+}
+
+/* New users nearly always expect their language's home region on the
+ * time-zone page: picking 简体中文 proposes Beijing (UTC+8), English proposes
+ * UTC. Once they touch the zone control themselves this suggestion must never
+ * overwrite their choice again. */
+fn choose_lang(st: &mut State, zh: bool, sys_port: u64) {
+    lang::set(if zh { lang::ZH } else { lang::EN });
+    if sys_port != 0 {
+        let _ = sinfo::set_lang(sys_port, if zh { lang::ZH } else { lang::EN });
+    }
+    if !st.tz_touched {
+        set_tz(st, if zh { 8 } else { 0 });
+    }
+    st.error = "";
+}
+
+fn near_tz_index(hours: i64) -> usize {
+    let mut best = 0usize;
+    let mut best_d = i64::MAX;
+
+    for i in 0..TZ_PRESETS.len() {
+        let d = TZ_PRESETS[i].0 - hours;
+        let d = if d < 0 { -d } else { d };
+
+        if d < best_d {
+            best_d = d;
+            best = i;
+        }
+    }
+    best
+}
+
 fn apply_theme(st: &mut State, sys_port: u64) {
     if sys_port != 0 {
         if let Some(t) = sinfo::set_theme(sys_port, sinfo::THEME_MODE, st.mode as u32) {
@@ -654,28 +922,47 @@ fn apply_theme(st: &mut State, sys_port: u64) {
     }
 }
 
+fn apply_accent(st: &mut State, idx: usize, sys_port: u64) {
+    let rgb = ACCENTS[idx.min(ACCENTS.len() - 1)];
+
+    st.accent = rgb;
+    if sys_port != 0 {
+        if sinfo::set_theme(sys_port, sinfo::THEME_ACCENT, rgb).is_some() {
+            ui::set_accent_rgb(rgb);
+        }
+    } else {
+        ui::set_accent_rgb(rgb);
+    }
+}
+
+fn accent_index(rgb: u32) -> usize {
+    for i in 0..ACCENTS.len() {
+        if ACCENTS[i] == rgb {
+            return i;
+        }
+    }
+    0
+}
+
 fn choose(w: &mut wm::Win, st: &mut State, x: i32, y: i32, sys_port: u64) {
     match st.step {
         0 => {
             for i in 0..2 {
                 if ui::inside(option_rect(i), x, y) {
-                    lang::set(if i == 0 { lang::ZH } else { lang::EN });
-                    if sys_port != 0 {
-                        let _ = sinfo::set_lang(sys_port, if i == 0 { lang::ZH } else { lang::EN });
-                    }
+                    choose_lang(st, i == 0, sys_port);
                 }
             }
         }
         1 => {
-            for i in 0..2 {
-                if ui::inside(option_rect(i), x, y) {
-                    set_tz(st, if i == 0 { 0 } else { 8 });
+            for i in 0..TZ_PRESETS.len() {
+                if ui::inside(tz_chip_rect(i), x, y) {
+                    pick_tz(st, TZ_PRESETS[i].0);
                 }
             }
             if ui::inside(tz_dec_rect(), x, y) {
-                set_tz(st, st.tz - 1);
+                pick_tz(st, st.tz - 1);
             } else if ui::inside(tz_inc_rect(), x, y) {
-                set_tz(st, st.tz + 1);
+                pick_tz(st, st.tz + 1);
             }
         }
         2 => {
@@ -687,16 +974,12 @@ fn choose(w: &mut wm::Win, st: &mut State, x: i32, y: i32, sys_port: u64) {
             }
             for i in 0..ACCENTS.len() {
                 if ui::inside(accent_rect(i), x, y) {
-                    st.accent = ACCENTS[i];
-                    if sys_port != 0
-                        && sinfo::set_theme(sys_port, sinfo::THEME_ACCENT, ACCENTS[i]).is_some() {
-                        ui::set_accent_rgb(ACCENTS[i]);
-                    }
+                    apply_accent(st, i, sys_port);
                 }
             }
         }
         3 => {
-            if ui::inside(terms_check_rect(), x, y) {
+            if ui::inside(terms_toggle_rect(), x, y) {
                 st.terms_accepted = !st.terms_accepted;
                 st.error = "";
             }
@@ -705,6 +988,24 @@ fn choose(w: &mut wm::Win, st: &mut State, x: i32, y: i32, sys_port: u64) {
             for i in 0..3 {
                 if ui::inside(field_rect(i), x, y) {
                     st.focus = i as u8;
+                }
+            }
+            if ui::inside(show_pass_rect(), x, y) {
+                st.show_pass = !st.show_pass;
+                st.error = "";
+            }
+        }
+        5 => {
+            /* Summary rows are shortcuts back to the page they describe. */
+            for i in 0..4 {
+                if ui::inside(summary_row_rect(i), x, y) {
+                    go_step(st, match i {
+                        0 => 0,
+                        1 => 1,
+                        2 => 2,
+                        _ => 4,
+                    });
+                    break;
                 }
             }
         }
@@ -740,11 +1041,21 @@ pub extern "C" fn _start() -> ! {
     } else {
         if ui::is_dark() { 1 } else { 0 }
     };
+    /* The wizard holds SYS_TZ through UID_CAP_TIME (kernel/uid.c). A
+     * refused read must not land in the offset as an errno. On a fresh
+     * system the kernel clock starts at UTC; a Chinese first-run should
+     * already propose Beijing so the user does not have to visit the time
+     * zone page just to fix an 8-hour-wrong clock. */
+    let mut initial_tz = sys::tz_hours().unwrap_or(0);
+    if lang::get() == lang::ZH && initial_tz == 0 {
+        initial_tz = 8;
+        let _ = sys::tz_set(initial_tz);
+    }
     let mut st = State {
         step: 0,
-        /* The wizard holds SYS_TZ through UID_CAP_TIME (kernel/uid.c). A
-         * refused read must not land in the offset as an errno. */
-        tz: sys::tz_hours().unwrap_or(0),
+        max_step: 0,
+        tz: initial_tz,
+        tz_touched: false,
         mode: if theme_mode <= sinfo::MODE_AUTO { theme_mode as u8 } else { 2 },
         accent: ui::accent(),
         username: [0; 32],
@@ -754,6 +1065,7 @@ pub extern "C" fn _start() -> ! {
         confirm: [0; 64],
         conf_len: 0,
         focus: 0,
+        show_pass: false,
         terms_accepted: false,
         terms_scroll: 0,
         error: "",
@@ -772,8 +1084,21 @@ pub extern "C" fn _start() -> ! {
                 wm::Ev::Mouse(m)
                     if m.kind == wm::MOUSE_DOWN && m.button == wm::BUTTON_LEFT =>
                 {
-                    if ui::inside(back_rect(), m.x, m.y) {
-                        if st.step > 0 { st.step -= 1; st.error = ""; }
+                    let mut rail_hit = false;
+
+                    for i in 0..STEPS {
+                        if i <= st.max_step && ui::inside(rail_item_rect(i), m.x, m.y) {
+                            go_step(&mut st, i);
+                            rail_hit = true;
+                            break;
+                        }
+                    }
+                    if rail_hit {
+                        draw(&mut win, &st);
+                    } else if ui::inside(back_rect(), m.x, m.y) {
+                        if st.step > 0 {
+                            go_back(&mut st);
+                        }
                         draw(&mut win, &st);
                     } else if ui::inside(next_rect(), m.x, m.y) {
                         next(&mut win, &mut st, sys_port);
@@ -792,53 +1117,142 @@ pub extern "C" fn _start() -> ! {
                     };
                     draw(&mut win, &st);
                 }
-                wm::Ev::Key(key, _) if st.step == 3 => {
-                    let max = terms_text::lines(lang::get()).len()
-                        .saturating_sub(TERMS_VISIBLE);
-                    match key {
-                        wm::KEY_UP => st.terms_scroll = st.terms_scroll.saturating_sub(1).min(max),
-                        wm::KEY_DOWN => st.terms_scroll = st.terms_scroll.saturating_add(1).min(max),
-                        wm::KEY_PGUP => st.terms_scroll = st.terms_scroll.saturating_sub(TERMS_VISIBLE).min(max),
-                        wm::KEY_PGDN => st.terms_scroll = st.terms_scroll.saturating_add(TERMS_VISIBLE).min(max),
-                        wm::KEY_HOME => st.terms_scroll = 0,
-                        wm::KEY_END => st.terms_scroll = max,
-                        0x20 => { st.terms_accepted = !st.terms_accepted; st.error = ""; }
-                        KEY_ENTER => next(&mut win, &mut st, sys_port),
-                        _ => {}
-                    }
-                    draw(&mut win, &st);
-                }
-                wm::Ev::Key(key, _) => {
-                    match key {
-                        KEY_ENTER => {
-                            if st.step == 4 {
-                                if st.focus < 2 { st.focus += 1; }
-                                else { next(&mut win, &mut st, sys_port); }
-                            } else {
-                                next(&mut win, &mut st, sys_port);
+                wm::Ev::Key(key, mods) => {
+                    let alt = (mods & MOD_ALT) != 0;
+
+                    if alt && key == wm::KEY_LEFT {
+                        if st.step > 0 {
+                            go_back(&mut st);
+                        }
+                    } else if alt && key == wm::KEY_RIGHT {
+                        next(&mut win, &mut st, sys_port);
+                    } else if alt {
+                        /* Ignore other Alt chords instead of inserting them. */
+                    } else if key == wm::KEY_ESC {
+                        go_back(&mut st);
+                    } else if st.step == 3 {
+                        let max = terms_text::lines(lang::get()).len()
+                            .saturating_sub(TERMS_VISIBLE);
+                        match key {
+                            wm::KEY_UP => st.terms_scroll = st.terms_scroll.saturating_sub(1).min(max),
+                            wm::KEY_DOWN => st.terms_scroll = st.terms_scroll.saturating_add(1).min(max),
+                            wm::KEY_PGUP => st.terms_scroll = st.terms_scroll.saturating_sub(TERMS_VISIBLE).min(max),
+                            wm::KEY_PGDN => st.terms_scroll = st.terms_scroll.saturating_add(TERMS_VISIBLE).min(max),
+                            wm::KEY_HOME => st.terms_scroll = 0,
+                            wm::KEY_END => st.terms_scroll = max,
+                            0x20 => { st.terms_accepted = !st.terms_accepted; st.error = ""; }
+                            KEY_ENTER => next(&mut win, &mut st, sys_port),
+                            _ => {}
+                        }
+                    } else if st.step == 4 {
+                        match key {
+                            KEY_ENTER => {
+                                if st.focus < 2 {
+                                    st.focus += 1;
+                                } else {
+                                    next(&mut win, &mut st, sys_port);
+                                }
                             }
-                        }
-                        KEY_TAB => {
-                            if st.step == 4 { st.focus = (st.focus + 1) % 3; }
-                            else { next(&mut win, &mut st, sys_port); }
-                        }
-                        KEY_BACK => {
-                            if st.step == 4 {
+                            KEY_TAB => {
+                                if (mods & MOD_SHIFT) != 0 {
+                                    st.focus = (st.focus + 2) % 3;
+                                } else {
+                                    st.focus = (st.focus + 1) % 3;
+                                }
+                            }
+                            wm::KEY_UP => st.focus = st.focus.saturating_sub(1),
+                            wm::KEY_DOWN => if st.focus < 2 { st.focus += 1; },
+                            KEY_BACK => {
                                 match st.focus {
                                     0 => erase(&mut st.username, &mut st.user_len),
                                     1 => erase(&mut st.password, &mut st.pass_len),
                                     _ => erase(&mut st.confirm, &mut st.conf_len),
                                 }
+                                st.error = "";
                             }
-                        }
-                        _ => {
-                            if st.step == 4 {
+                            _ if (mods & MOD_CTRL) == 0 => {
                                 match st.focus {
                                     0 => add_char(&mut st.username, &mut st.user_len, key, 31),
                                     1 => add_char(&mut st.password, &mut st.pass_len, key, 63),
                                     _ => add_char(&mut st.confirm, &mut st.conf_len, key, 63),
                                 }
+                                st.error = "";
                             }
+                            _ => {}
+                        }
+                    } else if st.step == 0 {
+                        match key {
+                            KEY_ENTER | KEY_TAB => next(&mut win, &mut st, sys_port),
+                            wm::KEY_UP | wm::KEY_LEFT | wm::KEY_DOWN | wm::KEY_RIGHT => {
+                                let cur = if lang::get() == lang::ZH { 0 } else { 1 };
+                                let want = if key == wm::KEY_UP || key == wm::KEY_LEFT {
+                                    0
+                                } else {
+                                    1
+                                };
+
+                                if want != cur {
+                                    choose_lang(&mut st, want == 0, sys_port);
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if st.step == 1 {
+                        match key {
+                            KEY_ENTER | KEY_TAB => next(&mut win, &mut st, sys_port),
+                            wm::KEY_LEFT => {
+                                let h = st.tz - 1;
+                                pick_tz(&mut st, h);
+                            }
+                            wm::KEY_RIGHT => {
+                                let h = st.tz + 1;
+                                pick_tz(&mut st, h);
+                            }
+                            wm::KEY_UP => {
+                                let cur = near_tz_index(st.tz);
+                                let prev = if cur == 0 { TZ_PRESETS.len() - 1 } else { cur - 1 };
+
+                                pick_tz(&mut st, TZ_PRESETS[prev].0);
+                            }
+                            wm::KEY_DOWN => {
+                                let cur = near_tz_index(st.tz);
+                                let next_i = (cur + 1) % TZ_PRESETS.len();
+
+                                pick_tz(&mut st, TZ_PRESETS[next_i].0);
+                            }
+                            _ => {}
+                        }
+                    } else if st.step == 2 {
+                        match key {
+                            KEY_ENTER | KEY_TAB => next(&mut win, &mut st, sys_port),
+                            wm::KEY_UP => {
+                                st.mode = st.mode.saturating_sub(1);
+                                apply_theme(&mut st, sys_port);
+                            }
+                            wm::KEY_DOWN => {
+                                if st.mode < 2 {
+                                    st.mode += 1;
+                                }
+                                apply_theme(&mut st, sys_port);
+                            }
+                            wm::KEY_LEFT => {
+                                let cur = accent_index(st.accent);
+                                let prev = if cur == 0 { ACCENTS.len() - 1 } else { cur - 1 };
+
+                                apply_accent(&mut st, prev, sys_port);
+                            }
+                            wm::KEY_RIGHT => {
+                                let cur = accent_index(st.accent);
+                                let next_i = (cur + 1) % ACCENTS.len();
+
+                                apply_accent(&mut st, next_i, sys_port);
+                            }
+                            _ => {}
+                        }
+                    } else if st.step == 5 {
+                        match key {
+                            KEY_ENTER | KEY_TAB => next(&mut win, &mut st, sys_port),
+                            _ => {}
                         }
                     }
                     draw(&mut win, &st);
