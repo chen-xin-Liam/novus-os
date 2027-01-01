@@ -466,6 +466,12 @@ OPTIONAL_SHELL = (
     # grep、env 的输出与退出码。
     "shell-exec-selftest.sh",
     "launcher-shortcut-selftest.sh",
+    # The on-disk DLL loader shares kernel/pe_exports.c with the kernel; the
+    # host case drives the export-directory walk with a synthetic image and a
+    # bounds-checking fetch callback: by name, by ordinal, forwarder strings,
+    # zero slots, and truncated/count-overflow/huge-index tables that must all
+    # fail closed as BAD rather than read past the array.
+    "pe-exports-selftest.sh",
     # ARM64 port shared layers (Desktop terminal + Server console command
     # engine, framebuffer drawing and 5x7 text) run natively on the host.
     "arm64-port-selftest.sh",

@@ -406,6 +406,12 @@ static const app_t g_win32[] = {
      * unmodified sample against the project's own C++98 headers. Exercises
      * containers, strings, streams, exceptions, RTTI and CRT from /exe. */
     {"cpp98test.exe", k_app_cpp98test_exe, &k_app_cpp98test_exe_len},
+    /* A normal cross-compiled console program linked against msvcrt's
+     * default CRT startup (not -nostdlib): printf/snprintf/malloc/string. */
+    {"crtsample.exe", k_app_crtsample_exe, &k_app_crtsample_exe_len},
+    /* Writes an embedded sampledll.dll to C:\sampledll.dll, loads it with
+     * LoadLibraryA, resolves its exports with GetProcAddress and calls them. */
+    {"dlltest.exe", k_app_dlltest_exe, &k_app_dlltest_exe_len},
     {"resdemo.exe", k_app_resdemo_exe, &k_app_resdemo_exe_len},
     /* Typing into an edit: caret movement with the arrow keys, insertion in
      * the middle, Tab between controls, and a button that prints what the

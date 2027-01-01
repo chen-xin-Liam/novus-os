@@ -36,6 +36,7 @@
 #include "win32.h"
 #include "wow32.h"
 #include "pe32.h"
+#include "pe.h"
 #if CONFIG_NOVUS_DWM
 #include "dwmsys.h"
 #include "gfx3d.h"
@@ -1375,7 +1376,7 @@ static void sys_pe32_exec(trap_frame_t *f) {
   }
   name[n] = '\0';
   if (n == 0u) { f->rax = (UINT64)-1; return; }
-  f->rax = (pe32_load_path(name, path) == 0) ? 0u : (UINT64)-1;
+  f->rax = (pe_exec_path(name, path) == 0) ? 0u : (UINT64)-1;
 }
 
 typedef void (*sys_fn_t)(trap_frame_t *);

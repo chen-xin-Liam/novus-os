@@ -15,34 +15,50 @@ M9 的目标是让一个真正由 Windows 工具链产出的 PE32+ `.exe` 在 ri
 * PE32+（x86-64）可执行文件加载，基址 `0x50000000`（无重定位表的镜像按其
   自身的链接基址加载）。
 * DIR64 基址重定位；按名称导入，IAT 填 thunk 地址。
-* 141 条 API（表里 142 行，`GetLocalTime` 复用 `GetSystemTime` 的 id）：控制台输出、
+* 300 条 API（`WIN32_API_COUNT 300`）：控制台输出、
   tick、`Sleep`、错误码、命令行、模块基址、注册表读写、堆与 `VirtualAlloc`、
   `user32` 窗口、消息循环、投递与定时器、坐标换算、光标位置、窗口移动、焦点、
   `gdi32` 绘制与形状、TEB / TLS、屏幕度量、字体度量、文字测量与排版（含
-  `DT_WORDBREAK` 折行），文件读写、目录枚举、`LoadLibrary` / `GetProcAddress`，
+  `DT_WORDBREAK` 折行），文件读写（A/W）、目录枚举、`LoadLibrary` / `GetProcAddress`、
   控件（`STATIC` / `BUTTON` / `EDIT`、`WM_COMMAND`、`GetDlgItem`）、`MessageBoxA`、
   菜单条与下拉菜单（8 条 API）、PE 资源的读取（`FindResource` / `LoadResource` /
   `LockResource` / `SizeofResource` / `LoadStringA`）、
   版本与兼容模式（`GetVersion` / `GetVersionExA` / `IsWow64Process` /
   `GetCurrentProcess`），
   以及 `ws2_32` 的握手、地址转换与错误码（传输调用如实返回 `WSAENETDOWN`）。
+* 第二十四块新增：从磁盘加载 PE32+ DLL、导出表解析、按名/序号 `GetProcAddress`
+  与递归 forwarder；主 EXE 导入表绑定磁盘 DLL、主 EXE/磁盘 DLL 延迟导入；
+  MinGW 默认 `msvcrt` CRT 启动与常用 CRT（`printf`/`snprintf`/`malloc`/字符串/
+  UTF-8 宽窄转换）；Unicode（`*W`）与文件/模块/环境/同步 API；目录映射到
+  `/Users/alice/.winprefix`（`C:\`）并做大小写不敏感查找。普通交叉编译的
+  `crtsample.exe`、自写磁盘 `sampledll.dll` 并由 `dlltest.exe` 写入-加载-调用的
+  完整链路见第 24 节。
 * 每进程独立地址空间（`vm_space`）、独立的 Win32 ABI 标记，以及 `%fs` 指向的 TEB。
 * 文件管理器 `/exe` 虚拟目录，选中后运行。
 
 未实现：
 
-* 磁盘上任意路径的 `.exe`：镜像来自内核内嵌表（`build/win32_blobs.h`）。
+* 磁盘上任意路径的 `.exe` 与从磁盘映射 PE32+ `.dll` 已在第二十四块接通
+  （`pe_exec_path` / `pe_dll_load`，`SYS_EXEC`/`SYS_WIN32` 路径）；32 位磁盘 DLL
+  仍不支持。
 * 32 位（PE32 / `0x014C`）可执行文件的执行。加载器能识别并如实拒绝，但跑不起来：
   兼容执行器（32 位代码段的 `CS.L=0`、`iret` 进入、stdcall 栈 ABI、`int 0x80`
   入口）没有建。
 * 16 位 `.COM`（实模式）与 16 位 NE / LE 可执行文件；`pe_probe` 对裸 MZ 头只输出
   `DOS MZ executable (16-bit real mode)` 这一句描述，然后按"不是 PE"拒绝。
-* 序号导入、延迟导入、从磁盘映射真实 DLL、PE TLS 目录、多线程、SEH。
+* 多线程（`CreateThread` 等）、SEH（`__try/__except`、vectored handler）、
+  `DllMain` 自动回调、TLS 回调、COM/ActiveX、完整注册表 hive、
+  `FindFirstFileW` 枚举（当前如实返回 `INVALID_HANDLE_VALUE`）、`ShellExecuteA`
+  （当前返回失败）、CRT 浮点格式化（`%f/%e/%g` 目前是有界占位，见第 24 节）。
 * `DialogBox` 与 `DLGTEMPLATE`（模态框只有 `MessageBoxA` 这一种）、`TrackPopupMenu`
   （下拉菜单只从菜单条展开）、`LoadMenuA`（不从资源里的 `MENU` 模板建菜单）、
   菜单项的 `&` 快捷键下划线、子控件自己的窗口过程、`SendMessage` 的同步语义、
   `ws2_32` 的传输部分（本块只起了握手与地址转换）、`crypt32`、`comctl32`、`ole32`、
-  `shell32`。
+  `shell32` 的完整实现。
+* **不是“能完整运行 Win10/11 的浏览器、Office、微信/QQ”**：本层是系统调用级
+  原型；Chromium/Electron、Office、微信等依赖大量未实现 API、多线程、SEH、
+  COM、GPU/字体栈与私有 DLL，当前不能完整安装和运行，只有自写的及小体量
+  Win32/C 程序可跑。
 
 ---
 
@@ -50,10 +66,16 @@ M9 的目标是让一个真正由 Windows 工具链产出的 PE32+ `.exe` 在 ri
 
 ```
 kernel/
-  pe.h / pe.c            PE32+ 校验、映射、重定位、导入、启动
-  win32.h / win32.c      API 表、thunk 编码、注册表
+  pe.h / pe.c            PE32+ 校验、映射、重定位、导入、PE32+ 磁盘 DLL 加载与导出
+  pe_exports.h/.c        纯回调式 PE 导出目录解析（主 exe 与 DLL 共用，可 host 测试）
+  win32.h / win32.c      API 表（300）、thunk 编码、注册表、CRT/Unicode/文件
 user/win32compat/
   samples/hello.c        样例源码（不依赖 <windows.h> 与 CRT）
+  samples/crtsample.c    默认 MinGW CRT 控制台样例（main/printf/UTF-8 转换）
+  samples/sampledll.c    无 CRT 的 PE32+ DLL，带导出表与 DIR64 重定位
+  samples/dlltest.c      将内嵌 sampledll.dll 写入 C:\ 后 LoadLibrary/GetProcAddress
+scripts/
+  pe-exports-selftest.c/.sh  pe_exports.c 的 host 单测（合成导出目录/边界）
 ```
 
 构建期产物：
@@ -92,11 +114,16 @@ build/win32_blobs.h      xxd -i，内嵌为 k_app_hello_exe
 
 | 地址         | 用途                          |
 | ---------- | --------------------------- |
-| `0x50000000` | PE 镜像（从首选基址重定位）             |
-| `0x60000000` | 一页 thunk（32 字节步长）           |
-| `0x70000000` | 命令行 / 镜像名（`"hello.exe"`）    |
+| `0x50000000` | PE 镜像（主 EXE，从首选基址重定位）             |
+| `0x42xxxxxx` | TEB（两页）与 TLS/寄存器保存区 |
+| `0x60000000` | 8 页 thunk（48 字节步长，682 槽） |
+| `0x60008000` | `DispatchMessage` 用户态 stub 页 |
+| `0x6000C000` | CRT 数据符号页（`_commode`/`_fmode`/`__initenv`/`__argc`/`__argv`） |
+| `0x60010000` | PE TLS 数据页（每进程） |
+| `0x70000000` | 命令行 / argv / env / CRT 假 FILE 槽 / W API scratch |
 | `0x90000000` | 返回跳板                        |
 | `0xA0000000` | 用户栈顶（向下 64 KiB）              |
+| `0x30000000–0x40000000` | 磁盘 DLL 加载 arena（按页顺排，冲突跳页） |
 
 ---
 
@@ -109,11 +136,11 @@ build/win32_blobs.h      xxd -i，内嵌为 k_app_hello_exe
 | `MZ`、`e_lfanew`、`PE\0\0`                                  | `PE_ENOTPE` |
 | `Machine` 必须 `0x8664`                                     | `PE_EMACHINE` |
 | `Magic` 必须 `0x20B`，`SizeOfOptionalHeader >= 160`           | `PE_EFORMAT` |
-| `Characteristics` 不得含 `RELOCS_STRIPPED` / `DLL`           | `PE_EFORMAT` |
+| `Characteristics` 主 EXE 不得含 `RELOCS_STRIPPED` / `DLL`；DLL 模式必须含 `DLL`，entry=0 允许 | `PE_EFORMAT` |
 | `SectionAlignment >= 0x1000` 且 4 KiB 对齐                   | `PE_EFORMAT` |
 | `SizeOfHeaders`、`SizeOfImage` 边界（镜像不越过 `0x60000000`）      | `PE_EFORMAT` |
 | 数据目录必须落在可选头内（PE32+ 目录起点为字节 112）                          | `PE_EFORMAT` |
-| TLS / 延迟导入目录非零                                            | `PE_EFORMAT` |
+| 主 EXE 需要可执行节内的入口；DLL 模式允许 entry=0、允许延迟导入；DLL 无 `.reloc` 时要求首选基址页对齐且空闲 | `PE_EFORMAT` / `PE_DLL` |
 | `NumberOfSections ∈ [1, 32]`，节表在文件内                       | `PE_EFORMAT` |
 | 节 `VirtualAddress` 页对齐、原始数据在文件内、页区间互不重叠                | `PE_EFORMAT` |
 | 入口 RVA 落在可执行节内                                            | `PE_EFORMAT` |
@@ -147,8 +174,7 @@ B8 28 00 00 00   mov $40,%eax           ; SYS_WIN32
 C3               ret
 ```
 
-共 27 字节，每条 thunk 占 32 字节槽位（其余补 `NOP`）。第 5 个及以后
-的参数仍按 Win64 约定在 `[rsp+0x28+(n-4)*8]`，写 `[rsp+8]` 不会碰到它们。
+第 24 块起 thunk 为 48 字节槽位（RDI 暂存在 `%fs` TEB 的 scratch，`syscall` 返回后取回），8 页共 682 槽，可容纳 300 条 API 及后续扩展；第 5 个及以后的参数仍按 Win64 约定在 `[rsp+0x28+(n-5)*8]`（旧版 27 字节只用 shadow space 的 thunk 已被替换，原因见 `win32_thunk_bytes()` 注释：栈顶第一帧的 shadow space 可能未映射/只读）。
 
 `SYS_WIN32 (40)` 入口核对 `task_t.abi == TASK_ABI_WIN32`，参数取自帧里的
 寄存器，返回值写回 RAX。
@@ -872,7 +898,7 @@ Windows 程序把自己的字符串、图标、对话框模板、菜单模板都
 | Windows 11 … Vista（32 位） | 识别 + 精确拒绝（`PE_E32`），说明"32 位需要 WOW 执行器，没建" |
 | Windows XP / 2000 / NT4 / NT3.51 的 32 位 | 同上：识别 + 拒绝；版本号本身可以用兼容模式报成 5.1 / 5.0 / 4.0 / 3.51 |
 | 16 位 `.COM` | 识别为 DOS 实模式，按"不是 PE"拒绝 |
-| `.dll` 从磁盘加载 | 只认内置 5 个（`kernel32` / `user32` / `gdi32` / `advapi32` / `ws2_32`）；`LoadLibraryA` 对别的名字打印一句"磁盘 DLL 加载没实现"并返回 `ERROR_MOD_NOT_FOUND` |
+| `.dll` 从磁盘加载 | 第二十四块已接通：PE32+ DLL 可经 `LoadLibraryA/W` 从 `C:\`（`/Users/alice/.winprefix`）或 exe 同目录加载，导出表按名/序号解析并支持 forwarder；内置 DLL 仍为伪句柄。32 位 DLL、`DllMain` 回调和 TLS 回调仍不支持 |
 
 32 位不是"暂时没空做"，是差一整套执行器：长模式里跑 32 位代码要有兼容代码段（`CS.L=0`、`D=1`）、`iret` 下沉到 32 位栈、stdcall/cdecl 的栈传参与被调者清栈、以及用 `int 0x80` 而不是 `SYSCALL` 进内核（32 位代码下 `SYSCALL` 的 `RCX`/`R11` 语义也不一样）。少任何一样，跑起来的都不是 32 位程序。所以这里的选择是：**认得出来、拒绝得清楚**，而不是拿 64 位路径去糊一个"看起来能跑"。
 
@@ -903,4 +929,149 @@ Windows 程序把自己的字符串、图标、对话框模板、菜单模板都
 * 从磁盘加载真实 DLL、导出表解析、跨模块 IAT 绑定：没有。
 * 16 位 NE/LE 与 `.COM` 的执行：没有；`.COM` 只被识别成"不是 PE"。
 * `GetVersionExW`、`VerifyVersionInfo`、manifest 里的 `<compatibility>` 段：没有；兼容模式走的是注册表这两个值。
+
+## 24. 第二十四块：磁盘 DLL、延迟导入、默认 CRT 与 300 API
+
+这一块把“能跑自写 `-nostdlib` 样例”推进到“能跑未修改的 MinGW CRT 控制台程序，
+并能加载、按名/按序号调用磁盘上的 PE32+ DLL”。目标仍然是系统调用级兼容层，不是
+能把 Win10/11 的 Chromium/Office/微信原样搬进来——后者见本节末尾的诚实边界。
+
+### 24.1 磁盘 DLL 加载器（`kernel/pe.c`、`kernel/pe_exports.c`）
+
+* **导出目录解析单独成文件。** `pe_exports.c` 只通过 `(ctx, va, buf, len)` 回调
+  读镜像，所以内核（经 `pe_read`）与 host 单测（经边界检查的数组）共用同一份代码。
+  支持按名称（线性扫描名称表，最多 4096 项）与按序号（`ordinal - ord_base`），
+  函数表上限 65536；名称/序号/函数 RVA 一旦越界或读取失败返回 `PE_EXPORT_BAD`。
+  函数 RVA 落在导出目录 `[dir_rva, dir_rva + dir_size)` 内即判定为 forwarder，
+  原样读出 `DLL.Func`（或 `DLL.#ord`）。
+* **DLL 模式校验。** `pe_validate_ex(img, size, &info, 1)` 允许 `IMAGE_FILE_DLL`、
+  允许 entry RVA 为 0；有重定位则映射到 `0x30000000–0x40000000` arena 的
+  `0x1000` 对齐空位并应用 DIR64；无重定位则只有在首选基址页对齐、低于 arena
+  且该范围在本进程空闲时才能原地加载。
+* **VFS 读取与搜索顺序。** `LoadLibrary`/导入表里的裸 DLL 名按
+  “导入者所在目录 → `/` → `/Users/alice/.winprefix/Windows/system32` →
+  `/Novus/wincompat/system32` → `/Users/alice/.winprefix` → `/Windows/System32`”
+  解析（逐级大小写不敏感）；带路径的 `C:\...` 先经 `win32_norm_path` 映射到
+  `/Users/alice/.winprefix/...`。每个文件上限 64 MiB。
+* **模块表。** 内核 `g_mods[24]`（owner pid、base、size、export RVA/size、
+  引用计数、逻辑名、VFS 路径）；`LoadLibrary` 已加载过同一 DLL 时引用计数 +1，
+  `FreeLibrary` 减到 0 后槽位留给进程退出回收（**不 unmap**，指针可能仍活）。
+  进程退出时 `pe_dll_owner_exit(pid)` 清空其全部模块槽。
+* **主 EXE 的导入也可以来自磁盘 DLL。** `pe_imports` 预检时跳过非内置 DLL 的
+  导入槽；`prog_spawn_user` 建出任务后，`pe_imports_dll` 再完整绑定一遍：
+  内置 DLL 直接落入 `win32_api_lookup`/thunk，非内置 DLL 调
+  `pe_dll_load_internal` 映射后查导出（递归加载其依赖，深度上限 8），按名或按
+  序号写回 IAT；之后才执行延迟导入（`pe_delay_imports_dll`，同时支持
+  attrs bit0=1 的 RVA 描述符与老式 VA 描述符）。
+* **forwarder 链。** 导出里的 `KERNEL32.Sleep` 这类转发先递归 `PE_DLL_MAX_DEPTH`，
+  命中内置函数时改为拿 `win32_api_entry(id)` 的 thunk 并在运行时把 thunk 机器码
+  写入 `0x60000000` 页（旧版 thunk 页从未写入机器码，运行时 `GetProcAddress` 拿到
+  的内置函数入口是零字节，这次一并修正）。磁盘 DLL 转发到磁盘 DLL 则递归解析。
+* **运行时 `GetProcAddress`。** 内置句柄按名（或小整数序号）查表；磁盘模块句柄
+  （`pe_dll_is_module(base)`）调 `pe_dll_get_proc` 按名/序号查导出并处理 forwarder；
+  无效句柄/名字返回 0 并置 `ERROR_PROC_NOT_FOUND (127)`。
+
+### 24.2 `win32.c` 的 300 API 面
+
+表从 144 行扩到 304 行 / 300 个唯一 id（`WIN32_API_COUNT 300`），新增部分覆盖：
+
+* **DLL / 模块 / Unicode：** `LoadLibraryA/W/ExA/ExW`、`GetModuleHandleA/W/ExA/ExW`、
+  `GetModuleFileNameA/W`（按句柄：主 EXE 返回镜像名，内置 DLL 返回
+  `C:\Windows\System32\kernel32.dll` 等，磁盘 DLL 经 `win32_display_path`
+  把 `/Users/alice/.winprefix/x.dll` 写成 `C:\x.dll`）、`GetCommandLineW`、
+  `GetEnvironmentVariableA/W`、`GetSpecialFolderPathA`、`GetCurrentDirectoryA`、
+  `SetCurrentDirectoryA`、`GetFullPathNameA`、`lstrlenA/cpyA/cmpA/catA`、
+  `MultiByteToWideChar` / `WideCharToMultiByte`（简体 UTF-8 页 65001、NUL 计入
+  规则与截断 `ERROR_INSUFFICIENT_BUFFER (122)`）。进程 cwd 表 16 槽，进程退出
+  清理。
+* **内存 / 同步基元：** `VirtualProtect`/`VirtualQuery`（写 48 字节
+  `MEMORY_BASIC_INFORMATION64`）、`HeapReAlloc`/`HeapSize`、`LocalAlloc/Free`、
+  `GlobalAlloc/Free`；临界区 4 个函数为空实现（单线程）；32/64 位
+  `InterlockedIncrement/Decrement/Exchange/CompareExchange/ExchangeAdd`。
+* **文件（W + 扩展）：** `CreateFileW`（UTF-8 路径转 UTF-16 入口）、
+  `GetFileAttributesW`、`GetFileSizeEx`、`SetFilePointer`/`SetFilePointerEx`、
+  `SetEndOfFile`、`FlushFileBuffers`、`GetFileType`、`MoveFileA`、`CopyFileA`、
+  `RemoveDirectoryA`、`FindFirstFileW`（如实返回 `INVALID_HANDLE_VALUE` +
+  `ERROR_CALL_NOT_IMPLEMENTED (120)`）、`WriteConsoleW`。
+* **系统 / 用户信息 / COM / Shell：** `GetSystemTimeAsFileTime`、
+  `GetProcessTimes`、`GetUserNameA`、`GetComputerNameA`、`CoInitialize`/`CoUninitialize`、
+  `CoTaskMemAlloc/Realloc/Free`、`SHGetFolderPathA`（按 CSIDL 返回 `C:\` 下路径）、
+  `ShellExecuteA`（如实失败 `ERROR_NO_ASSOCIATION (1155)`）。
+* **msvcrt / ucrtbase CRT：** `printf/fprintf/vfprintf/sprintf/snprintf/vsnprintf/
+  __stdio_common_vfprintf`、`puts/putchar/fputs/fputc`、`exit/_exit/abort/_amsg_exit`、
+  `__getmainargs`（把 `0x70000000` 的命令行拆成 argv，写进 arena 的 4096 字节块）、
+  `__iob_func`、`_errno`、`localeconv`、`strerror`、`time/clock/rand/srand`、
+  `memcpy/memmove/memset/memcmp/memchr`、`strlen/strnlen/strcmp/strncmp/_stricmp/
+  _strnicmp/strcpy/strncpy/strcat/strchr/strrchr/strstr`、`wcslen/wcscpy/wcscmp/
+  _wcsicmp`、`atoi/atol/strtol/strtoul`、`abs/labs`、`malloc/calloc/realloc/free`、
+  `__set_app_type/__setusermatherr/_initterm/_initterm_e/_lock/_unlock/atexit/
+  _fpreset/_XcptFilter/_amsg_exit` 等。`___lc_codepage_func` 返回 1252，
+  `___mb_cur_max_func` 返回 1（此前误落入 no-op 返回 0，会让 msvcrt 的多字节
+  判断认为每个字符 0 字节，已修）。
+* **CRT 数据符号**（`win32_data_symbol`）：`_commode`、`_fmode`、`__initenv`、
+  `__argc`、`__argv` 映射到固定页 `0x6000C000`（`__argc`/`__argv`/`__initenv`
+  在加载时填好）；`__iob_func` 在 `0x70000000+0x300/0x340/0x380` 放三个清零的
+  假 FILE 槽。
+* **API 名解析：** `api-ms-win-*`/`ext-ms-win-*`/`api-ms-onecore` 等 API set 名
+  归到对应内置 DLL；`win32_api_lookup` 先精确 DLL+函数名，再按函数名兜底
+  （MinGW 导入表把 `msvcrt` 的 `_initterm` 等与 `ucrtbase` 函数混用）。
+* **路径修复：** `win32_norm_path` 重写后处理 `C:` 盘符、反斜杠、`.`/`..`、
+  相对路径（按进程 cwd），上一版对以 `/` 或 `\` 开头的绝对 VFS 路径会丢掉开头
+  `/` 导致 `win32_path` 一律返回失败；rootfs 路径与 `C:\` 前缀路径现在都能
+  解析并逐级大小写不敏感匹配。
+* **TLS 数据地址冲突修复：** `WIN32_TLS_DATA_VA` 旧值 `0x60001000` 落在 8 页
+  thunk 区（`0x60000000–0x60007FFF`）中间，PE TLS 页会覆盖 thunk 页 1；
+  改为 `0x60010000`，与 thunk、`WIN32_DATA_VA`、`WIN32_ARGV_VA` 互不重叠。
+
+### 24.3 新样例与验证
+
+* `user/win32compat/samples/crtsample.c`：**不**带 `-nostdlib`，用默认 MinGW
+  `msvcrt` CRT 启动（`mainCRTStartup` → `main`），测试 `printf`/`snprintf`/`malloc`/
+  `strtol`/字符串函数，以及 `MultiByteToWideChar`/`WideCharToMultiByte` 对
+  UTF-8 `中文` 的往返（`wn==3` 含 NUL、`bn==7` 含 NUL）。本机用
+  `x86_64-w64-mingw32-gcc -O2 -s` 编译后在 Windows 上原生运行 exit 0，输出
+  `utf8-roundtrip=ok`/`utf8=中文`；`objdump -p` 显示 46 个导入里只有三个数据符号
+  `__initenv`/`_commode`/`_fmode` 不在 API 表，由 `win32_data_symbol` 解析，其余
+  全在 `win32_api_lookup`。
+* `user/win32compat/samples/sampledll.c` + `dlltest.c`：`sampledll.dll` 以
+  `-nostdlib -shared -Wl,--image-base,0x180000000 -Wl,--enable-reloc-section`
+  链接，导出 `DllMain`/`dll_add`/`dll_mul`/`dll_name`（`dll_name` 读一个
+  `static const char *const` 表项产生真实 DIR64 重定位，因此必有 `.reloc`，
+  加载器必须把它 relocated 到 arena）；`dlltest.exe` 内嵌 DLL 字节（
+  `build/win32_dll_blob.h`），经 `CreateFileA("C:\\sampledll.dll", CREATE_ALWAYS)`
+  + `WriteFile` 4096 字节分块写入，再 `LoadLibraryA("sampledll.dll")`（走搜索路径）、
+  `GetProcAddress` 三个名字并调用断言 `add(3,4)==7`、`mul(6,7)==42`、`name()`
+  以 `s` 开头，同时校验 `GetModuleHandleA` 与 `GetModuleFileNameA` 返回
+  `C:\sampledll.dll`，最后 `FreeLibrary`。**运行时需要在 Novus 开机后用 QEMU/CI
+  实机验证**（本轮本机没有 qemu-system-x86_64/OVMF，未能实机跑）。
+* `scripts/pe-exports-selftest.c` / `.sh`：合成 0x10000000 基址的 4 槽导出目录，
+  host 编译 `kernel/pe_exports.c`，**45 checks / 0 failures**：按名、按序号、
+  forwarder（按名/按序号）、零槽、超限 `NumberOfFunctions/Names`、名称表
+  指针越界、函数表 RVA 越界、序号表越界、未终止名称串（无 NUL 达
+  `PE_EXPORT_NAME_MAX`）、空参数。已登记到 `scripts/ci_host.py` 的
+  `OPTIONAL_SHELL`。
+
+### 24.4 构建/运行验证状态与诚实边界
+
+* 本机（Windows msys2 交叉工具链）已重新构建 `out/NOVUS.EFI` 成功（exit 0，
+  `kernel/win32.c`、`kernel/pe.c`、`kernel/pe_exports.c`、`kernel/apps.c` 无新增
+  warning；`apps.c` 的 `-Wmissing-field-initializers` 是原有 `app_t` 初始化样式）。
+  本机缺 `qemu-system-x86_64`/OVMF，且缺 `i686-w64-mingw32-gcc`、Pillow、rust
+  `x86_64-pc-windows-msvc` target，所以完整 `make iso` 与实机启动由 GitHub
+  Actions（`build` job：Ubuntu + mingw-w64 + QEMU）验证，不能把本机绕过后链接的
+  EFI 当作完整验证。
+* 未实现/已知限制（照实列出）：
+  * 32 位（PE32）磁盘 DLL、32 位 EXE 执行器、16 位 COM/NE/LE：不支持。
+  * `DllMain` 不执行、TLS 回调不执行、SEH/多线程/COM 公寓/注册表 hive 无完整
+    实现；大程序（Chromium/Electron、Office、微信、QQ）**不能完整安装和运行**。
+  * `FindFirstFileW`、`ShellExecuteA`、`GetFileAttributesW` 以外的部分 W 文件
+    API 是简化语义；`CreateFileW` 的 share/security/flags 不生效；`MoveFileEx`、
+    `CopyFileEx` 等扩展未列。
+  * CRT `%f/%e/%g` 不读取 XMM 寄存器，当前只填有界占位 `0.000000`（会按精度
+    截断/补零，不影响整数/字符串格式化）；`fprintf` 等忽略 FILE 流统一写控制台；
+    `setvbuf/fflush` 为空操作；`atexit` 注册的回调不执行；`_initterm` 不跑 C++
+    全局构造；`malloc` 在 256 MiB arena 里线性分配，释放洞不回收。
+  * 序号导入仅对磁盘 DLL 与 `LoadLibrary` 后的 `GetProcAddress` 生效；主 EXE 的
+    内置 DLL 序号导入仍不支持。延迟导入对老式 VA 描述符假定高 32 位与首选基址
+    低 32 位一致（常见链接器产物可用，大基址理论边界见源码注释）。
 
