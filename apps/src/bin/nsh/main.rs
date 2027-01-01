@@ -1017,6 +1017,21 @@ fn console_mode() -> ! {
      * to history_len() means "the line being edited". */
     let mut hist_idx = shell.history_len();
 
+    /* Heredoc collection state: when an Enter ends a line carrying an
+     * unquoted `<<DELIM`, the reader switches to body mode -- every following
+     * line is appended to the shell's heredoc buffer until a line equals the
+     * delimiter, and only then does the command run with the body as stdin.
+     * Collecting here (not inside the executor) is what makes a pasted
+     * heredoc work: the bytes after the first Enter are in the same console
+     * chunk this loop is already walking. */
+    let mut hd_mode = false;
+    let mut hd_cmd = [0u8; 512];
+    let mut hd_cmd_len = 0usize;
+    let mut hd_delim = [0u8; 32];
+    let mut hd_delim_n = 0usize;
+    let mut hd_last_cr = false;
+    let mut hd_ran = false;
+
     loop {
         let plen = build_prompt(&shell, &mut prompt);
         /* The kernel counts ESC[G columns in characters, and a CJK path in the
@@ -1040,6 +1055,18 @@ fn console_mode() -> ! {
             }
             for k in 0..n {
                 let b = buf[k];
+                if hd_mode && hd_last_cr {
+                    /* The Enter that fired on the CR of a CRLF pair already
+                     * closed this body line; swallow the partner LF. */
+                    hd_last_cr = b == b'\r';
+                    if b == b'\n' {
+                        continue;
+                    }
+                    if b == b'\r' {
+                        continue;
+                    }
+                }
+                hd_last_cr = b == b'\r';
                 if esc == 1 {
                     if b == b'[' {
                         esc = 2;
@@ -1137,13 +1164,69 @@ fn console_mode() -> ! {
                     continue;
                 }
                 match b {
-                    0x1b => esc = 1,
+                    0x1b => {
+                        if hd_mode {
+                            sys::console_write(b"nsh: heredoc aborted\r\n");
+                            hd_mode = false;
+                            ilen = 0;
+                            icre = 0;
+                            hist_idx = shell.history_len();
+                            break 'line;
+                        }
+                        esc = 1;
+                    }
                     0x0d | 0x0a => {
                         if icre < ilen {
                             let ahead = con_chars(&input[icre..ilen]);
                             con_csi(ahead, b'C');
                         }
                         sys::console_write(b"\r\n");
+                        if hd_mode {
+                            /* Body line: delimiter match runs the command,
+                             * anything else is appended to the body. */
+                            if ilen == hd_delim_n
+                                && input[..ilen] == hd_delim[..hd_delim_n]
+                            {
+                                hd_mode = false;
+                                let mut sink =
+                                    SerialSink { line: [0u8; 1024], n: 0 };
+                                shell.run_line(&hd_cmd[..hd_cmd_len], &mut sink);
+                                if let Some(c) = shell.exit_code {
+                                    sys::exit(c.max(0) as u64);
+                                }
+                                ilen = 0;
+                                icre = 0;
+                                hist_idx = shell.history_len();
+                                hd_ran = true;
+                                continue; /* chunk tail: next pasted line */
+                            }
+                            if !shell.heredoc_push_line(&input[..ilen]) {
+                                sys::console_write(
+                                    b"nsh: heredoc: body too long (max 4096)\r\n",
+                                );
+                                hd_mode = false;
+                                ilen = 0;
+                                icre = 0;
+                                break 'line;
+                            }
+                            ilen = 0;
+                            icre = 0;
+                            continue; /* keep consuming the chunk */
+                        }
+                        /* A line carrying an unquoted `<<DELIM` switches the
+                         * reader into body collection for the rest of this
+                         * chunk (paste-friendly). */
+                        if let Some((d, dn)) = shell::Shell::scan_heredoc(&input[..ilen]) {
+                            hd_mode = true;
+                            hd_delim = d;
+                            hd_delim_n = dn;
+                            hd_cmd_len = ilen.min(hd_cmd.len());
+                            hd_cmd[..hd_cmd_len].copy_from_slice(&input[..ilen]);
+                            shell.heredoc_reset();
+                            ilen = 0;
+                            icre = 0;
+                            continue;
+                        }
                         {
                             let mut sink = SerialSink { line: [0u8; 1024], n: 0 };
                             shell.run_line(&input[..ilen], &mut sink);
@@ -1155,8 +1238,15 @@ fn console_mode() -> ! {
                             shell.push_history(&input[..ilen]);
                         }
                         ilen = 0;
+                        icre = 0;
                         hist_idx = shell.history_len();
-                        break 'line;
+                        /* Bytes behind this Enter in the same poll chunk are
+                         * the start of the next line (pasted heredocs!) --
+                         * keep walking the chunk instead of dropping them. */
+                        if k + 1 >= n {
+                            break 'line;
+                        }
+                        continue;
                     }
                     0x7f | 0x08 => {
                         if icre > 0 {
@@ -1322,6 +1412,19 @@ fn console_mode() -> ! {
                             con_redraw_tail(&input, ilen, icre - 1, icre);
                         }
                     }
+                }
+            }
+            if hd_ran {
+                hd_ran = false;
+                if let Some(c) = shell.exit_code {
+                    sys::exit(c.max(0) as u64);
+                }
+                /* 用户已开始输入下一条命令：不打断（不丢半行），下次
+                 * Enter 的正常路径会带提示符退出。 */
+                if ilen == 0 {
+                    icre = 0;
+                    hist_idx = shell.history_len();
+                    break 'line;
                 }
             }
         }

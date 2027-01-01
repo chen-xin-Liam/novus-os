@@ -435,6 +435,10 @@ pub struct Cmd<'a> {
     pub redir_in: Option<&'a [u8]>,
     pub redir_out: Option<&'a [u8]>,
     pub append: bool,
+    /// `<<EOF` was parsed: `redir_in` holds the delimiter (not a path) and
+    /// the body lives in [`Shell::heredoc_buf`], collected interactively by
+    /// the line reader before the statement ran.
+    pub heredoc: bool,
     /// A word outgrew the parse buffer. The truncated text can name a
     /// different file than the one the user typed, so the statement is
     /// refused instead of being run on the shorter name.
@@ -458,6 +462,7 @@ impl<'a> Cmd<'a> {
             redir_in: None,
             redir_out: None,
             append: false,
+            heredoc: false,
             too_long: false,
             bad_fd: false,
             subst_status: 0,
@@ -495,6 +500,11 @@ struct Alias {
 
 /// The interactive shell's persistent state.
 pub struct Shell {
+    /// Heredoc body collected by `collect_heredoc()` for the next statement
+    /// whose [`Cmd::heredoc`] flag is set (fed to stdin via from_bytes).
+    heredoc_buf: [u8; SPILL_RAM],
+    heredoc_len: usize,
+    heredoc_pending: bool,
     pub cwd: [u8; PATH_MAX],
     pub cwd_len: usize,
     pub sys_port: u64,
@@ -618,6 +628,9 @@ pub struct PosSaved {
 impl Shell {
     pub fn new(sys_port: u64) -> Shell {
         let mut s = Shell {
+            heredoc_buf: [0u8; SPILL_RAM],
+            heredoc_len: 0,
+            heredoc_pending: false,
             cwd: [0u8; PATH_MAX],
             cwd_len: 1,
             sys_port,
@@ -1489,11 +1502,123 @@ impl Shell {
         self.run_line_with(line, out, None)
     }
 
-    /// Like [`Shell::run_line`], but the first statement's first stage reads
-    /// `stdin` instead of an empty stream. Alias expansion needs this: `echo
-    /// hi | c` with `alias c=cat` used to start a brand-new statement inside
-    /// the expansion, so `cat` saw no input at all and the pipeline's data
-    /// stayed behind in the caller.
+    /// Pre-scan an assembled line for an unquoted `<<DELIM` and return the
+    /// delimiter. Quotes on the delimiter (`<<'EOF'`, `<<"EOF"`) are stripped
+    /// like POSIX; `<<-` is accepted; only the first heredoc per line is
+    /// recognised. The body itself is collected by the terminal reader
+    /// (nsh console mode) via [`Shell::heredoc_push_line`].
+    pub fn scan_heredoc(line: &[u8]) -> Option<([u8; 32], usize)> {
+        let mut i = 0usize;
+        let mut in_single = false;
+        let mut in_double = false;
+        while i < line.len() {
+            let c = line[i];
+            if in_single {
+                if c == b'\'' {
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_double {
+                if c == b'"' {
+                    in_double = false;
+                }
+                if c == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            if c == b'\'' {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            if c == b'"' {
+                in_double = true;
+                i += 1;
+                continue;
+            }
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == b'<' && i + 1 < line.len() && line[i + 1] == b'<' {
+                i += 2;
+                if i < line.len() && line[i] == b'-' {
+                    i += 1; /* <<- */
+                }
+                let mut delim: [u8; 32] = [0; 32];
+                let mut dn = 0usize;
+                let mut q = 0u8; /* 0 none, 1 single, 2 double */
+                while i < line.len() {
+                    let c = line[i];
+                    if q == 0 {
+                        if c == b'\'' {
+                            q = 1;
+                            i += 1;
+                            continue;
+                        }
+                        if c == b'"' {
+                            q = 2;
+                            i += 1;
+                            continue;
+                        }
+                        if c == b' '
+                            || c == b'\t'
+                            || c == b';'
+                            || c == b'|'
+                            || c == b'&'
+                            || c == b'>'
+                            || c == b'<'
+                        {
+                            break;
+                        }
+                    } else if (q == 1 && c == b'\'') || (q == 2 && c == b'"') {
+                        q = 0;
+                        i += 1;
+                        continue;
+                    }
+                    if dn < delim.len() {
+                        delim[dn] = c;
+                        dn += 1;
+                    }
+                    i += 1;
+                }
+                if dn == 0 {
+                    return None;
+                }
+                return Some((delim, dn));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Begin a new heredoc body (called when the terminal sees the command
+    /// line carrying an unquoted `<<DELIM`).
+    pub fn heredoc_reset(&mut self) {
+        self.heredoc_pending = false;
+        self.heredoc_len = 0;
+    }
+
+    /// Append one body line (the trailing newline is added here). Returns
+    /// false when the body outgrew [`SPILL_RAM`]: the statement will be
+    /// refused instead of silently truncating the program text.
+    pub fn heredoc_push_line(&mut self, line: &[u8]) -> bool {
+        if self.heredoc_len + line.len() + 1 > self.heredoc_buf.len() {
+            return false;
+        }
+        self.heredoc_buf[self.heredoc_len..self.heredoc_len + line.len()]
+            .copy_from_slice(line);
+        self.heredoc_len += line.len();
+        self.heredoc_buf[self.heredoc_len] = b'\n';
+        self.heredoc_len += 1;
+        self.heredoc_pending = true;
+        true
+    }
+
     pub fn run_line_inherit(
         &mut self,
         line: &[u8],
@@ -1961,7 +2086,16 @@ impl Shell {
             }
 
             if i == 0 {
-                if let Some(path) = cmd.redir_in {
+                if cmd.heredoc {
+                    /* `<<EOF`: stdin is the collected body, not a path. */
+                    if self.heredoc_len == 0 {
+                        out.write(b"nsh: heredoc: empty body\n");
+                        return (neg_status(1, negate), true);
+                    }
+                    let body = self.heredoc_buf;
+                    *saved_stdin =
+                        Some(core::mem::replace(stdin, Stdin::from_bytes(&body[..self.heredoc_len])));
+                } else if let Some(path) = cmd.redir_in {
                     if self.is_dev_null(path) {
                         /* `< /dev/null` is an empty stream; the VFS has no
                          * /dev tree, so the conventional name is honoured

@@ -165,10 +165,13 @@ def check_apps() -> tuple[list[Finding], int]:
                     f"APPS_NAMES entry '{name}' has no source tree",
                 ))
             continue
-        relative = f"{APP_SOURCE_DIR}/{name}.rs"
-        if not (ROOT / relative).is_file():
+        # 应用源码支持两种布局：历史平铺 src/bin/<name>.rs，以及
+        # 每应用独立目录 src/bin/<name>/main.rs（Cargo 原生目录 bin）。
+        flat = f"{APP_SOURCE_DIR}/{name}.rs"
+        dir_main = f"{APP_SOURCE_DIR}/{name}/main.rs"
+        if not (ROOT / flat).is_file() and not (ROOT / dir_main).is_file():
             findings.append(Finding(
-                relative, 0, "app-source",
+                dir_main, 0, "app-source",
                 f"APPS_NAMES entry '{name}' has no source file",
             ))
     return findings, len(names)
