@@ -48,6 +48,7 @@ pub(super) const TOPICS: &[(&str, &str)] = &[
     ("top", "Usage: top [-n 1..60]\nShow 3 task snapshots by default. CPU% needs two samples of the same PID.\n"),
     ("ifconfig", "Usage: ifconfig\nDisplay the active adapter, IPv4 settings and packet counters.\n"),
     ("ping", "Usage: ping gateway\nCheck the configured IPv4 gateway. Only an ICMP reply counts as success.\n"),
+    ("netreq", "Usage: netreq tcp|udp HOST PORT TEXT...\n       netreq http HOST PORT PATH\n       netreq whois DOMAIN\n       netreq ftp HOST USER PASS\n       netreq smtp HOST FROM TO SUBJECT BODY\n       netreq pop3 HOST USER PASS\n       netreq imap HOST USER PASS\n       netreq mqtt HOST TOPIC MESSAGE\n       netreq tftp HOST FILE\nGeneric TCP/UDP request tool with plaintext/binary protocol presets.\n"),
     ("health", "Usage: health [--report]\nShow version, memory, IPC, disk and link status.\nAdd --report for build, displays and network counters without paths or addresses.\n"),
     ("reboot", "Usage: reboot\nRestart the system immediately. Save your work first.\n"),
     ("poweroff", "Usage: poweroff\nTurn the system off immediately. Save your work first.\n"),

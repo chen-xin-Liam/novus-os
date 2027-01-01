@@ -18492,6 +18492,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("top", super::applets::cmd_top),
     ("ifconfig", super::applets::cmd_ifconfig),
     ("ping", super::applets::cmd_ping),
+    ("netreq", super::applets::cmd_netreq),
     ("health", super::applets::cmd_health),
     ("getconf", cmd_getconf),
     /* BusyBox-style applets (apps/src/shell/applets.rs). */

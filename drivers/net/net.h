@@ -199,6 +199,31 @@ UINT32      net_ncsi_elapsed_ms(void);
 const char *net_ncsi_status_name(void);
 void        net_ncsi_tick(void);
 
+/* ---- generic application-protocol transport (SYS_NETPROTO) ------------ */
+
+#define NETPROTO_MODE_TCP 0u
+#define NETPROTO_MODE_UDP 1u
+#define NETPROTO_TX_MAX   512u
+#define NETPROTO_RX_MAX   8192u
+#define NETPROTO_HOST_MAX 64u
+#define NETPROTO_UDP_LOCAL_PORT 40001u
+
+typedef struct __attribute__((packed)) {
+  UINT32 mode;
+  UINT16 port;
+  UINT16 reserved0;
+  UINT32 timeout_ms;
+  UINT32 tx_len;
+  char   host[NETPROTO_HOST_MAX];
+  UINT8  tx[NETPROTO_TX_MAX];
+} user_netproto_req_t;
+
+int  net_proto_tcp(UINT32 dst, UINT16 dport, const UINT8 *tx, UINT32 txlen,
+                   UINT8 *rx, UINT32 cap, UINT32 timeout_ms);
+int  net_proto_udp(UINT32 dst, UINT16 dport, const UINT8 *tx, UINT32 txlen,
+                   UINT8 *rx, UINT32 cap, UINT32 timeout_ms);
+void net_proto_udp_input(const UINT8 *p, UINT32 len, UINT32 src, UINT16 sport);
+
 /* Used by the protocol modules. */
 int net_send_frame(const UINT8 *frame, UINT32 len);
 int net_send_ip(UINT32 dst, UINT8 proto, const UINT8 *payload, UINT32 len);

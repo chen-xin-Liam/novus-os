@@ -878,6 +878,10 @@ void net_udp_input(const UINT8 *p, UINT32 len, UINT32 src) {
     net_h3_input(p + 8, ulen - 8u, src, get16(p));
     return;
   }
+  if (dport == NETPROTO_UDP_LOCAL_PORT) { /* SYS_NETPROTO UDP reply */
+    net_proto_udp_input(p + 8, ulen - 8u, src, get16(p));
+    return;
+  }
   (void)src;
 }
 
