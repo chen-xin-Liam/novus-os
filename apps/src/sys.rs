@@ -140,6 +140,26 @@ pub fn hwcap(buf: &mut [u8]) -> i64 {
     call(82, buf.as_mut_ptr() as u64, buf.len().min(24576) as u64, 0, 0)
 }
 
+/// Low-level tuning IDs and values shared with kernel/tune.h.
+pub const TUNE_ID_PRIO: u64 = 1;
+pub const TUNE_ID_SLICE: u64 = 2;
+pub const TUNE_ID_MODE: u64 = 3;
+pub const TUNE_ID_RESET: u64 = 4;
+pub const TUNE_PRIO_IDLE: u64 = 0;
+pub const TUNE_PRIO_LOW: u64 = 1;
+pub const TUNE_PRIO_NORMAL: u64 = 2;
+pub const TUNE_PRIO_HIGH: u64 = 3;
+pub const TUNE_MODE_BALANCED: u64 = 0;
+pub const TUNE_MODE_LATENCY: u64 = 1;
+pub const TUNE_MODE_THROUGHPUT: u64 = 2;
+
+/// SYS_TUNE(84): change this process's own scheduling priority or slice.
+/// `set` = false queries (prio/slice return the current value, MODE returns
+/// the global mode); `set` = true applies `value`.
+pub fn tune(id: u64, set: bool, value: u64) -> i64 {
+    call(84, id, set as u64, value, 0)
+}
+
 pub fn dmesg(buf: &mut [u8], previous: bool) -> i64 {
     call(61, buf.as_mut_ptr() as u64, buf.len() as u64, previous as u64, 0)
 }

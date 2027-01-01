@@ -161,6 +161,9 @@ static UINT32  g_next_id;
 static UINT32  g_exit_count;
 static UINT64  g_ticks;
 static UINT32  g_logged_switches;
+/* Low-level tuning globals: base slice and scheduler mode (kernel/tune.h). */
+static UINT32  g_sched_base_slice = SCHED_SLICE_TICKS;
+static UINT32  g_sched_mode = TUNE_MODE_BALANCED;
 
 /* Acceptance counters (2.3). They exist because the claims have to be
  * checkable: "no zombies pile up" and "no orphan leaks" are statements
@@ -237,8 +240,39 @@ static UINT32 task_slice(const task_t *t) {
    * the selected task is marked running. The doubling is what
    * sched_foreground_selftest checks (80:40 ticks), so it stays two: a
    * wider ratio was tried for the keystroke repaint and changed neither the
-   * ladder nor the visible latency, so it is not worth the selftest churn. */
-  return SCHED_SLICE_TICKS * (t->foreground ? 2u : 1u);
+   * ladder nor the visible latency, so it is not worth the selftest churn.
+   *
+   * Tuning adds two layers on top: an explicit per-task slice override
+   * (1..TUNE_SLICE_MAX) wins outright, otherwise the task's class and the
+   * global mode scale the base budget. NORMAL/balanced is the historical
+   * 4-tick slice, so unmodified boots keep the exact old timing. */
+  UINT32 slice;
+  UINT32 weight;
+
+  if (t->slice_req != 0u) {
+    slice = t->slice_req;
+    if (slice > TUNE_SLICE_MAX) {
+      slice = TUNE_SLICE_MAX;
+    }
+    return slice;
+  }
+  switch (t->sched_prio) {
+  case TUNE_PRIO_IDLE: weight = 1u; break;  /* quarter share */
+  case TUNE_PRIO_LOW:  weight = 2u; break;  /* half share */
+  case TUNE_PRIO_HIGH: weight = 8u; break;  /* double share */
+  default:             weight = 4u; break;  /* NORMAL */
+  }
+  slice = (g_sched_base_slice * weight + 3u) / 4u;
+  if (slice == 0u) {
+    slice = 1u;
+  }
+  if (t->foreground) {
+    slice *= 2u;
+  }
+  if (slice > 64u) {
+    slice = 64u;
+  }
+  return slice;
 }
 
 static void task_charge_tick(task_t *t) {
@@ -580,10 +614,17 @@ static task_t *task_pick_next(void) {
     task_t *t = &g_tasks[idx];
 
     if (t->state == TASK_READY && t->woken != 0u) {
-      t->woken = 0;
-      g_pick_hint = (idx + 1u) % SCHED_MAX_TASKS;
-      return t;
+      if (best == NULL || t->sched_prio > best->sched_prio) {
+        best = t;
+      }
     }
+  }
+  if (best != NULL) {
+    UINT32 idx = (UINT32)(best - &g_tasks[0]);
+
+    best->woken = 0;
+    g_pick_hint = (idx + 1u) % SCHED_MAX_TASKS;
+    return best;
   }
   for (i = 0; i < SCHED_MAX_TASKS; i++) {
     UINT32  idx = (g_pick_hint + i) % SCHED_MAX_TASKS;
@@ -592,8 +633,12 @@ static task_t *task_pick_next(void) {
     if (t->state != TASK_READY) {
       continue;
     }
-    /* Signed difference, so the comparison survives a tick wrap. */
-    if (best == NULL || (INT32)(t->ready_tick - best->ready_tick) < 0) {
+    /* Signed difference, so the comparison survives a tick wrap. A higher
+     * tuning class wins first; equal classes keep the oldest-waiting order
+     * exactly as before (all NORMAL preserves the historical rotation). */
+    if (best == NULL || t->sched_prio > best->sched_prio ||
+        (t->sched_prio == best->sched_prio &&
+         (INT32)(t->ready_tick - best->ready_tick) < 0)) {
       best = t;
     }
   }
@@ -734,6 +779,8 @@ void sched_init(UINT64 mmap, UINT64 size, UINT64 stride) {
   g_clock_started = 0;
   g_sched_started = 0;
   g_reap = NULL;
+  g_sched_base_slice = SCHED_SLICE_TICKS;
+  g_sched_mode = TUNE_MODE_BALANCED;
   (void)sched_selftest();
 
   gdt_init();
@@ -868,6 +915,7 @@ task_t *sched_create_user_ex(const char *name, const vm_space_t *space,
   t->space = *space;
   t->kstack_top = (UINT64)(UINTN)(kstack + SCHED_KSTACK_PAGES * 4096u);
   t->kstack_phys = virt_to_phys(kstack);
+  t->sched_prio = TUNE_PRIO_NORMAL;
   t->slice = task_slice(t);
   t->started = (UINT32)g_ticks;
   t->exit_code = -1;
@@ -944,6 +992,10 @@ INT64 sched_fork(const trap_frame_t *frame) {
   child->owns_space = 1;
   child->owns_uid = (cuid != UID_KERNEL) ? 1u : 0u;
   child->zombie_since = 0u;
+  /* Scheduling tuning follows the program across fork, like nice value. */
+  child->sched_prio = parent->sched_prio;
+  child->slice_req = parent->slice_req;
+  child->slice = task_slice(child);
   /* fork() copies the descriptors the *program* has, so read them through the
    * owner: the caller may be a thread, whose own fd[] is unused now that
    * threads share the group's table. */
@@ -1087,6 +1139,8 @@ INT64 sched_clone_thread(const trap_frame_t *frame, UINT64 entry, UINT64 arg,
   child->state = TASK_FREE;
   child->exit_code = -1;
   child->foreground = parent->foreground;
+  child->sched_prio = parent->sched_prio;
+  child->slice_req = parent->slice_req;
   child->slice = task_slice(child);
   child->started = (UINT32)g_ticks;
   child->fx_state[0] = 0x7fu;
@@ -1334,6 +1388,7 @@ UINT64 sched_switch_frame(UINT64 current_frame) {
   g_current = next;
   sched_user_fx = next->fx_state;
   next->state = TASK_RUNNING;
+  next->dispatches++;
   g_switch_count++;
   if (next->pid == g_watch_pid) {
     g_watch_runs++;
@@ -2196,6 +2251,102 @@ int sched_set_foreground(UINT64 pid) {
   return 0;
 }
 
+UINT32 sched_perf_mode(void) { return g_sched_mode; }
+UINT32 sched_base_slice(void) { return g_sched_base_slice; }
+
+int sched_perf_set_mode(UINT32 mode) {
+  UINT32 i;
+
+  if (mode > TUNE_MODE_THROUGHPUT) {
+    return -2;
+  }
+  g_sched_mode = mode;
+  g_sched_base_slice = mode == TUNE_MODE_LATENCY ? 2u
+                    : mode == TUNE_MODE_THROUGHPUT ? 8u
+                                                   : SCHED_SLICE_TICKS;
+  /* Recharge every live task so the new mode takes effect within one tick
+   * instead of waiting for each task's current slice to run out. */
+  for (i = 0; i < SCHED_MAX_TASKS; i++) {
+    task_t *t = &g_tasks[i];
+
+    if (t->state != TASK_FREE && t->state != TASK_EXITED) {
+      t->slice = task_slice(t);
+    }
+  }
+  return 0;
+}
+
+int sched_tune_apply(UINT64 pid, UINT32 id, UINT32 value) {
+  task_t *t;
+
+  if (id == TUNE_ID_MODE) {
+    return sched_perf_set_mode(value);
+  }
+  if (pid == 0u) {
+    return -2;
+  }
+  t = sched_find_pid(pid);
+  if (t == NULL) {
+    return -1;
+  }
+  switch (id) {
+  case TUNE_ID_PRIO:
+    if (value > TUNE_PRIO_HIGH) {
+      return -2;
+    }
+    t->sched_prio = (UINT8)value;
+    t->slice = task_slice(t);
+    if (t->state == TASK_READY) {
+      t->woken = 1u;
+    }
+    g_need_resched = 1;
+    return 0;
+  case TUNE_ID_SLICE:
+    if (value > TUNE_SLICE_MAX) {
+      return -2;
+    }
+    t->slice_req = value;
+    t->slice = task_slice(t);
+    return 0;
+  case TUNE_ID_RESET:
+    t->sched_prio = TUNE_PRIO_NORMAL;
+    t->slice_req = TUNE_SLICE_AUTO;
+    t->slice = task_slice(t);
+    return 0;
+  default:
+    return -2;
+  }
+}
+
+int sched_tune_info(UINT64 pid, UINT32 *prio, UINT32 *slice_cfg,
+                    UINT32 *slice_eff, UINT32 *dispatches, UINT32 *ticks) {
+  task_t *t;
+
+  if (pid == 0u) {
+    return -2;
+  }
+  t = sched_find_pid(pid);
+  if (t == NULL) {
+    return -1;
+  }
+  if (prio != NULL) {
+    *prio = t->sched_prio;
+  }
+  if (slice_cfg != NULL) {
+    *slice_cfg = t->slice_req;
+  }
+  if (slice_eff != NULL) {
+    *slice_eff = task_slice(t);
+  }
+  if (dispatches != NULL) {
+    *dispatches = t->dispatches;
+  }
+  if (ticks != NULL) {
+    *ticks = t->ticks;
+  }
+  return 0;
+}
+
 int sched_selftest(void) {
   task_t *front = &g_tasks[0];
   task_t *back = &g_tasks[1];
@@ -2212,6 +2363,8 @@ int sched_selftest(void) {
   front->pid = 100u;
   back->pid = 101u;
   front->state = back->state = TASK_READY;
+  front->sched_prio = back->sched_prio = TUNE_PRIO_NORMAL;
+  front->slice_req = back->slice_req = 0u;
   front->slice = back->slice = SCHED_SLICE_TICKS;
   pass &= sched_set_foreground(front->pid) == 0;
   pass &= front->slice == 8u && back->slice == 4u;
@@ -2222,6 +2375,18 @@ int sched_selftest(void) {
   pass &= front->slice == 4u && !front->foreground && back->slice == 8u;
   pass &= sched_set_foreground(SCHED_FOREGROUND_NONE) == 0;
   pass &= front->slice == 4u && back->slice == 4u;
+  /* Tuning slices: class weights, explicit override and global mode. */
+  front->sched_prio = TUNE_PRIO_HIGH;
+  pass &= task_slice(front) == 8u;
+  front->sched_prio = TUNE_PRIO_IDLE;
+  pass &= task_slice(front) == 1u;
+  front->slice_req = 7u;
+  pass &= task_slice(front) == 7u;
+  front->slice_req = 0u;
+  front->sched_prio = TUNE_PRIO_NORMAL;
+  g_sched_base_slice = 2u;
+  pass &= task_slice(front) == 2u;
+  g_sched_base_slice = SCHED_SLICE_TICKS;
   (void)sched_set_foreground(front->pid);
   front->ticks = back->ticks = 0;
   g_pick_hint = 0;

@@ -771,6 +771,46 @@ static void req_devfield(const ipc_msg_t *m) {
   answer(m, SYSINFO_RSP_DEVFIELD, &r, sizeof(r));
 }
 
+/* Low-level tuning: apply one scheduler setting and return the snapshot. */
+static void req_tune(const ipc_msg_t *m) {
+  sysinfo_tune_t     q;
+  sysinfo_tune_rsp_t r;
+  UINT64             pid;
+  UINT32             prio = 0, slice = 0, eff = 0, disp = 0, ticks = 0;
+  int                rc;
+
+  if (m->hdr.len < sizeof(q)) {
+    rsp_err(m);
+    return;
+  }
+  memcpy(&q, m->payload, sizeof(q));
+  pid = (q.id == TUNE_ID_MODE) ? 0u : (q.pid != 0u ? q.pid : m->hdr.sender);
+  if (q.set != 0u) {
+    rc = sched_tune_apply(pid, q.id, q.value);
+    if (rc < 0) {
+      rsp_err(m);
+      return;
+    }
+  }
+  memset(&r, 0, sizeof(r));
+  r.pid = pid;
+  r.supported = TUNE_SUPPORTED_MASK;
+  r.mode = sched_perf_mode();
+  r.base_slice = sched_base_slice();
+  if (q.id != TUNE_ID_MODE) {
+    if (sched_tune_info(pid, &prio, &slice, &eff, &disp, &ticks) != 0) {
+      rsp_err(m);
+      return;
+    }
+    r.prio = (UINT8)prio;
+    r.slice = slice;
+    r.effective = eff;
+    r.dispatches = disp;
+    r.ticks = ticks;
+  }
+  answer(m, SYSINFO_RSP_TUNE, &r, sizeof(r));
+}
+
 static void handle(const ipc_msg_t *m) {
   switch (m->hdr.type) {
   case SYSINFO_REQ_TASKS:
@@ -838,6 +878,9 @@ static void handle(const ipc_msg_t *m) {
     break;
   case SYSINFO_REQ_KILL:
     req_kill(m);
+    break;
+  case SYSINFO_REQ_TUNE:
+    req_tune(m);
     break;
   default:
     rsp_err(m);

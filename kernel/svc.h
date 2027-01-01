@@ -35,7 +35,7 @@
  * indices into that row, so 1..SVC_OP_MAX is a closed range: a number that
  * is not an operation has an explicit reserved row rather than being a hole
  * the dispatcher might mistake for a valid one. */
-#define SVC_OP_MAX 83u
+#define SVC_OP_MAX 84u
 
 /* Argument ceilings shared by the FS handlers and the service validator.
  * They used to be private #defines in trap.c; keeping them here makes the
@@ -121,6 +121,7 @@
 #define SYS_FCNTL            81u
 #define SYS_HWCAP            82u
 #define SYS_NCGL             83u /* NCOpenGL CPU renderer call gateway */
+#define SYS_TUNE             84u /* self low-level tuning: priority/slice */
 #define SYS_EXIT             60u
 
 /* Numbers 44..59 were reserved while the diagnostics moved to 61 and the

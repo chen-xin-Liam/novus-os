@@ -78,6 +78,7 @@ int apps_service_deferred(void) { return 0; }
 void nd_demo_tick(void) { frames++; }
 void bsod_hotkey_tick(void) {}
 void power_shutdown_tick(void) {}
+void power_button_poll(void) {}
 void usb_housekeeping(void) {}
 void usblog_flush(int force) { (void)force; }
 void klog_store_service(int force) { (void)force; }
@@ -156,6 +157,44 @@ int main(void) {
   sched_preempt_enable();
   CHECK(g_preempt_depth == 0u);
   CHECK(sched_selftest());
+  /* Low-level tuning API: per-task class/slice, snapshot, global modes. */
+  {
+    task_t *t = &g_tasks[10];
+    UINT32 prio = 0, cfg = 0, eff = 0, disp = 0, ticks = 0;
+
+    memset(t, 0, sizeof(*t));
+    t->pid = 777u;
+    t->state = TASK_BLOCKED;
+    t->sched_prio = TUNE_PRIO_NORMAL;
+    t->slice = SCHED_SLICE_TICKS;
+    t->dispatches = 3u;
+    t->ticks = 9u;
+    CHECK(sched_tune_apply(777u, TUNE_ID_PRIO, TUNE_PRIO_HIGH) == 0);
+    CHECK(t->sched_prio == TUNE_PRIO_HIGH && t->slice == 8u);
+    CHECK(sched_tune_apply(777u, TUNE_ID_SLICE, 7u) == 0);
+    CHECK(t->slice_req == 7u && task_slice(t) == 7u);
+    CHECK(sched_tune_info(777u, &prio, &cfg, &eff, &disp, &ticks) == 0);
+    CHECK(prio == TUNE_PRIO_HIGH && cfg == 7u && eff == 7u &&
+          disp == 3u && ticks == 9u);
+    CHECK(sched_tune_apply(777u, TUNE_ID_SLICE, TUNE_SLICE_MAX + 1u) == -2);
+    CHECK(sched_tune_apply(777u, TUNE_ID_PRIO, TUNE_PRIO_HIGH + 1u) == -2);
+    CHECK(sched_tune_apply(778u, TUNE_ID_PRIO, TUNE_PRIO_HIGH) == -1);
+    CHECK(sched_perf_set_mode(TUNE_MODE_LATENCY) == 0);
+    CHECK(sched_perf_mode() == TUNE_MODE_LATENCY && sched_base_slice() == 2u);
+    CHECK(sched_tune_apply(777u, TUNE_ID_SLICE, 0u) == 0);
+    CHECK(task_slice(t) == 4u); /* HIGH at base 2 = 2 * 8 / 4 */
+    CHECK(sched_perf_set_mode(TUNE_MODE_THROUGHPUT) == 0);
+    CHECK(sched_base_slice() == 8u && task_slice(t) == 16u);
+    CHECK(sched_perf_set_mode(99u) == -2);
+    CHECK(sched_perf_mode() == TUNE_MODE_THROUGHPUT);
+    CHECK(sched_tune_apply(0u, TUNE_ID_MODE, TUNE_MODE_BALANCED) == 0);
+    CHECK(sched_base_slice() == SCHED_SLICE_TICKS);
+    CHECK(sched_tune_apply(777u, TUNE_ID_RESET, 1u) == 0);
+    CHECK(t->sched_prio == TUNE_PRIO_NORMAL && t->slice_req == 0u &&
+          t->slice == SCHED_SLICE_TICKS);
+    memset(t, 0, sizeof(*t));
+    g_need_resched = 0;
+  }
   struct vfs_fs mount = {0};
   sleeper->state = TASK_BLOCKED;
   sleeper->fd[3].used = 1;

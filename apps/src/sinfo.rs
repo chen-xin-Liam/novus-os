@@ -33,6 +33,8 @@ pub const REQ_TERMS: u16 = 0x0321;
 pub const RSP_TERMS: u16 = 0x0322;
 pub const REQ_COMPONENT: u16 = 0x0323;
 pub const RSP_COMPONENT: u16 = 0x0324;
+pub const REQ_TUNE: u16 = 0x0325;
+pub const RSP_TUNE: u16 = 0x0326;
 
 /// One graphics output, as the firmware described it.
 #[repr(C)]
@@ -779,4 +781,61 @@ struct ComponentReq {
 pub fn component(port: u64, index: u32) -> Option<ComponentInfo> {
     let q = ComponentReq { index };
     query(port, REQ_COMPONENT, ipc::bytes_of(&q), RSP_COMPONENT)?.read::<ComponentInfo>()
+}
+
+/* ---- low-level scheduler tuning (TUNE) -------------------------------- */
+
+pub const TUNE_ID_PRIO: u8 = 1;
+pub const TUNE_ID_SLICE: u8 = 2;
+pub const TUNE_ID_MODE: u8 = 3;
+pub const TUNE_ID_RESET: u8 = 4;
+
+pub const TUNE_PRIO_IDLE: u8 = 0;
+pub const TUNE_PRIO_LOW: u8 = 1;
+pub const TUNE_PRIO_NORMAL: u8 = 2;
+pub const TUNE_PRIO_HIGH: u8 = 3;
+
+pub const TUNE_MODE_BALANCED: u32 = 0;
+pub const TUNE_MODE_LATENCY: u32 = 1;
+pub const TUNE_MODE_THROUGHPUT: u32 = 2;
+
+/// Reply to a TUNE request. Layout matches `sysinfo_tune_rsp_t` in
+/// kernel/sysinfo.h: 40 bytes, naturally aligned.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TuneRsp {
+    pub pid: u64,
+    pub supported: u32,
+    pub mode: u32,
+    pub prio: u8,
+    pub pad: [u8; 3],
+    pub slice: u32,
+    pub effective: u32,
+    pub dispatches: u32,
+    pub ticks: u32,
+    pub base_slice: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<TuneRsp>() == 40);
+
+/// Apply one setting: pid 0 targets the calling task for task ids; for
+/// TUNE_ID_MODE pid is ignored and value is the global mode.
+pub fn tune_set(port: u64, pid: u64, id: u8, value: u16) -> Option<TuneRsp> {
+    tune_req(port, pid, id, 1, value)
+}
+
+/// Query current tuning: for TUNE_ID_MODE returns the global mode snapshot;
+/// for task ids returns that task's priority/slice/counters (pid 0 = self).
+pub fn tune(port: u64, pid: u64, id: u8) -> Option<TuneRsp> {
+    tune_req(port, pid, id, 0, 0)
+}
+
+fn tune_req(port: u64, pid: u64, id: u8, set: u8, value: u16) -> Option<TuneRsp> {
+    let mut p = [0u8; 16];
+
+    p[0..8].copy_from_slice(&pid.to_le_bytes());
+    p[8] = id;
+    p[9] = set;
+    p[10..12].copy_from_slice(&value.to_le_bytes());
+    query(port, REQ_TUNE, &p, RSP_TUNE)?.read::<TuneRsp>()
 }
