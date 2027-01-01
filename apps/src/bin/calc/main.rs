@@ -15,10 +15,10 @@ const MOD_CTRL: u8 = 0x02;
 
 /* 客户区（不含标题栏与边框）。 */
 const CW: i16 = 396;
-const CH: i16 = 444;
+const CH: i16 = 472;
 
 /* 显示区。 */
-const DISP_H: i16 = 76;
+const DISP_H: i16 = 110;
 
 /* 按钮网格：4 列 5 行。 */
 const GRID_X: i16 = 10;
@@ -96,11 +96,33 @@ struct State {
     /* 按 = 或操作符之后进入「新数字」状态：再敲数字先清输入行。 */
     fresh: bool,
     err: bool,
+    /* 最近三条已完成的运算（新在上），给顶部历史面板。 */
+    hist: [[u8; 36]; 3],
+    hist_len: [usize; 3],
 }
 
 impl State {
     fn new() -> State {
-        State { ent: [0; 24], ent_n: 0, acc: 0, op: 0, fresh: true, err: false }
+        State {
+            ent: [0; 24], ent_n: 0, acc: 0, op: 0, fresh: true, err: false,
+            hist: [[0; 36]; 3], hist_len: [0; 3],
+        }
+    }
+
+    /* 新运算记录压到历史顶部，最多保留三条。 */
+    fn push_hist(&mut self, line: &str) {
+        for i in (0..2).rev() {
+            self.hist[i + 1] = self.hist[i];
+            self.hist_len[i + 1] = self.hist_len[i];
+        }
+        let mut n = 0usize;
+        for &c in line.as_bytes() {
+            if n + 1 < 36 {
+                self.hist[0][n] = c;
+                n += 1;
+            }
+        }
+        self.hist_len[0] = n;
     }
 
     fn entry_str(&self) -> &str {
@@ -253,7 +275,34 @@ impl State {
             return;
         }
         if self.op != 0 {
+            /* 先拼「a op b =」再应用，结果由 apply_op 写进 acc。 */
+            let mut nb = [0u8; 40];
+            let mut line = [0u8; 36];
+            let mut ln = 0usize;
+            let a = fmt(self.acc, &mut nb);
+            for &c in a.as_bytes() {
+                if ln + 1 < 36 { line[ln] = c; ln += 1; }
+            }
+            if ln + 1 < 36 { line[ln] = b' '; ln += 1; }
+            if ln + 1 < 36 { line[ln] = self.op; ln += 1; }
+            if ln + 1 < 36 { line[ln] = b' '; ln += 1; }
+            let e = self.entry_str();
+            for &c in e.as_bytes() {
+                if ln + 1 < 36 { line[ln] = c; ln += 1; }
+            }
+            if ln + 1 < 36 { line[ln] = b'='; ln += 1; }
             self.apply_op(self.op);
+            if !self.err {
+                let r = fmt(self.acc, &mut nb);
+                for &c in r.as_bytes() {
+                    if ln + 1 < 36 { line[ln] = c; ln += 1; }
+                }
+                let mut cs = [0u8; 37];
+                for i in 0..ln { cs[i] = line[i]; }
+                cs[ln] = 0;
+                let text = core::str::from_utf8(&cs[..ln]).unwrap_or("");
+                self.push_hist(text);
+            }
             self.op = 0;
             self.fresh = true;
             self.ent_n = 0;
@@ -315,6 +364,37 @@ impl State {
         self.op = 0;
         self.fresh = true;
         self.ent_n = 0;
+        let tag = match op {
+            OP_SQRT => "\u{221a}",
+            OP_SQR => "x\u{b2}",
+            OP_SIN => "sin",
+            OP_COS => "cos",
+            OP_TAN => "tan",
+            _ => "ln",
+        };
+        let mut vb = [0u8; 40];
+        let vs = fmt(v, &mut vb);
+        let mut rb = [0u8; 40];
+        let rs = fmt(self.acc, &mut rb);
+        let mut line = [0u8; 36];
+        let mut ln = 0usize;
+        for &c in tag.as_bytes() {
+            if ln + 1 < 36 { line[ln] = c; ln += 1; }
+        }
+        if ln + 1 < 36 { line[ln] = b'('; ln += 1; }
+        for &c in vs.as_bytes() {
+            if ln + 1 < 36 { line[ln] = c; ln += 1; }
+        }
+        if ln + 1 < 36 { line[ln] = b')'; ln += 1; }
+        if ln + 1 < 36 { line[ln] = b'='; ln += 1; }
+        for &c in rs.as_bytes() {
+            if ln + 1 < 36 { line[ln] = c; ln += 1; }
+        }
+        let mut cs = [0u8; 37];
+        for i in 0..ln { cs[i] = line[i]; }
+        cs[ln] = 0;
+        let text = core::str::from_utf8(&cs[..ln]).unwrap_or("");
+        self.push_hist(text);
     }
 
     fn percent(&mut self) {
@@ -497,17 +577,26 @@ fn key_rect(col: i16, row: i16) -> (i16, i16, i16, i16) {
 fn draw(win: &mut wm::Win, st: &State, accent: u32) {
     win.clear();
     ui::page(win, ui::cw(), ui::ch(), ui::l("计算器", "Calculator"),
-             ui::l("科学型", "Scientific"));
+             ui::l("科学型 · Shift+H 清历史", "Scientific"));
 
     ui::card(win, 10, 8, ui::cw() - 20, DISP_H);
-    /* 第一行：累加器和待执行操作符。 */
+    /* 历史面板：最近三条（新在上），Shift+H 清空。 */
+    let mut hy: i16 = 20;
+    for i in 0..3usize {
+        if st.hist_len[i] > 0 {
+            let h = core::str::from_utf8(&st.hist[i][..st.hist_len[i]]).unwrap_or("");
+            win.text(22, hy, ui::dim(), ui::fit(h, ui::cw() - 90));
+        }
+        hy += 16;
+    }
+    /* 累加器与待执行操作符行。 */
     if st.op != 0 {
         let mut nb = [0u8; 40];
         let a = fmt(st.acc, &mut nb);
-        win.text(22, 18, ui::dim(), ui::fit(a, ui::cw() - 70));
+        win.text(22, 70, ui::dim(), ui::fit(a, ui::cw() - 70));
         let ob = [st.op];
         let os = core::str::from_utf8(&ob).unwrap_or("?");
-        win.text(ui::cw() - 40, 18, ui::dim(), os);
+        win.text(ui::cw() - 40, 70, ui::dim(), os);
     }
     /* 大字：错误 / 结果 / 输入行。 */
     let mut db = [0u8; 40];
@@ -518,7 +607,7 @@ fn draw(win: &mut wm::Win, st: &State, accent: u32) {
     } else {
         st.entry_str()
     };
-    win.text_big(22, 42, if st.err { ui::danger() } else { ui::text() },
+    win.text_big(22, 92, if st.err { ui::danger() } else { ui::text() },
                  ui::fit(shown, ui::cw() - 50));
 
     for k in KEYS.iter() {
@@ -595,6 +684,11 @@ fn on_key(st: &mut State, k: u32, mods: u8) -> bool {
         }
         0x6C => {
             st.apply_unary(OP_LN);
+            true
+        }
+        0x48 => {
+            st.hist = [[0; 36]; 3];
+            st.hist_len = [0; 3];
             true
         }
         wm::KEY_BACK => {
