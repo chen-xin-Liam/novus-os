@@ -177,6 +177,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_tetris
     {"tetris", k_app_tetris, &k_app_tetris_len, &k_app_tetris_bss},
 #endif
+#ifdef NOVUS_APP_random
+    {"random", k_app_random, &k_app_random_len, &k_app_random_bss},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
