@@ -207,6 +207,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_loan
     {"loan", k_app_loan, &k_app_loan_len, &k_app_loan_bss},
 #endif
+#ifdef NOVUS_APP_wordcount
+    {"wordcount", k_app_wordcount, &k_app_wordcount_len, &k_app_wordcount_bss},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
