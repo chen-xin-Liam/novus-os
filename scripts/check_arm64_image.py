@@ -30,7 +30,8 @@ def fail(message: str) -> "int":
     return 1
 
 
-def check(path: Path, machine: int, subsystem: int) -> "int":
+def check(path: Path, machine: int, subsystem: int,
+          contains: list[str] | None = None) -> "int":
     data = path.read_bytes()
     if len(data) < 0x40:
         return fail("file is too small to be a PE image")
@@ -51,9 +52,13 @@ def check(path: Path, machine: int, subsystem: int) -> "int":
     entry = struct.unpack_from("<I", data, pe_off + 24 + 16)[0]
     if entry == 0:
         return fail("entry point is zero")
+    for needle in contains or []:
+        if needle.encode("utf-8") not in data:
+            return fail(f"image does not contain marker {needle!r}")
     print(
         f"[PASS] arm64-image: {path} is PE32+ machine 0x{machine:04X} "
         f"subsystem {subsystem} entry 0x{entry:08X}"
+        + (f" markers {len(contains)}" if contains else "")
     )
     return 0
 
@@ -104,11 +109,15 @@ def main() -> "int":
     parser.add_argument("--elf", action="store_true", help="validate ELF + .vectors")
     parser.add_argument("--machine", type=lambda v: int(v, 0), default=MACHINE_ARM64)
     parser.add_argument("--subsystem", type=int, default=EFI_SUBSYSTEM)
+    parser.add_argument("--contains", action="append", default=[],
+                        help="require this ASCII/UTF-8 marker inside the image")
     args = parser.parse_args()
     path = Path(args.image)
     if not path.is_file():
         return fail(f"{path} does not exist")
-    return check_elf(path) if args.elf else check(path, args.machine, args.subsystem)
+    return check_elf(path) if args.elf else check(
+        path, args.machine, args.subsystem, args.contains
+    )
 
 
 if __name__ == "__main__":

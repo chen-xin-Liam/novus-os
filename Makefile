@@ -270,6 +270,7 @@ kernel/sysapps.c \
        drivers/net/net_rtl8139.c \
        drivers/net/net_wifi.c \
        drivers/net/net_http.c \
+       drivers/net/net_http3.c \
        wm/novus-wm/nwm.c \
        wm/novus-wm/nwm_demo.c \
        fs/novusfs/super.c \
@@ -1044,13 +1045,18 @@ else ifeq ($(ARCH),loongarch)
 .DEFAULT_GOAL := loongarch-efi
 endif
 
-.PHONY: arm64-efi arm64 check-portability riscv64-efi riscv64 check-riscv64 \
+.PHONY: arm64-efi arm64 arm64-desktop arm64-server check-portability \
+        riscv64-efi riscv64 check-riscv64 \
         loongarch-efi loongarch check-loongarch loongarch-boot arm64-boot \
-        arm64-iso riscv64-iso loongarch-iso check-port-iso
+        arm64-iso arm64-server-iso riscv64-iso loongarch-iso check-port-iso
 
 arm64-efi arm64:
 	@mkdir -p $(ARM64_OUT)
 	bash scripts/arm64-portability.sh
+
+# Both editions are built by arm64-portability.sh; these aliases make the
+# deliverable names explicit for scripts and documentation.
+arm64-desktop arm64-server: arm64-efi
 
 check-portability:
 	bash scripts/arm64-portability.sh
@@ -1070,7 +1076,13 @@ check-riscv64:
 # These are UEFI bring-up/portability artifacts, not installable releases.
 arm64-iso:
 	bash scripts/port-iso.sh arm64
+	PORT_ISO_SKIP_BUILD=1 bash scripts/port-iso.sh arm64-server
 	python3 scripts/check_port_iso.py out/novus-arm64.iso arm64
+	python3 scripts/check_port_iso.py out/novus-arm64-server.iso arm64-server
+
+arm64-server-iso:
+	PORT_ISO_SKIP_BUILD=1 bash scripts/port-iso.sh arm64-server
+	python3 scripts/check_port_iso.py out/novus-arm64-server.iso arm64-server
 
 riscv64-iso:
 	bash scripts/port-iso.sh riscv64

@@ -8,6 +8,7 @@
 //! another program simply runs it as a nested pipeline stage.
 
 use super::{to_str, Capture, Cmd, HASH_PATH_MAX, MAX_ARGS, PATH_MAX, Shell, Sink, Stdin};
+use super::cc::cmd_cc;
 use super::cut::cmd_cut;
 use super::dirstack::{cmd_dirs, cmd_popd, cmd_pushd};
 use super::uniq::cmd_uniq;
@@ -6258,22 +6259,80 @@ fn cmd_mv(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
 
 /* WOW32: run a PE32 image straight from a VFS path. Unlike a bare app name
  * this does not go through the built-in table, so any installed .exe works. */
+/* NUC programs use SYS_WRITE (serial) only as a fallback: their runtime
+ * writes fd 1 into the first writable path below. The parent shell removes
+ * stale captures before fork, waits, then replays the captured bytes through
+ * the active Sink so `./hello.nuc` behaves like any other terminal command
+ * (including pipes and `$(...)`). */
+const NUC_CAPTURE_PATHS: [&str; 3] = [
+    "/tmp/.novus_nuc_out",
+    "/temp/.novus_nuc_out",
+    "/.novus_nuc_out",
+];
+
+fn nuc_capture_clear() {
+    for p in NUC_CAPTURE_PATHS.iter() {
+        let _ = fs::unlink(p);
+    }
+}
+
+fn nuc_capture_drain(out: &mut dyn Sink) {
+    for p in NUC_CAPTURE_PATHS.iter() {
+        if let Some(fd) = fs::open(p, false) {
+            let mut buf = [0u8; 512];
+            loop {
+                let n = fs::read(fd, &mut buf);
+                if n <= 0 { break; }
+                out.write(&buf[..n as usize]);
+            }
+            let _ = fs::close(fd);
+            let _ = fs::unlink(p);
+        }
+    }
+}
+
+fn run_nuc_file(shell: &mut Shell, arg: &[u8], out: &mut dyn Sink) -> i32 {
+    let mut abs = [0u8; PATH_MAX];
+    let n = shell.abs_path(arg, &mut abs);
+    let path = to_str(&abs[..n]);
+    nuc_capture_clear();
+    let pid = sys::fork();
+    if pid == 0 {
+        let rc = sys::execve(path);
+        let _ = rc;
+        let _ = sys::write(b"nuc: execve failed\n");
+        sys::exit(126);
+    }
+    if pid < 0 {
+        puts(out, "nuc: fork failed\n");
+        return 1;
+    }
+    let status = match sys::wait(pid as u64) {
+        Ok(st) => st,
+        Err(_) => 1,
+    };
+    nuc_capture_drain(out);
+    status
+}
+
 fn cmd_run(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     if cmd.argc < 2 {
-        puts(out, "run: missing PE32 path\n");
+        puts(out, "run: missing executable path\n");
         return 1;
     }
     let mut abs = [0u8; PATH_MAX];
     let n = shell.abs_path(cmd.argv[1], &mut abs);
     let path = to_str(&abs[..n]);
     if fs::pe32_exec(path) {
-        0
-    } else {
-        puts(out, "run: cannot start '");
-        putb(out, cmd.argv[1]);
-        puts(out, "'\n");
-        1
+        return 0;
     }
+    if fs::stat(path).is_some() {
+        return run_nuc_file(shell, cmd.argv[1], out);
+    }
+    puts(out, "run: cannot start '");
+    putb(out, cmd.argv[1]);
+    puts(out, "'\n");
+    1
 }
 
 const WINAPPS: &str = "/Program Files/WinApps";
@@ -16867,6 +16926,25 @@ fn run_direct(shell: &mut Shell, cmd: &Cmd, stdin: &mut Stdin, out: &mut dyn Sin
         }
     }
 
+    // Native NUC executable by path: `./hello.nuc`, `/tmp/a.out`,
+    // `hello.nuc`. A bare name with no slash is only considered when it has
+    // the `.nuc` suffix so ordinary registered app names still dispatch below.
+    let has_slash = name.contains(&b'/');
+    let ends_nuc = name.ends_with(b".nuc");
+    if has_slash || ends_nuc {
+        let mut abs = [0u8; PATH_MAX];
+        let n = shell.abs_path(name, &mut abs);
+        let path = to_str(&abs[..n]);
+        if fs::stat(path).is_some() {
+            return run_nuc_file(shell, name, out);
+        }
+        if has_slash {
+            puts(out, to_str(name));
+            puts(out, ": no such file or directory\n");
+            return 127;
+        }
+    }
+
     // External: a registered built-in application launched by name.
     if shell.sys_port != 0 {
         if let Some(rc) = sinfo::spawn_name(shell.sys_port, to_str(name)) {
@@ -18240,6 +18318,12 @@ fn cmd_getconf(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn 
 }
 
 const BUILTINS: &[(&str, Bfn)] = &[
+    ("cc", cmd_cc),
+    ("c++", cmd_cc),
+    ("gcc", cmd_cc),
+    ("g++", cmd_cc),
+    ("clang", cmd_cc),
+    ("clang++", cmd_cc),
     ("version", cmd_version),
     ("--version", cmd_version),
     ("-V", cmd_version),

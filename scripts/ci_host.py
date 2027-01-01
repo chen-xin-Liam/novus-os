@@ -472,6 +472,9 @@ OPTIONAL_SHELL = (
     # zero slots, and truncated/count-overflow/huge-index tables that must all
     # fail closed as BAD rather than read past the array.
     "pe-exports-selftest.sh",
+    # ARM64 port shared layers (Desktop terminal + Server console command
+    # engine, framebuffer drawing and 5x7 text) run natively on the host.
+    "arm64-port-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",

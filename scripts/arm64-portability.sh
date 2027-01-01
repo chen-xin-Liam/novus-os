@@ -73,6 +73,77 @@ if [ "$fail" -eq 0 ]; then
   fi
 fi
 
+# 1b. The Desktop and Server editions: both share the portable platform
+#     layer, framebuffer renderer and command engine; they add bootable
+#     PE32+/ARM64 UEFI apps on top of the bring-up entry above. The *-SMOKE
+#     variants run a short scripted session and return EFI_SUCCESS, so the
+#     firmware boot test can prove each edition actually executed.
+COFF_PORT_INC=(
+  -Iarch/arm64 -Iarch/arm64/port -Iinclude -Iinclude/uefi
+  -Idrivers/reference/include -Idrivers/reference/display
+)
+COFF_COMMON_OBJS=()
+if [ "$fail" -eq 0 ]; then
+  for src in arch/arm64/cpu.c \
+             arch/arm64/port/platform.c \
+             arch/arm64/port/gfx.c \
+             arch/arm64/port/arm64_shell.c \
+             arch/arm64/port/runtime_support.c \
+             drivers/reference/display/surface.c \
+             drivers/reference/display/gop_fb.c; do
+    obj="$OUT/coff_port_$(basename "$src" .c).obj"
+    COFF_COMMON_OBJS+=("$obj")
+    if ! "$CLANG" --target=aarch64-pc-windows-msvc -ffreestanding -fno-builtin \
+          -nostdlib -Werror -Wall -Wextra "${COFF_PORT_INC[@]}" \
+          -c "$src" -o "$obj"; then
+      echo "[FAIL] arm64-portability: $src does not compile for the ARM64 UEFI port" >&2
+      fail=$((fail + 1))
+    fi
+  done
+fi
+
+if [ "$fail" -eq 0 ]; then
+  # edition|source|smoke|image-name|required marker
+  build_edition() {
+    local edition="$1" src="$2" smoke="$3" name="$4" marker="$5"
+    local obj="$OUT/coff_port_${edition}${smoke:+_smoke}.obj"
+    local img="$OUT/$name"
+    local defs=()
+    if [ -n "$smoke" ]; then
+      defs=(-DNOVUS_ARM64_SMOKE)
+    fi
+    if ! "$CLANG" --target=aarch64-pc-windows-msvc -ffreestanding -fno-builtin \
+          -nostdlib -Werror -Wall -Wextra "${defs[@]}" "${COFF_PORT_INC[@]}" \
+          -c "$src" -o "$obj"; then
+      echo "[FAIL] arm64-portability: $src${smoke:+ (smoke)} does not compile" >&2
+      return 1
+    fi
+    if ! "$LLD_LINK" /subsystem:efi_application /machine:arm64 /entry:efi_main \
+          "/out:$img" "$obj" "${COFF_COMMON_OBJS[@]}"; then
+      echo "[FAIL] arm64-portability: lld-link could not build $name" >&2
+      return 1
+    fi
+    if ! python3 scripts/check_arm64_image.py "$img" --contains "$marker"; then
+      echo "[FAIL] arm64-portability: $name failed validation" >&2
+      return 1
+    fi
+    return 0
+  }
+
+  if build_edition desktop arch/arm64/port/desktop_main.c "" \
+        NOVUS-ARM64-DESKTOP.EFI "NOVUS-ARM64-DESKTOP.EFI" && \
+     build_edition server arch/arm64/port/server_main.c "" \
+        NOVUS-ARM64-SERVER.EFI "NOVUS-ARM64-SERVER.EFI" && \
+     build_edition desktop arch/arm64/port/desktop_main.c smoke \
+        NOVUS-ARM64-DESKTOP-SMOKE.EFI "[ARM64-SMOKE] desktop ok" && \
+     build_edition server arch/arm64/port/server_main.c smoke \
+        NOVUS-ARM64-SERVER-SMOKE.EFI "[ARM64-SMOKE] server ok"; then
+    echo "[PASS] arm64-portability: Desktop/Server ARM64 UEFI images built and validated"
+  else
+    fail=$((fail + 1))
+  fi
+fi
+
 # 2. Inspectable ELF with the assembled AArch64 exception vector table.
 if [ "$fail" -eq 0 ]; then
   if ! "$CLANG" --target=aarch64-unknown-none-elf -ffreestanding -mcmodel=small \

@@ -660,6 +660,75 @@ typedef struct {
   UINT8  Pad2;
 } EFI_TIME; /* 16 bytes */
 
+/* ------------------------------------------------------------------ */
+/* Runtime Services (time and system reset)                            */
+/* ------------------------------------------------------------------ */
+
+typedef EFI_STATUS (EFIAPI *EFI_GET_TIME)(EFI_TIME *Time, VOID *Capabilities);
+typedef EFI_STATUS (EFIAPI *EFI_SET_TIME)(EFI_TIME *Time);
+typedef EFI_STATUS (EFIAPI *EFI_GET_WAKEUP_TIME)(BOOLEAN *Enabled,
+                                                 BOOLEAN *Pending,
+                                                 EFI_TIME *Time);
+typedef EFI_STATUS (EFIAPI *EFI_SET_WAKEUP_TIME)(BOOLEAN Enable,
+                                                 EFI_TIME *Time);
+typedef EFI_STATUS (EFIAPI *EFI_SET_VIRTUAL_ADDRESS_MAP)(UINTN MemoryMapSize,
+                                                         UINTN DescriptorSize,
+                                                         UINT32 DescriptorVersion,
+                                                         VOID *VirtualMap);
+typedef EFI_STATUS (EFIAPI *EFI_CONVERT_POINTER)(UINTN DebugDisposition,
+                                                 VOID **Address);
+typedef EFI_STATUS (EFIAPI *EFI_GET_VARIABLE)(CHAR16 *VariableName,
+                                              EFI_GUID *VendorGuid,
+                                              UINT32 *Attributes,
+                                              UINTN *DataSize, VOID *Data);
+typedef EFI_STATUS (EFIAPI *EFI_GET_NEXT_VARIABLE_NAME)(
+    UINTN *VariableNameSize, CHAR16 *VariableName, EFI_GUID *VendorGuid);
+typedef EFI_STATUS (EFIAPI *EFI_SET_VARIABLE)(CHAR16 *VariableName,
+                                              EFI_GUID *VendorGuid,
+                                              UINT32 Attributes,
+                                              UINTN DataSize, VOID *Data);
+typedef EFI_STATUS (EFIAPI *EFI_GET_NEXT_HIGH_MONOTONIC_COUNT)(UINT32 *HighCount);
+
+typedef enum {
+  EfiResetCold         = 0,
+  EfiResetWarm         = 1,
+  EfiResetShutdown     = 2,
+  EfiResetPlatformSpecific = 3
+} EFI_RESET_TYPE;
+
+typedef EFI_STATUS (EFIAPI *EFI_RESET_SYSTEM)(EFI_RESET_TYPE ResetType,
+                                              EFI_STATUS ResetStatus,
+                                              UINTN DataSize, VOID *ResetData);
+typedef EFI_STATUS (EFIAPI *EFI_UPDATE_CAPSULE)(VOID **CapsuleHeaderArray,
+                                                UINTN CapsuleCount,
+                                                EFI_PHYSICAL_ADDRESS ScatterGatherList);
+typedef EFI_STATUS (EFIAPI *EFI_QUERY_CAPSULE_CAPABILITIES)(
+    VOID **CapsuleHeaderArray, UINTN CapsuleCount, UINT64 MaximumCapsuleSize,
+    EFI_RESET_TYPE *ResetType);
+typedef EFI_STATUS (EFIAPI *EFI_QUERY_VARIABLE_INFO)(
+    UINT32 Attributes, UINT64 *MaximumVariableStorageSize,
+    UINT64 *RemainingVariableStorageSize, UINT64 *MaximumVariableSize);
+
+/* Member order follows the UEFI specification exactly. Arm64 and x86_64
+ * both use 64-bit pointers and natural 8-byte alignment here. */
+typedef struct {
+  EFI_TABLE_HEADER              Hdr;
+  EFI_GET_TIME                  GetTime;
+  EFI_SET_TIME                  SetTime;
+  EFI_GET_WAKEUP_TIME           GetWakeupTime;
+  EFI_SET_WAKEUP_TIME           SetWakeupTime;
+  EFI_SET_VIRTUAL_ADDRESS_MAP   SetVirtualAddressMap;
+  EFI_CONVERT_POINTER           ConvertPointer;
+  EFI_GET_VARIABLE              GetVariable;
+  EFI_GET_NEXT_VARIABLE_NAME    GetNextVariableName;
+  EFI_SET_VARIABLE              SetVariable;
+  EFI_GET_NEXT_HIGH_MONOTONIC_COUNT GetNextHighMonotonicCount;
+  EFI_RESET_SYSTEM              ResetSystem;
+  EFI_UPDATE_CAPSULE            UpdateCapsule;
+  EFI_QUERY_CAPSULE_CAPABILITIES QueryCapsuleCapabilities;
+  EFI_QUERY_VARIABLE_INFO       QueryVariableInfo;
+} EFI_RUNTIME_SERVICES;
+
 /* The three EFI_TIME members plus the four UINT64s put FileName at
  * offset 80. The array is declared with one element because the real
  * name is variable length; callers index past it using that offset. */
@@ -735,6 +804,46 @@ struct _EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL {
   EFI_INPUT_RESET_EX    Reset;
   EFI_INPUT_READ_KEY_EX ReadKeyStrokeEx;
   VOID                 *WaitForKeyEx;
+};
+
+/* ------------------------------------------------------------------ */
+/* Simple Pointer protocol (optional pointing device)                  */
+/* ------------------------------------------------------------------ */
+
+#define EFI_SIMPLE_POINTER_PROTOCOL_GUID                                  \
+  NOVUS_EFI_GUID(0x961578FE, 0xB6B7, 0x44C3, 0xAF, 0x35, 0x6B, 0xC7, 0x05, \
+                 0xCD, 0x2B, 0x1F)
+
+typedef struct {
+  UINT64 ResolutionX;
+  UINT64 ResolutionY;
+  UINT64 ResolutionZ;
+  UINT32 LeftButton;
+  UINT32 RightButton;
+} EFI_SIMPLE_POINTER_MODE;
+
+typedef struct {
+  INT32   RelativeMovementX;
+  INT32   RelativeMovementY;
+  INT32   RelativeMovementZ;
+  BOOLEAN LeftButton;
+  BOOLEAN RightButton;
+} EFI_SIMPLE_POINTER_STATE;
+
+typedef struct _EFI_SIMPLE_POINTER_PROTOCOL EFI_SIMPLE_POINTER_PROTOCOL;
+
+typedef EFI_STATUS (EFIAPI *EFI_SIMPLE_POINTER_RESET)(
+    EFI_SIMPLE_POINTER_PROTOCOL *This, BOOLEAN ExtendedVerification);
+typedef EFI_STATUS (EFIAPI *EFI_SIMPLE_POINTER_GET_STATE)(
+    EFI_SIMPLE_POINTER_PROTOCOL *This, EFI_SIMPLE_POINTER_STATE *State);
+typedef EFI_STATUS (EFIAPI *EFI_SIMPLE_POINTER_WAIT_FOR_INPUT)(
+    EFI_SIMPLE_POINTER_PROTOCOL *This);
+
+struct _EFI_SIMPLE_POINTER_PROTOCOL {
+  EFI_SIMPLE_POINTER_RESET         Reset;
+  EFI_SIMPLE_POINTER_GET_STATE     GetState;
+  EFI_SIMPLE_POINTER_WAIT_FOR_INPUT WaitForInput;
+  EFI_SIMPLE_POINTER_MODE         *Mode;
 };
 
 /* ------------------------------------------------------------------ */

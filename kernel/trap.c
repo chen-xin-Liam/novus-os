@@ -1627,6 +1627,18 @@ static void sys_https_call_body(trap_frame_t *f) {
                               : "[HTTP] sending HTTPS request");
   if (plain) {
     rc = http_get_ex(ip, dport, req.host, req.path, req.cookie, g_https_buf, cap);
+  } else if ((req.reserved & NOVU_HTTP_FLAG_H3) != 0u) {
+    /* Try HTTP/3 over QUIC first, then fall back to HTTPS over TCP/TLS.
+     * The flag is a preference, not a requirement: a server without QUIC or
+     * a UDP-blocked network still gets the page through the TLS path. */
+    klog_emit(KLOG_DEBUG, "[HTTP] trying HTTP/3 (QUIC)");
+    rc = https_get_h3_ex(ip, dport, req.host, req.path, req.cookie, 0u,
+                         g_https_buf, cap);
+    if (rc <= 0) {
+      kputs("[HTTP] h3 failed, fallback tls\n");
+      rc = https_get_ex(ip, dport, req.host, req.path, req.cookie, 0u,
+                        g_https_buf, cap);
+    }
   } else {
     rc = https_get_ex(ip, dport, req.host, req.path, req.cookie, 0u, g_https_buf, cap);
   }

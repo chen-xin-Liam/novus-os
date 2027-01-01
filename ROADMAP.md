@@ -433,4 +433,5 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | v1.0 | 2026-11-27 | 首次全量盘点：覆盖全部源码目录、31 份 `docs/`、SECURITY/CONTRIBUTING/README/changes、`.trae/specs/` 与 `.codebuddy/plans/`；建立 M0–M12 状态表、12 项文档漂移清单、40+ 条差距条目与 P0–P5 分阶段任务。 |
 | v1.1 | 2026-12-31 | 第 691 批浏览器现代网页渲染：HTTP 响应上限 16KB→128KB 并发送 HTTP/1.1 桌面请求头；重写 CSS 解析支持 `@media`/`@supports`/`@layer` 与 CSS 变量 `var()`；支持 `:root/:not/:is/:where`、Tailwind 转义类名、作者字体/字号覆盖、`background` 简写取色与 `.sr-only` 隐藏；隐藏 `hidden`/`inert`/`aria-hidden`/关闭 `<dialog>`，跳过 `template/svg/canvas`，补 `iframe/video/audio` 占位；外链 CSS/JS 解压。验证见 `docs/第691批-浏览器现代网页渲染媒体查询CSS变量与HTML5语义.md`。 |
 | v1.2 | 2026-12-31 | 第 692 批：新增 NCOpenGL CPU 固定点 OpenGL 1.x 子集（`include/ncgl/ncgl.h`、`include/ncgl/ncgl.hpp`、`drivers/gpu/drm/ncgl.c`）、`SYS_NCGL=83` 内核网关与 cppcc `ncgl_call` 内建；宿主 C/C++ 用例 55 checks + PASS，`check_svc_abi` 17/17；G-H12/P5-01 更新为部分。 |
+| v1.3 | 2027-01-01 | ARM64 桌面版与服务器版 UEFI 应用：新增 `arch/arm64/port/` 共享平台/图形/命令层、`NOVUS-ARM64-DESKTOP.EFI`、`NOVUS-ARM64-SERVER.EFI` 及 smoke 镜像，配套 Desktop/Server ISO、CI 构建与 `arm64-port-selftest.sh` 宿主机回归；内核核心/Rust 应用仍未移植。 |
 
