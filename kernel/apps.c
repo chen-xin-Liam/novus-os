@@ -129,6 +129,102 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_taskbar
     {"taskbar", k_app_taskbar, &k_app_taskbar_len, &k_app_taskbar_bss},
 #endif
+#ifdef NOVUS_APP_calendar
+    {"calendar", k_app_calendar, &k_app_calendar_len, &k_app_calendar_bss},
+#endif
+#ifdef NOVUS_APP_dxdiag
+    {"dxdiag", k_app_dxdiag, &k_app_dxdiag_len, &k_app_dxdiag_bss},
+#endif
+#ifdef NOVUS_APP_unitconv
+    {"unitconv", k_app_unitconv, &k_app_unitconv_len, &k_app_unitconv_bss},
+#endif
+#ifdef NOVUS_APP_stopwatch
+    {"stopwatch", k_app_stopwatch, &k_app_stopwatch_len, &k_app_stopwatch_bss},
+#endif
+#ifdef NOVUS_APP_worldclock
+    {"worldclock", k_app_worldclock, &k_app_worldclock_len, &k_app_worldclock_bss},
+#endif
+#ifdef NOVUS_APP_colorpick
+    {"colorpick", k_app_colorpick, &k_app_colorpick_len, &k_app_colorpick_bss},
+#endif
+#ifdef NOVUS_APP_game2048
+    {"game2048", k_app_game2048, &k_app_game2048_len, &k_app_game2048_bss},
+#endif
+#ifdef NOVUS_APP_minesweeper
+    {"minesweeper", k_app_minesweeper, &k_app_minesweeper_len, &k_app_minesweeper_bss},
+#endif
+#ifdef NOVUS_APP_hashtool
+    {"hashtool", k_app_hashtool, &k_app_hashtool_len, &k_app_hashtool_bss},
+#endif
+#ifdef NOVUS_APP_base64tool
+    {"base64tool", k_app_base64tool, &k_app_base64tool_len, &k_app_base64tool_bss},
+#endif
+#ifdef NOVUS_APP_timer
+    {"timer", k_app_timer, &k_app_timer_len, &k_app_timer_bss},
+#endif
+#ifdef NOVUS_APP_display
+    {"display", k_app_display, &k_app_display_len, &k_app_display_bss},
+#endif
+#ifdef NOVUS_APP_snake
+    {"snake", k_app_snake, &k_app_snake_len, &k_app_snake_bss},
+#endif
+#ifdef NOVUS_APP_life
+    {"life", k_app_life, &k_app_life_len, &k_app_life_bss},
+#endif
+#ifdef NOVUS_APP_tictactoe
+    {"tictactoe", k_app_tictactoe, &k_app_tictactoe_len, &k_app_tictactoe_bss},
+#endif
+#ifdef NOVUS_APP_tetris
+    {"tetris", k_app_tetris, &k_app_tetris_len, &k_app_tetris_bss},
+#endif
+#ifdef NOVUS_APP_random
+    {"random", k_app_random, &k_app_random_len, &k_app_random_bss},
+#endif
+#ifdef NOVUS_APP_hexdump
+    {"hexdump", k_app_hexdump, &k_app_hexdump_len, &k_app_hexdump_bss},
+#endif
+#ifdef NOVUS_APP_roman
+    {"roman", k_app_roman, &k_app_roman_len, &k_app_roman_bss},
+#endif
+#ifdef NOVUS_APP_prime
+    {"prime", k_app_prime, &k_app_prime_len, &k_app_prime_bss},
+#endif
+#ifdef NOVUS_APP_percent
+    {"percent", k_app_percent, &k_app_percent_len, &k_app_percent_bss},
+#endif
+#ifdef NOVUS_APP_epoch
+    {"epoch", k_app_epoch, &k_app_epoch_len, &k_app_epoch_bss},
+#endif
+#ifdef NOVUS_APP_bmi
+    {"bmi", k_app_bmi, &k_app_bmi_len, &k_app_bmi_bss},
+#endif
+#ifdef NOVUS_APP_todo
+    {"todo", k_app_todo, &k_app_todo_len, &k_app_todo_bss},
+#endif
+#ifdef NOVUS_APP_counter
+    {"counter", k_app_counter, &k_app_counter_len, &k_app_counter_bss},
+#endif
+#ifdef NOVUS_APP_loan
+    {"loan", k_app_loan, &k_app_loan_len, &k_app_loan_bss},
+#endif
+#ifdef NOVUS_APP_wordcount
+    {"wordcount", k_app_wordcount, &k_app_wordcount_len, &k_app_wordcount_bss},
+#endif
+#ifdef NOVUS_APP_morse
+    {"morse", k_app_morse, &k_app_morse_len, &k_app_morse_bss},
+#endif
+#ifdef NOVUS_APP_age
+    {"age", k_app_age, &k_app_age_len, &k_app_age_bss},
+#endif
+#ifdef NOVUS_APP_pomodoro
+    {"pomodoro", k_app_pomodoro, &k_app_pomodoro_len, &k_app_pomodoro_bss},
+#endif
+#ifdef NOVUS_APP_sortviz
+    {"sortviz", k_app_sortviz, &k_app_sortviz_len, &k_app_sortviz_bss},
+#endif
+#ifdef NOVUS_APP_help
+    {"help", k_app_help, &k_app_help_len, &k_app_help_bss},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
