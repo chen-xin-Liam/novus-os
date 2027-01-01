@@ -101,7 +101,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | NUC 加载器（ring3、重定位、隔离） | [部分] | `kernel/nuc.c`；无签名、段 flags 未严格落实 W^X |
 | IPC + Novus-WM + Mini-DWM 软件合成 | [部分] | `kernel/ipc.c`、`wm/novus-wm/nwm.c`、`apps/src/bin/dwm.rs` |
 | NovusFS（WAL + Merkle + fsck 优先级） | [部分] | `fs/novusfs/*`；WAL 错误仅 WARN，非严格崩溃一致性 |
-| VFS 多挂载点、FAT/ISO/ext4 只读 | [部分] | `fs/vfs_mount.c`、`fs/ext4/*`；NTFS 仅枚举值 |
+| VFS 多挂载点、FAT/exFAT/ext4 读写 | [部分] | `fs/vfs_mount.c`、`fs/fat/*`、`fs/exfat/*`、`fs/ext4/*`；NTFS 部分写 |
 | 自研 TLS 1.2/1.3 + CA + 更新服务 | [部分] | `security/tls/*`、`security/novu/*`；非完整 WebPKI |
 | NKM Ed25519 签名加载 | [部分] | `security/nkm/nkm.c`；仅开发公钥、无轮换 |
 | 网络栈与 4 种 QEMU 网卡 | [部分] | `kernel/net*.c`；单 TCP、轮询收包、WiFi 仅识别 |

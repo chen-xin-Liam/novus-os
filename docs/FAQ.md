@@ -64,8 +64,8 @@ A：不能连接。无线网卡只识别，不提供 WPA2 连接与休眠唤醒�
 
 **Q：NTFS / ext4 分区能写吗？**
 A：NTFS 以只读为主（压缩流可读，写与 truncate 拒绝）；ext4 为只读 + mkfs 的有限写路径；
-需要写入请使用 NovusFS、FAT 或 exFAT（[已知问题](已知问题.md) KI-05、KI-06、KI-26～KI-29）。
-FAT 只保留 8.3 短名，长文件名请用 exFAT 或 NovusFS。
+需要写入请使用 NovusFS、FAT12/16/32 或 exFAT（[已知问题](已知问题.md) KI-05、KI-06、KI-26～KI-29）。
+FAT 与 exFAT 均支持 VFAT/长文件名读写；只读介质、显式 `ro` 挂载以及缺少有效分配位图的 exFAT 卷会按只读处理。
 
 **Q：怎么备份我的文件？**
 A：当前没有内置快照/备份工具；挂载 FAT/exFAT U 盘后用文件管理器或 `nsh cp -r` 复制 `/Users/<name>`

@@ -1,9 +1,11 @@
 /**
- * Novus OS - read-only FAT12/16/32 volume reader.
+ * Novus OS - FAT12/16/32 volume reader/writer.
  *
  * Used for ESP images and USB sticks. Directory entries are materialised
  * into a fixed node table on first lookup; inode numbers are indices into
- * that table. Writes are refused by the VFS adapter.
+ * that table. Writable devices get full VFS write support (create, write,
+ * mkdir, unlink, truncate, rename); read-only devices keep the original
+ * read-only path.
  */
 #ifndef NOVUS_FAT_H
 #define NOVUS_FAT_H
@@ -26,10 +28,11 @@ typedef struct {
   UINT32 parent;
   UINT32 first_cluster; /* 0 = fixed FAT12/16 root directory */
   UINT32 size;
+  UINT64 dirent_off;   /* absolute byte offset of the 8.3 entry */
   UINT8  is_dir;
   UINT8  used;
   UINT8  scanned;
-  UINT8  pad;
+  UINT8  lfn_slots;    /* number of long-name entries before dirent_off */
 } fat_node_t;
 
 typedef struct fat_fs {
@@ -51,6 +54,8 @@ typedef struct fat_fs {
   UINT32    cluster_count;   /* data clusters on the volume */
   UINT32    max_cluster;     /* highest cluster number that exists (count+1) */
   UINT32    used_nodes;
+  UINT32    alloc_hint;
+  UINT8     writable;       /* device accepts writes (BLKDEV_FLAG_READONLY clear) */
   /* Sequential-read cursor. fat_read() walks a cluster chain from the file's
    * first cluster, so restarting that walk on every call made one 4 KiB chunk
    * of a 5 MiB file cost thousands of FAT sector reads (quadratic in the file
@@ -85,8 +90,20 @@ int    fat_stat(fat_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode);
 int    fat_statfs(fat_fs_t *fs, UINT64 *total, UINT64 *free_bytes,
                   const char **fstype);
 
-/* Debug-only low-level helpers. They are deliberately not part of the VFS
- * adapter: the mounted volume stays read-only for ordinary file calls. */
+/* Write-capable VFS operations. They return 0/inode or -1 on a read-only
+ * device, a malformed name, or a full volume. */
+UINT32 fat_creat(fat_fs_t *fs, UINT32 dir, const char *name);
+UINT32 fat_mkdir(fat_fs_t *fs, UINT32 dir, const char *name);
+int    fat_unlink(fat_fs_t *fs, UINT32 dir, const char *name);
+INT64  fat_write(fat_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
+                 UINT32 len);
+int    fat_trunc(fat_fs_t *fs, UINT32 ino);
+int    fat_rename(fat_fs_t *fs, UINT32 olddir, const char *oldname,
+                  UINT32 newdir, const char *newname);
+int    fat_sync(fat_fs_t *fs);
+
+/* Low-level helpers retained for the crash-dump / ESP image writer. They
+ * bypass the VFS node table and write a single 8.3 entry in the root. */
 int    fat_volume_label(fat_fs_t *fs, char out[12]);
 int    fat_write_file(fat_fs_t *fs, const char *name, const void *data,
                       UINT32 len);
