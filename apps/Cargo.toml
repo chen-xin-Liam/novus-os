@@ -110,6 +110,15 @@ path = "src/bin/unitconv.rs"
 [[bin]]
 name = "stopwatch"
 path = "src/bin/stopwatch.rs"
+[[bin]]
+name = "worldclock"
+path = "src/bin/worldclock.rs"
+[[bin]]
+name = "colorpick"
+path = "src/bin/colorpick.rs"
+[[bin]]
+name = "game2048"
+path = "src/bin/game2048.rs"
 
 # nus-python: MicroPython-level Python 3.x interpreter built into Novus OS.
 [[bin]]
