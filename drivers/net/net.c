@@ -1034,6 +1034,8 @@ int net_init(void) {
    * that reports UP becomes the active one. */
   (void)net_virtio_probe();
   (void)net_rtl8139_probe();
+  (void)net_rtl8168_probe();
+  (void)net_ne2k_probe();
   (void)net_e1000_probe();
   (void)net_igb_probe();
   (void)net_wifi_probe();
@@ -1092,6 +1094,8 @@ int net_udp_send(UINT32 d, UINT16 s, UINT16 p, const UINT8 *b, UINT32 l) { (void
 void net_register(netdev_t *d) { (void)d; }
 int net_e1000_probe(void) { return -1; }
 int net_igb_probe(void) { return -1; }
+int net_rtl8168_probe(void) { return -1; }
+int net_ne2k_probe(void) { return -1; }
 int net_wifi_probe(void) { return -1; }
 
 #endif

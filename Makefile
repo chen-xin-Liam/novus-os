@@ -268,6 +268,8 @@ kernel/sysapps.c \
        drivers/net/net_igb.c \
        drivers/net/net_virtio.c \
        drivers/net/net_rtl8139.c \
+       drivers/net/net_rtl8168.c \
+       drivers/net/net_ne2k.c \
        drivers/net/net_wifi.c \
        drivers/net/net_http.c \
        drivers/net/net_http3.c \

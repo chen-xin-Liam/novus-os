@@ -78,6 +78,7 @@ int apps_service_deferred(void) { return 0; }
 void nd_demo_tick(void) { frames++; }
 void bsod_hotkey_tick(void) {}
 void power_shutdown_tick(void) {}
+void power_button_poll(void) {}
 void usb_housekeeping(void) {}
 void usblog_flush(int force) { (void)force; }
 void klog_store_service(int force) { (void)force; }

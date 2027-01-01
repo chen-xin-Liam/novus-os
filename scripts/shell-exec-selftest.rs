@@ -304,6 +304,105 @@ pub mod sys {
         -1
     }
 
+    pub const NETPROTO_MODE_TCP: u32 = 0;
+    pub const NETPROTO_MODE_UDP: u32 = 1;
+    pub const NETPROTO_TX_MAX: usize = 512;
+    pub const NETPROTO_HOST_MAX: usize = 64;
+    pub const NETPROTO_RX_MAX: usize = 8192;
+
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    pub struct NetprotoReq {
+        pub mode: u32,
+        pub port: u16,
+        pub reserved0: u16,
+        pub timeout_ms: u32,
+        pub tx_len: u32,
+        pub host: [u8; NETPROTO_HOST_MAX],
+        pub tx: [u8; NETPROTO_TX_MAX],
+    }
+
+    impl NetprotoReq {
+        pub fn zeroed() -> Self {
+            Self {
+                mode: 0,
+                port: 0,
+                reserved0: 0,
+                timeout_ms: 0,
+                tx_len: 0,
+                host: [0u8; NETPROTO_HOST_MAX],
+                tx: [0u8; NETPROTO_TX_MAX],
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct FtpdStatus {
+        pub active: u32,
+        pub port: u32,
+        pub data_connected: u32,
+        pub commands: u32,
+        pub files_sent: u32,
+        pub files_recv: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct SmbdStatus {
+        pub active: u32,
+        pub port: u32,
+        pub connected: u32,
+        pub connections: u32,
+        pub requests: u32,
+        pub reads: u32,
+        pub writes: u32,
+        pub dialect: u32,
+    }
+
+    pub fn netproto(req: &NetprotoReq, out: &mut [u8]) -> i64 {
+        call(
+            85,
+            req as *const NetprotoReq as u64,
+            out.as_mut_ptr() as u64,
+            out.len().min(NETPROTO_RX_MAX) as u64,
+            0,
+        )
+    }
+    pub fn ftpd_start(port: u16) -> i64 {
+        call(86, 0, port as u64, 0, 0)
+    }
+    pub fn ftpd_stop() -> i64 {
+        call(86, 1, 0, 0, 0)
+    }
+    pub fn ftpd_status(status: &mut FtpdStatus) -> i64 {
+        call(
+            86,
+            2,
+            0,
+            status as *mut FtpdStatus as u64,
+            core::mem::size_of::<FtpdStatus>() as u64,
+        )
+    }
+    pub fn smbd_start(port: u16) -> i64 {
+        call(87, 0, port as u64, 0, 0)
+    }
+    pub fn smbd_stop() -> i64 {
+        call(87, 1, 0, 0, 0)
+    }
+    pub fn smbd_status(status: &mut SmbdStatus) -> i64 {
+        call(
+            87,
+            2,
+            0,
+            status as *mut SmbdStatus as u64,
+            core::mem::size_of::<SmbdStatus>() as u64,
+        )
+    }
+    pub fn execve(_path: &str) -> i64 {
+        -1
+    }
+
     pub fn write(bytes: &[u8]) -> i64 {
         bytes.len() as i64
     }
@@ -22828,14 +22927,14 @@ fn test_shell_posix_667_sha2sums_gnu_parity(h: &mut Harness) {
 fn test_shell_posix_668_help_man_sysident_gnu_parity(h: &mut Harness) {
     h.sh = Shell::new(0);
     h.expect("sysident668.help.noargs.head", "help | head -n 1", 0, "nsh built-ins:\n");
-    h.expect("sysident668.help.noargs.lines", "help | wc -l", 0, "4\n");
-    h.expect("sysident668.help.noargs.last", "help | tail -n 1", 0, "and $VAR expansion are supported. Run `help <name>` or `man <name>` for detailed usage.\n");
+    h.expect("sysident668.help.noargs.lines", "help | wc -l", 0, "6\n");
+    h.expect("sysident668.help.noargs.last", "help | tail -n 1", 0, "Search with 'help -k WORD'.\n");
     h.expect("sysident668.help.noargs.man_topic", "help man | head -n 1", 0, "Usage: man [OPTION]... TOPIC...\n");
     h.expect("sysident668.help.ls.head", "help ls | head -n 1", 0, "Usage: ls [OPTION]... [FILE]...\n");
     h.expect("sysident668.help.ls.md5", "help ls | md5sum", 0, "29b3084cc8bb4b2c14e4ab6b569d8a19  -\n");
     h.expect("sysident668.help.ls.byte_count", "help ls | wc -c", 0, "462\n");
     h.expect("sysident668.help.ls.option_line", "help ls | grep -c -- \"--recursive\"", 0, "1\n");
-    h.expect("sysident668.help.help.md5", "help --help | md5sum", 0, "5120d8bbaac28720f930737b3aeba06b  -\n");
+    h.expect("sysident668.help.help.md5", "help --help | md5sum", 0, "f4834342dd9e3143cb47f87343cb022a  -\n");
     h.expect("sysident668.help.man.md5", "help man | md5sum", 0, "2d5c3c1e48ef60e861f23839177c6ca3  -\n");
     h.expect("sysident668.help.grep.md5", "help grep | md5sum", 0, "9c421b0436461981c340305362c5b702  -\n");
     h.expect("sysident668.help.uname.md5", "help uname | md5sum", 0, "2a73a4312e244f4610091a08fb2dfe7e  -\n");
@@ -22850,7 +22949,7 @@ fn test_shell_posix_668_help_man_sysident_gnu_parity(h: &mut Harness) {
     h.expect("sysident668.help.unknown.mixed", "help ls nope | tail -n 2; echo rc=$?", 0, "help: no help topics match 'nope'\nTry 'help' to list built-in commands.\nrc=0\n");
     h.expect("sysident668.help.dashdash.topic", "help -- ls | head -n 1", 0, "Usage: ls [OPTION]... [FILE]...\n");
     h.expect("sysident668.help.dashdash.unknown", "help -- -x; echo rc=$?", 0, "help: no help topics match '-x'\nTry 'help' to list built-in commands.\nrc=1\n");
-    h.expect("sysident668.help.help", "help --help", 0, "Usage: help [TOPIC]...\nDisplay the list of nsh built-in commands, or detailed help for each TOPIC.\n\n  -h, --help     display this help and exit\n      --version  output version information and exit\n");
+    h.expect("sysident668.help.help", "help --help", 0, "Usage: help [TOPIC]...\n       help -k WORD\nSearch topic names, descriptions and built-in command names with -k.\nDisplay the list of nsh built-in commands, or detailed help for each TOPIC.\n\n  -h, --help     display this help and exit\n      --version  output version information and exit\n\nMultiple topics are printed in order, separated by a blank line.  Unknown topics\nreturn status 1.\n");
     h.expect("sysident668.help.short_help", "help -h | head -n 1", 0, "Usage: help [TOPIC]...\n");
     h.expect("sysident668.help.version", "help --version", 0, "help (Novus OS nsh) 1.0\n");
     h.expect("sysident668.help.short_version", "help -V", 0, "help (Novus OS nsh) 1.0\n");

@@ -33,6 +33,8 @@
 #define NET_FAMILY_VIRTIO 3u
 #define NET_FAMILY_WIFI   4u
 #define NET_FAMILY_RTL8139 5u
+#define NET_FAMILY_RTL8168 6u
+#define NET_FAMILY_NE2K   7u
 
 #define NET_IP(a, b, c, d)                                                    \
   ((UINT32)(a) | ((UINT32)(b) << 8) | ((UINT32)(c) << 16) |                   \
@@ -314,6 +316,8 @@ int net_e1000_probe(void);
 int net_igb_probe(void);
 int net_virtio_probe(void);
 int net_rtl8139_probe(void);
+int net_rtl8168_probe(void);
+int net_ne2k_probe(void);
 int net_wifi_probe(void);
 
 /* ---- PCI identity table (net_ids.c) ----------------------------------- */

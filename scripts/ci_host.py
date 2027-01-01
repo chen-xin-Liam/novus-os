@@ -446,6 +446,10 @@ OPTIONAL_SHELL = (
     # read/write/flush/close, query info/directory pagination and glob, echo,
     # tree disconnect, logoff and restart over the real server code.
     "smb-srv-selftest.sh",
+    # NE2000/DP8390 PCI and RTL8168/8111/8169 network driver host regression:
+    # register/ring programming, MAC PROM read, remote-DMA TX/RX, ring wrap,
+    # error accounting, descriptor ownership and link polling.
+    "eth-driver-selftest.sh",
     # IPv4 fragments: a datagram split by the path MTU is reassembled (in any
     # order, with the byte count as the completion test) instead of having its
     # tail dropped and its head handed up as a whole datagram whose transport
