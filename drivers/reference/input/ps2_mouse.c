@@ -50,8 +50,11 @@ ref_status_t ref_ps2_mouse_probe(ref_ps2_mouse_t *m) {
     if (rc != REF_OK)
       return rc;
   }
-  /* 0xF2 answers with the device ID as an AUX data byte, not an ACK. */
-  rc = ref_ps2_send_aux_raw(m->ctrl, 0xF2u);
+  /* Every command byte is ACKed (0xFA) before the reply data. send_aux
+   * consumes that ACK; the device ID then follows as its own AUX byte.
+   * Sending 0xF2 raw left the ACK at the head of the queue, so real
+   * IntelliMouse hardware read 0xFA as the ID and stayed in 3-byte mode. */
+  rc = ref_ps2_send_aux(m->ctrl, 0xF2u);
   if (rc != REF_OK)
     return rc;
   id = read_aux_id(m->ctrl);
