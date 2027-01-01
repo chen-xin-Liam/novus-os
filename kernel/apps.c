@@ -156,6 +156,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_hashtool
     {"hashtool", k_app_hashtool, &k_app_hashtool_len, &k_app_hashtool_bss},
 #endif
+#ifdef NOVUS_APP_base64tool
+    {"base64tool", k_app_base64tool, &k_app_base64tool_len, &k_app_base64tool_bss},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
