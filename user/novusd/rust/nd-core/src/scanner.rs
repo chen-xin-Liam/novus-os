@@ -71,7 +71,7 @@ pub fn scan_file<H: Hal>(
     let mut results = [ScanResult::default(); 8];
     let mut all = [ScanResult::default(); 8];
     let mut all_len = 0usize;
-    let mut head = [0u8; 1024];
+    let mut head = [0u8; 2048];
     let mut head_len = 0usize;
     loop {
         let n = hal.fs_read(fd, scratch)?;

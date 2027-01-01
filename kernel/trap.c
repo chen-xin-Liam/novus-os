@@ -480,6 +480,11 @@ static void sys_fs_open(trap_frame_t *f) {
   int rc;
 
   if (t == NULL || !session_logged_in()) { f->rax = SVC_EACCES; return; }
+  if ((t->sandbox_flags & SANDBOX_DENY_WRITE) != 0u &&
+      ((f->rsi & 1u) != 0u || (f->rsi & FS_O_TRUNC) != 0u)) {
+    f->rax = SVC_EACCES;
+    return;
+  }
   if ((f->rsi & ~(1ULL | FS_O_TRUNC)) != 0u) { f->rax = SVC_EINVAL; return; }
   rc = user_path(t, f->rdi, path);
   f->rax = rc != 0 ? (INT64)rc : fs_open_path(t, FS_AT_FDCWD, path, flags, 0u);
@@ -492,6 +497,12 @@ static void sys_fs_openat(trap_frame_t *f) {
   UINT8 access = mode == 0u ? FS_ACCESS_RDONLY : mode == 1u ? FS_ACCESS_WRONLY : 0u;
 
   if (t == NULL || !session_logged_in()) { f->rax = SVC_EACCES; return; }
+  if ((t->sandbox_flags & SANDBOX_DENY_WRITE) != 0u &&
+      (access != FS_ACCESS_RDONLY ||
+       (flags & (FS_O_CREAT | FS_O_TRUNC)) != 0u)) {
+    f->rax = SVC_EACCES;
+    return;
+  }
   if (len < 2u || len > sizeof(path) || mode == 3u ||
       (flags & ~(3ULL | FS_O_CREAT | FS_O_EXCL | FS_O_TRUNC | FS_O_APPEND | FS_O_NONBLOCK)) != 0u ||
       ((flags & FS_O_EXCL) != 0u && (flags & FS_O_CREAT) == 0u) ||
@@ -526,6 +537,7 @@ static INT64 fs_do_io(trap_frame_t *f, int write, int positioned, int vector) {
   vm_space_t space = {0};
 
   if (t == NULL || !session_logged_in()) return SVC_EACCES;
+  if (write && (t->sandbox_flags & SANDBOX_DENY_WRITE) != 0u) return SVC_EACCES;
   slot = fs_fd_index(t, f->rdi);
   if (slot < 0 || (write ? TASK_FD(t)->fd[slot].access == FS_ACCESS_RDONLY
                          : TASK_FD(t)->fd[slot].access == FS_ACCESS_WRONLY)) return SVC_EBADF;
@@ -2060,6 +2072,25 @@ static void sys_font_table(trap_frame_t *f) {
   }
 }
 
+/* sandbox(flags) - permanently add restrictive policy bits to this task.
+ * Forked children and threads inherit the bits; execve preserves them. */
+static void sys_sandbox(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT32 req;
+
+  if (t == NULL) {
+    f->rax = SVC_EACCES;
+    return;
+  }
+  req = (UINT32)f->rdi;
+  if ((req & ~SANDBOX_POLICY_MASK) != 0u) {
+    f->rax = SVC_EINVAL;
+    return;
+  }
+  t->sandbox_flags |= req;
+  f->rax = t->sandbox_flags;
+}
+
 static const sys_ent_t g_syscalls[] = {
     {SYS_YIELD, "yield", sys_yield_call},
     {SYS_WRITE, "write", sys_write},
@@ -2123,6 +2154,7 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_GFX3D_QUERY, "gfx3d_query", gfx3d_sys_query},
 #endif
     {SYS_NCGL, "ncgl", ncgl_sys_call},
+    {SYS_SANDBOX, "sandbox", sys_sandbox},
     {SYS_DMESG, "dmesg", sys_dmesg},
     {SYS_LSEEK, "lseek", sys_fs_lseek},
     {SYS_PS, "ps", sys_ps},
@@ -2193,6 +2225,14 @@ static void syscall_dispatch(trap_frame_t *f) {
       g_abi_denials++;
       klog_emit(KLOG_DEBUG, "[TRAP] win32 ABI denied syscall");
     }
+    f->rax = (UINT64)SVC_EACCES;
+    return;
+  }
+
+  /* Kernel-enforced sandbox policy for trap operations. The new SYS_SANDBOX
+   * itself is never denied, so a child may tighten its own policy. */
+  if (t != NULL &&
+      svc_sandbox_denies(t->sandbox_flags, (UINT32)f->rax) != 0) {
     f->rax = (UINT64)SVC_EACCES;
     return;
   }

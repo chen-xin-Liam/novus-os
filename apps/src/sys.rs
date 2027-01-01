@@ -119,7 +119,7 @@ pub fn transport_call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
 pub fn is_transport(nr: u64) -> bool {
     matches!(nr, 1 | 2 | 4 | 5 | 6 | 7 | 27 | 38 | 40 |
                  44 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 59 |
-                 60 | 66 | 67 | 83)
+                 60 | 66 | 67 | 83 | 84)
 }
 
 /// One operation, by whichever path it travels on.
@@ -130,6 +130,17 @@ pub fn call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
     } else {
         crate::svc::call(nr, a, b, c, d)
     }
+}
+
+/* ---- kernel-enforced sandbox policy (SYS_SANDBOX) ---- */
+pub const SANDBOX_DENY_WRITE: u32 = 0x01;
+pub const SANDBOX_DENY_NET: u32 = 0x02;
+pub const SANDBOX_DENY_EXEC: u32 = 0x04;
+
+/// Add restrictive policy bits to the calling task. Bits cannot be cleared;
+/// children inherit them across fork/clone and execve preserves them.
+pub fn sandbox_enter(flags: u32) -> i64 {
+    call(84, flags as u64, 0, 0, 0)
 }
 
 pub fn write(bytes: &[u8]) -> i64 {

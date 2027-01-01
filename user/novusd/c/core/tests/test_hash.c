@@ -20,6 +20,19 @@ ND_TEST(hash_sha256_empty) {
     ND_ASSERT_EQ(nd_memcmp(out, want, 32), 0);
 }
 
+ND_TEST(hash_sha256_stream_chunked) {
+    uint8_t out[32], one[32];
+    nd_sha256_ctx ctx;
+    const uint8_t *s = (const uint8_t *)"abc";
+    nd_sha256(s, 3, one);
+    nd_sha256_init(&ctx);
+    nd_sha256_update(&ctx, s, 1);
+    nd_sha256_update(&ctx, s + 1, 1);
+    nd_sha256_update(&ctx, s + 2, 1);
+    nd_sha256_final(&ctx, out);
+    ND_ASSERT_EQ(nd_memcmp(out, one, 32), 0);
+}
+
 ND_TEST(hash_sha256_abc) {
     uint8_t out[32];
     static const uint8_t want[32] = {
