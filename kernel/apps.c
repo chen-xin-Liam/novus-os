@@ -219,6 +219,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_pomodoro
     {"pomodoro", k_app_pomodoro, &k_app_pomodoro_len, &k_app_pomodoro_bss},
 #endif
+#ifdef NOVUS_APP_sortviz
+    {"sortviz", k_app_sortviz, &k_app_sortviz_len, &k_app_sortviz_bss},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
