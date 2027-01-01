@@ -61,6 +61,7 @@ pub mod openwith;
 pub mod launch;
 pub mod pathbar;
 pub mod listview;
+pub mod explorer;
 pub mod clip;
 pub mod fsmsg;
 
