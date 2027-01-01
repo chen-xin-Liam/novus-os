@@ -14,7 +14,7 @@ ok()   { printf '[PASS] drivers.unit: %s\n' "$1"; }
 bad()  { printf '[FAIL] drivers.unit: %s\n' "$1"; fail=$((fail + 1)); }
 
 dirs=(
-  drivers/usb/xhci drivers/usb/hid
+  drivers/usb/xhci drivers/usb/hid drivers/usb/ehci
   drivers/storage/ahci drivers/storage/nvme
   drivers/net drivers/gpu/drm drivers/audio
   include/novus

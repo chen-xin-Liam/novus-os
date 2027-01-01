@@ -25,7 +25,7 @@ const APPS: [(&str, &str); 23] = [
     ("设置", "settings"),
     ("网络管理", "netman"),
     ("设备管理器", "devmgmt"),
-    ("图片查看器", "imgview"),
+    ("媒体播放器", "imgview"),
     ("Python 解释器", "nuspython"),
     ("浏览器", "browser"),
     ("计算器", "calc"),

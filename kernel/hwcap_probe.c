@@ -23,6 +23,7 @@
 #include "smp.h"
 #include "touchpad.h"
 #include "novus/usb.h"
+#include "novus/driver.h"
 #include "vfs_mount.h"
 
 #ifndef CONFIG_NOVUS_GUI
@@ -237,6 +238,10 @@ void hwcap_probe(hwcap_facts_t *f) {
   if (hda_ready() != 0) f->hda++;
   f->serial = 1u;
   f->rtc = 1u;
+  if (intel_backlight_ready() != 0) {
+    f->backlight = 1u;
+    f->brightness = 1u;
+  }
 }
 
 UINT32 hwcap_snapshot(char *dst, UINT32 cap) {

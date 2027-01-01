@@ -56,7 +56,8 @@
 #define INSTALL_ERR_ARG        6u
 #define INSTALL_ERR_FS         7u /* file system requested is not implemented */
 
-/* Target file system. NovusFS and NTFS are writable; ext4 remains reserved. */
+/* The bootable system root requires NovusFS. NTFS remains available for
+ * writable VFS data volumes, but is not discovered as the system root. */
 #define INSTALL_FS_NOVUS 0u
 #define INSTALL_FS_NTFS  1u
 #define INSTALL_FS_EXT4  2u

@@ -283,13 +283,37 @@ void imgview_emit(const nd_surface_t *src, UINT32 *dst, UINT32 dw, UINT32 dh,
   }
 }
 
-/* GIF decoder: see imgview_gif.c. It shares the fit geometry and the scratch
- * bank with the JPEG path, so it is included here rather than compiled as a
- * second translation unit. */
+/* Image decoders: GIF, PNG, BMP, PNM, TGA, QOI and the MJPEG/AVI scanner.
+ * They share the fit geometry (imgview_fit_dims) and the scratch bank, so
+ * they are included into this single translation unit. */
 #include "imgview_gif.c"
+#include "imgview_png.c"
+#include "imgview_bmp.c"
+#include "imgview_pnm.c"
+#include "imgview_tga.c"
+#include "imgview_qoi.c"
+#include "imgview_ico.c"
+#include "imgview_avi.c"
 
-int imgview_decode(const UINT8 *file, UINT32 len, UINT8 *work, UINT32 work_size,
-                   UINT32 *pixels, UINT32 pixel_cap, UINT32 dims[2]) {
+#define IMGVIEW_FMT_UNKNOWN 0u
+#define IMGVIEW_FMT_JPEG 1u
+#define IMGVIEW_FMT_GIF 2u
+#define IMGVIEW_FMT_PNG 3u
+#define IMGVIEW_FMT_BMP 4u
+#define IMGVIEW_FMT_PNM 5u
+#define IMGVIEW_FMT_TGA 6u
+#define IMGVIEW_FMT_QOI 7u
+#define IMGVIEW_FMT_AVI 8u
+#define IMGVIEW_FMT_MJPEG 9u
+#define IMGVIEW_FMT_ICO 10u
+
+#define IMGVIEW_KIND_STATIC 0u
+#define IMGVIEW_KIND_ANIM 1u
+#define IMGVIEW_KIND_VIDEO 2u
+
+static int imgview_decode_jpeg_data(const UINT8 *file, UINT32 len, UINT8 *work,
+                                    UINT32 work_size, UINT32 *pixels,
+                                    UINT32 pixel_cap, UINT32 dims[2]) {
   nd_surface_t image = {0};
   int w, h, scale = 1, orientation;
 
@@ -297,17 +321,10 @@ int imgview_decode(const UINT8 *file, UINT32 len, UINT8 *work, UINT32 work_size,
   scratch = work;
   capacity = work_size;
   used = 0u;
-  if (imgview_is_gif(file, len)) {
-    return imgview_gif_decode(file, len, pixels, pixel_cap, dims);
-  }
   if (nd_jpeg_size(file, len, &w, &h) != 0 || w <= 0 || h <= 0 ||
       w > 4096 || h > 4096) return -1;
-  /* Shrink with the decoder's own IDCT while that is enough to fit the
-   * scratch bank, then resample the rest of the way: refusing a 12 MP photo
-   * because 1/8 of it is still above the window budget left every phone
-   * camera unusable. */
   while (scale < 8 && (UINT64)((w + scale - 1) / scale) *
-                       ((h + scale - 1) / scale) > IMGVIEW_DECODE_PX) {
+                      ((h + scale - 1) / scale) > IMGVIEW_DECODE_PX) {
     scale *= 2;
   }
   if (nd_jpeg_decode(file, len, scale, &image) != 0) return -1;
@@ -321,11 +338,8 @@ int imgview_decode(const UINT8 *file, UINT32 len, UINT8 *work, UINT32 work_size,
   {
     UINT32 sw = 0u, sh = 0u, dw = 0u, dh = 0u;
 
-    /* Fit the picture the user sees, not the one on the medium: a portrait
-     * shot comes out 240x320 inside the 512x320 window, not squashed. */
-    if (imgview_display_dims(image.w, image.h, orientation, &sw, &sh) != 0) {
+    if (imgview_display_dims(image.w, image.h, orientation, &sw, &sh) != 0)
       return -1;
-    }
     if (imgview_fit_dims((int)sw, (int)sh, &dw, &dh) != 0) return -1;
     if ((UINT64)dw * (UINT64)dh > pixel_cap) return -1;
     imgview_emit(&image, pixels, dw, dh, orientation);
@@ -333,4 +347,190 @@ int imgview_decode(const UINT8 *file, UINT32 len, UINT8 *work, UINT32 work_size,
     dims[1] = dh;
   }
   return 0;
+}
+
+static int imgview_sniff_static(const UINT8 *file, UINT32 len, UINT32 *fmt,
+                                UINT32 *w, UINT32 *h) {
+  if (imgview_is_png(file, len)) {
+    *fmt = IMGVIEW_FMT_PNG; *w = 0u; *h = 0u;
+    if (len >= 24u) {
+      *w = ((UINT32)file[16] << 24) | ((UINT32)file[17] << 16) |
+           ((UINT32)file[18] << 8) | file[19];
+      *h = ((UINT32)file[20] << 24) | ((UINT32)file[21] << 16) |
+           ((UINT32)file[22] << 8) | file[23];
+    }
+    return 0;
+  }
+  if (imgview_is_bmp(file, len)) {
+    *fmt = IMGVIEW_FMT_BMP; *w = 0u; *h = 0u;
+    if (len >= 26u) {
+      *w = (UINT32)file[18] | ((UINT32)file[19] << 8) |
+           ((UINT32)file[20] << 16) | ((UINT32)file[21] << 24);
+      *h = (UINT32)file[22] | ((UINT32)file[23] << 8) |
+           ((UINT32)file[24] << 16) | ((UINT32)file[25] << 24);
+      if (*h & 0x80000000u) *h = (UINT32)(-(INT32)*h);
+    }
+    return 0;
+  }
+  if (imgview_is_pnm(file, len)) {
+    *fmt = IMGVIEW_FMT_PNM; *w = 0u; *h = 0u;
+    (void)imgview_pnm_info(file, len, w, h);
+    return 0;
+  }
+  if (imgview_is_tga(file, len)) {
+    *fmt = IMGVIEW_FMT_TGA; *w = 0u; *h = 0u;
+    if (len >= 16u) {
+      *w = (UINT32)file[12] | ((UINT32)file[13] << 8);
+      *h = (UINT32)file[14] | ((UINT32)file[15] << 8);
+    }
+    return 0;
+  }
+  if (imgview_is_qoi(file, len)) {
+    *fmt = IMGVIEW_FMT_QOI; *w = 0u; *h = 0u;
+    if (len >= 12u) {
+      *w = ((UINT32)file[4] << 24) | ((UINT32)file[5] << 16) |
+           ((UINT32)file[6] << 8) | file[7];
+      *h = ((UINT32)file[8] << 24) | ((UINT32)file[9] << 16) |
+           ((UINT32)file[10] << 8) | file[11];
+    }
+    return 0;
+  }
+  if (imgview_is_ico(file, len)) {
+    UINT32 off = 0u, bytes = 0u, n = ico_le16(file + 4u), i;
+    *fmt = IMGVIEW_FMT_ICO; *w = 0u; *h = 0u;
+    for (i = 0; i < n; i++) {
+      UINT32 ew = file[6u + i * 16u] ? file[6u + i * 16u] : 256u;
+      UINT32 eh = file[7u + i * 16u] ? file[7u + i * 16u] : 256u;
+      if (ew * eh > *w * *h) { *w = ew; *h = eh; }
+    }
+    (void)off; (void)bytes;
+    return 0;
+  }
+  {
+    int jw, jh;
+    if (file != NULL && len >= 4u && file[0] == 0xFFu && file[1] == 0xD8u &&
+        nd_jpeg_size(file, len, &jw, &jh) == 0 && jw > 0 && jh > 0) {
+      *fmt = IMGVIEW_FMT_JPEG;
+      *w = (UINT32)jw;
+      *h = (UINT32)jh;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+/* Public media information for the viewer UI: number of frames, default
+ * frame interval, source geometry and whether this is a still, an animated
+ * image or a video stream. */
+int imgview_media_info(const UINT8 *file, UINT32 len, UINT32 *frames,
+                       UINT32 *delay_ms, UINT32 *width, UINT32 *height,
+                       UINT32 *kind, UINT32 *fmt) {
+  UINT32 f = 1u, d = 0u, w = 0u, h = 0u, k = IMGVIEW_KIND_STATIC;
+  UINT32 id = IMGVIEW_FMT_UNKNOWN;
+
+  if (file == NULL || len == 0u) return -1;
+  if (imgview_is_gif(file, len)) {
+    if (imgview_gif_info(file, len, &f, &d, &w, &h) != 0) return -1;
+    id = IMGVIEW_FMT_GIF;
+    k = (f > 1u) ? IMGVIEW_KIND_ANIM : IMGVIEW_KIND_STATIC;
+  } else if (imgview_is_avi(file, len)) {
+    avi_info_t info;
+    if (imgview_avi_parse(file, len, &info) != 0) return -1;
+    f = info.frames; d = info.delay_ms; w = info.width; h = info.height;
+    id = IMGVIEW_FMT_AVI; k = IMGVIEW_KIND_VIDEO;
+  } else if (file[0] == 0xFFu && len >= 4u && file[1] == 0xD8u) {
+    UINT32 count = 0u, off = 0u, flen = 0u;
+    if (imgview_mjpeg_scan(file, len, &count, &off, &flen) == 0 && count > 1u) {
+      int jw = 0, jh = 0;
+      if (nd_jpeg_size(file + off, flen, &jw, &jh) != 0 || jw <= 0 || jh <= 0)
+        return -1;
+      f = count; d = 40u; w = (UINT32)jw; h = (UINT32)jh;
+      id = IMGVIEW_FMT_MJPEG; k = IMGVIEW_KIND_VIDEO;
+    } else {
+      UINT32 sf = 0u;
+      if (imgview_sniff_static(file, len, &sf, &w, &h) != 0) return -1;
+      id = sf;
+    }
+  } else {
+    if (imgview_sniff_static(file, len, &id, &w, &h) != 0) return -1;
+  }
+  if (frames) *frames = f;
+  if (delay_ms) *delay_ms = d;
+  if (width) *width = w;
+  if (height) *height = h;
+  if (kind) *kind = k;
+  if (fmt) *fmt = id;
+  return 0;
+}
+
+int imgview_media_decode_at(const UINT8 *file, UINT32 len, UINT32 frame,
+                            UINT8 *work, UINT32 work_size, UINT32 *pixels,
+                            UINT32 pixel_cap, UINT32 dims[2],
+                            UINT32 *delay_ms) {
+  if (file == NULL || work == NULL || pixels == NULL || dims == NULL) return -1;
+  if (delay_ms != NULL) *delay_ms = 0u;
+  scratch = work;
+  capacity = work_size;
+  used = 0u;
+  if (imgview_is_gif(file, len)) {
+    return imgview_gif_decode_at(file, len, frame, pixels, pixel_cap, dims,
+                                 delay_ms);
+  }
+  if (imgview_is_avi(file, len)) {
+    avi_info_t info;
+    UINT32 off = 0u, flen = 0u;
+    if (imgview_avi_parse(file, len, &info) != 0) return -1;
+    if (frame >= info.frames) return -1;
+    if (imgview_avi_frame(file, len, frame, &off, &flen) != 0) return -1;
+    if (imgview_decode_jpeg_data(file + off, flen, work, work_size, pixels,
+                                 pixel_cap, dims) != 0) return -1;
+    if (delay_ms != NULL) *delay_ms = info.delay_ms;
+    return 0;
+  }
+  if (file[0] == 0xFFu && len >= 4u && file[1] == 0xD8u) {
+    UINT32 count = 0u, off = 0u, flen = 0u;
+    if (imgview_mjpeg_scan(file, len, &count, &off, &flen) == 0 && count > 1u) {
+      if (frame >= count) return -1;
+      if (imgview_mjpeg_raw_frame(file, len, frame, &off, &flen) != 0)
+        return -1;
+      if (imgview_decode_jpeg_data(file + off, flen, work, work_size, pixels,
+                                   pixel_cap, dims) != 0) return -1;
+      if (delay_ms != NULL) *delay_ms = 40u;
+      return 0;
+    }
+  }
+  if (frame != 0u) return -1;
+  if (imgview_is_png(file, len)) {
+    return imgview_png_decode(file, len, pixels, pixel_cap, dims);
+  }
+  if (imgview_is_bmp(file, len)) {
+    return imgview_bmp_decode(file, len, pixels, pixel_cap, dims);
+  }
+  if (imgview_is_pnm(file, len)) {
+    return imgview_pnm_decode(file, len, pixels, pixel_cap, dims);
+  }
+  if (imgview_is_tga(file, len)) {
+    return imgview_tga_decode(file, len, pixels, pixel_cap, dims);
+  }
+  if (imgview_is_qoi(file, len)) {
+    return imgview_qoi_decode(file, len, pixels, pixel_cap, dims);
+  }
+  if (imgview_is_ico(file, len)) {
+    return imgview_ico_decode(file, len, pixels, pixel_cap, dims);
+  }
+  return imgview_decode_jpeg_data(file, len, work, work_size, pixels,
+                                  pixel_cap, dims);
+}
+
+int imgview_decode(const UINT8 *file, UINT32 len, UINT8 *work, UINT32 work_size,
+                   UINT32 *pixels, UINT32 pixel_cap, UINT32 dims[2]) {
+  if (file != NULL && work != NULL && pixels != NULL && dims != NULL &&
+      imgview_is_gif(file, len)) {
+    scratch = work;
+    capacity = work_size;
+    used = 0u;
+    return imgview_gif_decode(file, len, pixels, pixel_cap, dims);
+  }
+  return imgview_media_decode_at(file, len, 0u, work, work_size, pixels,
+                                 pixel_cap, dims, NULL);
 }

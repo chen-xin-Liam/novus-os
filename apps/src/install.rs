@@ -4,7 +4,7 @@
 //! call returns the raw syscall result so the wizard can show a real
 //! error instead of "failed".
 
-use crate::sys;
+use crate::{lang::l, sys};
 
 pub const OP_COUNT: u64 = 0;
 pub const OP_GET: u64 = 1;
@@ -120,7 +120,7 @@ impl Disk {
         core::str::from_utf8(&self.name[..n]).unwrap_or("")
     }
 
-    /// Capacity in MiB, rounded to the nearest MiB.
+    /// Capacity in whole MiB, rounded down.
     pub fn mib(&self) -> u32 {
         (self.sectors / 2048) as u32
     }
@@ -169,7 +169,9 @@ pub fn disk(index: u8) -> Option<Disk> {
     if rc == 0 { Some(d) } else { None }
 }
 
-/// `fs`: NovusFS (0) or NTFS (1). An NTFS system partition needs 512 MiB.
+/// The install-service argument selects the system root file system.
+/// Boot-time discovery requires NovusFS (0). NTFS is available for data
+/// volumes in the partition plan.
 pub fn begin(index: u8, fs: u8) -> bool {
     sys::call(19, OP_BEGIN, index as u64, fs as u64, 0) == 0
 }
@@ -212,27 +214,27 @@ pub fn reset() -> bool {
 /// Human-readable reason for an ineligible disk.
 pub fn reason_text(reason: u8) -> &'static str {
     match reason {
-        E_PARTITION => "这是分区，不是整块磁盘",
-        E_READONLY => "只读介质",
-        E_REMOVABLE => "可移除介质",
-        E_SMALL => "容量太小（至少 64 MiB）",
-        E_FOREIGN => "已有其他資料或無法確認分割表",
-        E_BUSY => "正在使用",
-        E_BOOT_MEDIUM => "当前正在从这块盘启动",
-        _ => "不可用",
+        E_PARTITION => l("分割區無法當成整顆磁碟使用", "Only whole disks can be selected"),
+        E_READONLY => l("唯讀媒體", "Read-only medium"),
+        E_REMOVABLE => l("可移除媒體", "Removable medium"),
+        E_SMALL => l("容量不足，至少需要 64 MiB", "Requires at least 64 MiB"),
+        E_FOREIGN => l("已有其他資料或無法確認分割表", "Existing data or uncertain partition layout"),
+        E_BUSY => l("使用中", "Disk in use"),
+        E_BOOT_MEDIUM => l("目前的開機磁碟", "Current boot medium"),
+        _ => l("無法使用", "Unavailable"),
     }
 }
 
 /// Human-readable failure text.
 pub fn error_text(err: u8) -> &'static str {
     match err {
-        1 => "无法写入分区表",
-        2 => "写入安装数据失败",
-        3 => "无法挂载新的系统分区",
-        4 => "完整性校验失败",
-        5 => "内存不足",
-        ERR_ARG => "請重新選擇磁碟並確認分割區容量",
-        7 => "文件系统暂不受支持",
-        _ => "安装失败",
+        1 => l("無法寫入分割表", "Could not write the partition table"),
+        2 => l("寫入安裝資料失敗", "Could not write installation data"),
+        3 => l("無法掛載新系統區", "Could not mount the new system partition"),
+        4 => l("完整性驗證失敗", "Integrity verification failed"),
+        5 => l("記憶體不足", "Not enough memory"),
+        ERR_ARG => l("請重新選擇磁碟並確認分割區容量", "Select the disk again and check partition sizes"),
+        7 => l("無法建立指定的檔案系統", "Could not create the requested file system"),
+        _ => l("安裝失敗", "Installation failed"),
     }
 }

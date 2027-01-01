@@ -17,6 +17,7 @@
 #include "xhci_fields.h"
 #include "hid_boot.h"
 #include "uhci.h"
+#include "ehci.h"
 #include "usblog.h"
 #include "kernel.h"
 #include "sched.h"
@@ -3481,6 +3482,7 @@ static int xhci_kbd_set_report(void *ctx, UINT8 value) {
 }
 
 int hid_kbd_set_leds(hid_kbd_led_t *led) {
+  (void)ehci_kbd_set_leds(led);
   UINTN d;
 
   for (d = 0; d < g_ndev; d++) {
@@ -3945,6 +3947,7 @@ void usb_hid_poll(void) {
     g_port_xfer_ms = USB_WAIT_MS;
   }
   uhci_hid_poll();
+  ehci_hid_poll();
 }
 
 /* Slow work that must not run in the input tick: hot-plug detection (a port
@@ -5719,6 +5722,7 @@ int usb_init(void) {
   /* The old machine's USB frontend: i440fx exposes UHCI only, which was
    * invisible to the old class/prog_if filter above. */
   g_usb_disks += (UINTN)uhci_init();
+  g_usb_disks += (UINTN)ehci_init();
   return (int)g_usb_disks;
 }
 
@@ -6371,7 +6375,7 @@ UINTN usb_device_count(void) {
       live++;
     }
   }
-  return live + uhci_device_count();
+  return live + uhci_device_count() + ehci_device_count();
 }
 
 int usb_device_info(UINTN index, usb_info_t *out) {
@@ -6393,7 +6397,11 @@ int usb_device_info(UINTN index, usb_info_t *out) {
     live++;
   }
   if (u == NULL) {
-    return uhci_device_info(index - live, out);
+    UINTN uhci_n = uhci_device_count();
+    if (index - live < uhci_n) {
+      return uhci_device_info(index - live, out);
+    }
+    return ehci_device_info(index - live - uhci_n, out);
   }
   if (out == NULL) {
     return -1;

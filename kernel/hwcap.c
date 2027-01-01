@@ -265,8 +265,8 @@ static UINT8 runtime_status(const hwcap_item_t *item, const hwcap_facts_t *f) {
   case 416u: return 0;
   case 417u: return 0;
   case 418u: return 4;
-  case 419u: return 0;
-  case 420u: return 0;
+  case 419u: return (f->backlight >= 1u ? 3u : 0u);
+  case 420u: return (f->brightness >= 1u ? 3u : 0u);
   case 421u: return 4;
   case 422u: return 4;
   case 501u: return (f->net_100 >= 1u ? 3u : 0u);
