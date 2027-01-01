@@ -41,6 +41,12 @@ int net_init(void);
 void vga_init(void);
 void crtc_init(void);
 void intel_gpu_init(void);
+void intel_backlight_init(void);
+int  intel_backlight_ready(void);
+int  intel_backlight_set(UINT32 percent);
+int  intel_backlight_get(void);
+UINT32 intel_backlight_percent(void);
+UINT32 intel_backlight_max(void);
 
 /* Intel HD Audio (drivers/audio/). */
 int hda_init(void);

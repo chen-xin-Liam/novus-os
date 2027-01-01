@@ -105,7 +105,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | 自研 TLS 1.2/1.3 + CA + 更新服务 | [部分] | `security/tls/*`、`security/novu/*`；非完整 WebPKI |
 | NKM Ed25519 签名加载 | [部分] | `security/nkm/nkm.c`；仅开发公钥、无轮换 |
 | 网络栈与 4 种 QEMU 网卡 | [部分] | `kernel/net*.c`；单 TCP、轮询收包、WiFi 仅识别 |
-| xHCI 大容量存储、HID、触摸板 | [部分] | `kernel/usb.c`、`hid.c`；BOT 非 UASP，EHCI 不支持 |
+| xHCI/EHCI 大容量存储、HID、触摸板 | [部分] | `drivers/usb/xhci/usb.c`、`drivers/usb/ehci/ehci.c`；BOT 非 UASP，EHCI 无 split 事务 |
 | 8+ 内置 GUI 应用、nsh、Nuomi、设备管理器 | [部分] | `apps/src/bin/*`、`apps/src/shell/*`、`apps/src/nuomi.rs` |
 | 图形安装向导、多语言、会话分流 | [部分] | `apps/src/bin/setup.rs`、`kernel/install.c`、`kernel/lang.c` |
 | Win32 PE32+ 原型 | [部分] | `kernel/pe.c`、`pe32.c`、`wow32.c`、`win32.c` |
@@ -251,7 +251,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | G-H05 | 存储能力缺：AHCI NCQ/多 slot/IRQ 完成、NVMe PRP list 与更深队列（现 4）、IDE DMA（现 PIO）、USB BOT reset recovery、ATAPI、HDD `power_state`（存储驱动文档:62-69） | 吞吐/兼容/休眠受限 | P2 |
 | G-H06 | 网卡缺：igc(I225/I226)、r8168/8125、vmxnet3/ne2k_pci/pcnet、virtio 1.0-only；igb 在 QEMU 下因不置 LU 收不到包（`changes.md:54,81-82`） | 真机网卡覆盖有限 | P2 |
 | G-H07 | WiFi 仅识别命名，无固件加载/802.11/WPA2 关联（`net_wifi.c:78`） | 无线不可用 | P2/P3 |
-| G-H08 | USB EHCI-only 高速设备不支持，xHCI 磁盘仅 BOT 非 UASP（`uhci.h:8-11`、`usb.c:2103-2105`） | 老设备/高速存储受限 | P2 |
+| G-H08 | EHCI 已支持控制/BOT/周期 HID 与 Hub 枚举，但无 split 事务（Hub 后全/低速设备不可用）；xHCI/EHCI 磁盘仅 BOT 非 UASP | 老设备/高速存储受限 | P2 |
 | G-H09 | 网络单 TCP 会话、无窗口缩放/选项/拥塞控制、1s 重传 3 次、DNS 单事务、收包轮询（`net_tcp.c:2-10`、`net.h:130-131`、`net.c:522-524`） | 不能作为通用网络栈 | P2 |
 | G-H10 | SMP 默认启用但只有 A/B 两核，SIPI 失败降级单核；多 AP 未实现（`smp.c:34-36,184-192`） | 多核扩展受限 | P2 |
 | G-H11 | WC 真机吞吐未测、帧预算未系统化（`GPU 2D 文档:66-70`） | 性能基线缺失 | P2 |
@@ -330,7 +330,7 @@ configs/           真正生效的 defconfig（Kconfig 仅声明占位）
 | P3-05 | 存储驱动能力补齐 | G-H05 | AHCI NCQ/IRQ 完成、NVMe PRP/更深队列、IDE DMA、BOT reset recovery、ATAPI、各驱动 `power_state` 与用户休眠阈值 | — |
 | P3-06 | 网卡覆盖扩展 | G-H06 | igc(I225/I226)、r8168/8125、vmxnet3/ne2k/pcnet、virtio 1.0；igb 在无 LU 平台改用可行判定 | — |
 | P3-07 | 无线上线 | G-H07 | 固件加载、802.11 关联、WPA2、扫描/连接 UI；先明确自研边界 | P2-02 |
-| P3-08 | USB 3 / UASP / EHCI | G-H08 | UASP、集线器、USB 3 流、EHCI-only 高速设备支持或明确拒绝路径 | — |
+| P3-08 | USB 3 / UASP / EHCI | G-H08 | UASP、USB 3 流、EHCI split 事务（Hub 后全/低速设备）、EHCI ISO 传输 | — |
 | P3-09 | 网络栈通用化 | G-H09 | 多 TCP 连接、窗口缩放、拥塞控制、监听端、DNS 并发查询、中断收包；保留 poll 兼容路径 | — |
 | P3-10 | 多 AP SMP | G-H10 | 枚举并唤醒全部 AP、拓扑感知、负载均衡；失败降级策略保留 | — |
 | P3-11 | 性能基线与剖析 | G-H11 | 真机 WC 吞吐、帧预算（图元/文字/呈现）、启动时间、内存占用形成基线数据并纳入回归 | P3-01、P2-06 |

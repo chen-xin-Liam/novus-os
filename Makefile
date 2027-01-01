@@ -215,6 +215,7 @@ SRC := arch/x86_64/boot/main.c \
          drivers/usb/xhci/usb.c \
          drivers/usb/hid/hid_boot.c \
          drivers/usb/xhci/uhci.c \
+         drivers/usb/ehci/ehci.c \
        kernel/gpt.c \
        kernel/nksym.c \
        graphics/nd_font.c \
@@ -248,6 +249,7 @@ kernel/sysapps.c \
        kernel/pci.c \
        drivers/gpu/drm/gpu.c \
        drivers/gpu/drm/gpu_intel.c \
+       drivers/gpu/drm/intel_backlight.c \
        drivers/gpu/drm/gpu2d.c \
        drivers/gpu/drm/gfx3d.c \
        drivers/gpu/drm/ncgl.c \
@@ -346,7 +348,7 @@ ASM_SRC := arch/x86_64/kernel/entry.S arch/x86_64/kernel/trap.S arch/x86_64/kern
 include tools/modules.mk
 
 INC := -Iarch/x86_64/include -Iinclude -Ikernel \
-       -Idrivers/usb/xhci -Idrivers/usb/hid -Idrivers/storage/ahci \
+       -Idrivers/usb/xhci -Idrivers/usb/hid -Idrivers/usb/ehci -Idrivers/storage/ahci \
        -Idrivers/storage/nvme -Idrivers/net -Idrivers/gpu/drm -Idrivers/audio \
        -Igraphics -Iwm/novus-wm -Ifs/novusfs -Ifs \
        -Ifs/fat -Ifs/iso9660 -Ifs/ext4 -Ifs/ntfs -Ifs/exfat -Ilib \
