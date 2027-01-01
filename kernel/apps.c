@@ -198,6 +198,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_bmi
     {"bmi", k_app_bmi, &k_app_bmi_len, &k_app_bmi_bss},
 #endif
+#ifdef NOVUS_APP_todo
+    {"todo", k_app_todo, &k_app_todo_len, &k_app_todo_bss},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
