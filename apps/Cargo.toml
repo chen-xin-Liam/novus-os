@@ -98,6 +98,18 @@ path = "src/bin/taskbar.rs"
 [[bin]]
 name = "imgview"
 path = "src/bin/imgview.rs"
+[[bin]]
+name = "calendar"
+path = "src/bin/calendar.rs"
+[[bin]]
+name = "dxdiag"
+path = "src/bin/dxdiag.rs"
+[[bin]]
+name = "unitconv"
+path = "src/bin/unitconv.rs"
+[[bin]]
+name = "stopwatch"
+path = "src/bin/stopwatch.rs"
 
 # nus-python: MicroPython-level Python 3.x interpreter built into Novus OS.
 [[bin]]

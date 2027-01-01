@@ -129,6 +129,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_taskbar
     {"taskbar", k_app_taskbar, &k_app_taskbar_len, &k_app_taskbar_bss},
 #endif
+#ifdef NOVUS_APP_calendar
+    {"calendar", k_app_calendar, &k_app_calendar_len, &k_app_calendar_bss},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the

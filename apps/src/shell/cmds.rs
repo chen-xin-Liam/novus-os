@@ -408,7 +408,7 @@ const KNOWN_APPS: &[&str] = &[
     /* 应用套件：与 g_apps 表尾保持同步。 */
     "calc", "notepad", "paint", "charmap", "fontview", "clock", "perfmon", "eventvwr",
     "resmon", "services", "regedit", "diskmgmt", "cleandisk", "cmd", "control", "winver",
-    "taskbar",
+    "taskbar", "calendar",
 ];
 
 /// Where the kernel seeds those applications (`kernel/sysapps.h`): one NUC
