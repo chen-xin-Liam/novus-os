@@ -210,6 +210,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_wordcount
     {"wordcount", k_app_wordcount, &k_app_wordcount_len, &k_app_wordcount_bss},
 #endif
+#ifdef NOVUS_APP_morse
+    {"morse", k_app_morse, &k_app_morse_len, &k_app_morse_bss},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
