@@ -42,6 +42,13 @@ struct State {
     scroll: usize,       /* 顶部可见行号 */
     status: [u8; 64],
     status_n: usize,
+    /* 查找 / 替换（Ctrl+F / Ctrl+H；复用路径行作为输入框）。 */
+    find: [u8; 64],
+    find_n: usize,
+    find_focus: bool,
+    repl: [u8; 64],
+    repl_n: usize,
+    repl_focus: bool,
 }
 
 impl State {
@@ -57,6 +64,12 @@ impl State {
             scroll: 0,
             status: [0; 64],
             status_n: 0,
+            find: [0; 64],
+            find_n: 0,
+            find_focus: false,
+            repl: [0; 64],
+            repl_n: 0,
+            repl_focus: false,
         }
     }
 
@@ -175,6 +188,77 @@ impl State {
         self.modified = true;
     }
 
+    /* 从光标之后向后找（到文件尾则回绕到开头），命中即移动光标。 */
+    fn find_next(&mut self) {
+        if self.find_n == 0 {
+            self.say(ui::l("查找文本为空", "Empty search text"));
+            return;
+        }
+        let pat = &self.find[..self.find_n];
+        let mut i = self.cur + 1;
+        let mut pass = 0;
+        while pass < 2 {
+            while i + pat.len() <= self.len {
+                if &self.buf[i..i + pat.len()] == pat {
+                    self.cur = i;
+                    self.say(ui::l("已找到", "Found"));
+                    return;
+                }
+                i += 1;
+            }
+            pass += 1;
+            if pass == 1 {
+                i = 0;
+            }
+        }
+        self.say(ui::l("未找到", "Not found"));
+    }
+
+    /* 全文替换：find -> repl，返回替换处数（写进状态栏）。 */
+    fn replace_all(&mut self) {
+        if self.find_n == 0 {
+            self.say(ui::l("查找文本为空", "Empty search text"));
+            return;
+        }
+        let pat = &self.find[..self.find_n];
+        let rep = &self.repl[..self.repl_n];
+        let mut out = [0u8; FILE_MAX];
+        let mut out_n = 0usize;
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i < self.len {
+            if i + pat.len() <= self.len && &self.buf[i..i + pat.len()] == pat {
+                if out_n + rep.len() > out.len() {
+                    self.say(ui::l("缓冲不足，已截断", "Buffer full, truncated"));
+                    break;
+                }
+                out[out_n..out_n + rep.len()].copy_from_slice(rep);
+                out_n += rep.len();
+                i += pat.len();
+                count += 1;
+            } else {
+                if out_n + 1 > out.len() {
+                    self.say(ui::l("缓冲不足，已截断", "Buffer full, truncated"));
+                    break;
+                }
+                out[out_n] = self.buf[i];
+                out_n += 1;
+                i += 1;
+            }
+        }
+        self.buf[..out_n].copy_from_slice(&out[..out_n]);
+        for j in out_n..FILE_MAX {
+            self.buf[j] = 0;
+        }
+        self.len = out_n;
+        self.cur = self.cur.min(self.len);
+        self.modified = true;
+        let mut b = ui::Buf::new();
+        b.s(ui::l("已替换 ", "Replaced ")).num(count as u32)
+         .s(ui::l(" 处", " occurrence(s)"));
+        self.say(b.str());
+    }
+
     fn open(&mut self) -> bool {
         if self.path_n == 0 {
             self.say(ui::l("先在路径条里输入文件名", "Type a path first"));
@@ -265,10 +349,34 @@ fn draw(win: &mut wm::Win, st: &State, accent: u32) {
     /* 路径条。 */
     let pw = ui::cw() - 2 * TB_X;
     win.fill(TB_X, 40, pw, 22, ui::card_bg());
-    win.frame(TB_X, 40, pw, 22, if st.path_focus { accent } else { ui::line() });
+    let frow = st.find_focus || st.repl_focus;
+    win.frame(TB_X, 40, pw, 22, if st.path_focus || frow { accent } else { ui::line() });
     let p = st.path_str();
     let mut pb = [0u8; PATH_MAX + 1];
-    let shown = if st.path_focus {
+    let shown = if st.find_focus || st.repl_focus {
+        /* 查找/替换编辑行复用路径行：前缀标签 + 字段内容 + 光标。 */
+        let mut n = 0;
+        let tag = if st.find_focus { "查找: " } else { "替换: " };
+        for &c in tag.as_bytes() {
+            if n + 1 < pb.len() {
+                pb[n] = c;
+                n += 1;
+            }
+        }
+        let field: &[u8] = if st.find_focus { &st.find[..st.find_n] }
+                           else { &st.repl[..st.repl_n] };
+        for &c in field {
+            if n + 1 < pb.len() {
+                pb[n] = c;
+                n += 1;
+            }
+        }
+        if n < pb.len() {
+            pb[n] = b'_';
+            n += 1;
+        }
+        core::str::from_utf8(&pb[..n]).unwrap_or("")
+    } else if st.path_focus {
         let mut n = 0;
         for &c in p.as_bytes() {
             if n + 1 < pb.len() {
@@ -284,7 +392,7 @@ fn draw(win: &mut wm::Win, st: &State, accent: u32) {
     } else {
         ui::fit(p, pw - 16)
     };
-    win.text(TB_X + 8, 45, if st.path_focus { ui::text() } else { ui::dim() }, shown);
+    win.text(TB_X + 8, 45, if st.path_focus || frow { ui::text() } else { ui::dim() }, shown);
     let tag = if st.modified { "*" } else { "" };
     win.text(ui::cw() - 24, 45, ui::warn(), tag);
 
@@ -344,6 +452,57 @@ fn path_rect() -> (i16, i16, i16, i16) { (TB_X, 40, CW - 2 * TB_X, 22) }
 fn body_rect() -> (i16, i16, i16, i16) { (TB_X, TB_Y, TB_W, TB_H) }
 
 fn on_key(st: &mut State, k: u32, mods: u8) -> bool {
+    if st.find_focus || st.repl_focus {
+        match k {
+            wm::KEY_ENTER => {
+                if st.find_focus {
+                    st.find_focus = false;
+                    st.find_next();
+                } else {
+                    st.repl_focus = false;
+                    st.replace_all();
+                }
+                return true;
+            }
+            wm::KEY_ESC => {
+                st.find_focus = false;
+                st.repl_focus = false;
+                return true;
+            }
+            wm::KEY_BACK => {
+                let (field, n) = if st.find_focus {
+                    (&mut st.find, &mut st.find_n)
+                } else {
+                    (&mut st.repl, &mut st.repl_n)
+                };
+                if *n > 0 {
+                    let mut i = *n - 1;
+                    while i > 0 && field[i] & 0xC0 == 0x80 {
+                        i -= 1;
+                    }
+                    *n = i;
+                }
+                return true;
+            }
+            c if (mods & MOD_CTRL) == 0 && (0x20..=0x10FFFF).contains(&c) && c != 0x7F => {
+                if let Some(ch) = core::char::from_u32(c) {
+                    let mut enc = [0u8; 4];
+                    let bytes = ch.encode_utf8(&mut enc).as_bytes();
+                    let (field, n) = if st.find_focus {
+                        (&mut st.find, &mut st.find_n)
+                    } else {
+                        (&mut st.repl, &mut st.repl_n)
+                    };
+                    if *n + bytes.len() < field.len() {
+                        field[*n..*n + bytes.len()].copy_from_slice(bytes);
+                        *n += bytes.len();
+                    }
+                }
+                return true;
+            }
+            _ => return true,
+        }
+    }
     if st.path_focus {
         match k {
             wm::KEY_ENTER => {
@@ -393,6 +552,16 @@ fn on_key(st: &mut State, k: u32, mods: u8) -> bool {
             }
             0x6E | 0x4E => {
                 *st = State::new();
+                return true;
+            }
+            0x66 | 0x46 => {
+                st.find_focus = true;
+                st.repl_focus = false;
+                return true;
+            }
+            0x68 | 0x48 => {
+                st.repl_focus = true;
+                st.find_focus = false;
                 return true;
             }
             _ => return false,
