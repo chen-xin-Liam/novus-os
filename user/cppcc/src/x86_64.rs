@@ -1196,6 +1196,9 @@ impl<'g, 'u> FunctionGenerator<'g, 'u> {
             "ncgl_call" => {
                 bail!("{}", codegen_error(location, "ncgl_call is only available for the NUC target"));
             }
+            "nvgpu_call" => {
+                bail!("{}", codegen_error(location, "nvgpu_call is only available for the NUC target"));
+            }
             _ => {}
         }
         Ok(false)
@@ -1257,6 +1260,26 @@ impl<'g, 'u> FunctionGenerator<'g, 'u> {
                 self.pop(Reg::Rsi);
                 self.pop(Reg::Rdi);
                 self.emit_mov_imm32(Reg::Rax, 83);
+                self.emit_bytes(&[0x0F, 0x05]);
+                return Ok(());
+            }
+            "nvgpu_call" => {
+                if args.len() != 5 {
+                    bail!("{}", codegen_error(location, "nvgpu_call expects five arguments"));
+                }
+                /* Evaluate left to right, park each value on the stack, then
+                 * load the NVGPU ABI registers: op, a, b, c, d in rdi, rsi,
+                 * rdx, r10, r8 with syscall number 84 in eax. */
+                for arg in args {
+                    self.emit_expr(arg)?;
+                    self.push(Reg::Rax);
+                }
+                self.pop(Reg::R8);
+                self.pop(Reg::R10);
+                self.pop(Reg::Rdx);
+                self.pop(Reg::Rsi);
+                self.pop(Reg::Rdi);
+                self.emit_mov_imm32(Reg::Rax, 84);
                 self.emit_bytes(&[0x0F, 0x05]);
                 return Ok(());
             }
@@ -1712,7 +1735,7 @@ fn condition_code(op: &str, unsigned: bool) -> u8 {
 }
 
 fn is_builtin(name: &str) -> bool {
-    matches!(name, "novus_write" | "novus_yield" | "novus_exit" | "puts" | "putchar" | "exit" | "abort" | "ncgl_call")
+    matches!(name, "novus_write" | "novus_yield" | "novus_exit" | "puts" | "putchar" | "exit" | "abort" | "ncgl_call" | "nvgpu_call")
 }
 
 #[cfg(test)]

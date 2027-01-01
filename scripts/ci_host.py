@@ -401,6 +401,7 @@ OPTIONAL_SHELL = (
     "browser-ua-selftest.sh",
     # NCOpenGL: CPU fixed-point OpenGL subset (C core + C++ wrapper).
     "ncgl-selftest.sh",
+    "nvgpu-selftest.sh",
     "ncgl-cxx-selftest.sh",
     "browser-color-selftest.sh",
     "browser-css-color-selftest.sh",
