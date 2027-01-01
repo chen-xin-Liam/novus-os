@@ -144,6 +144,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_worldclock
     {"worldclock", k_app_worldclock, &k_app_worldclock_len, &k_app_worldclock_bss},
 #endif
+#ifdef NOVUS_APP_colorpick
+    {"colorpick", k_app_colorpick, &k_app_colorpick_len, &k_app_colorpick_bss},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
