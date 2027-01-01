@@ -332,7 +332,8 @@ kernel/sysapps.c \
        security/tls/tls13_keys.c \
        security/tls/tls13_msg.c \
        security/tls/tls13_client.c \
-       security/tls/tls12_client.c
+       security/tls/tls12_client.c \
+       security/ssh/ssh_server.c
 
 # The QEMU test CA is trusted ONLY in an E2E build. Production images carry
 # the real vendor root set alone (security/novu/cabundle.c).
@@ -354,7 +355,7 @@ INC := -Iarch/x86_64/include -Iinclude -Ikernel \
        -Idrivers/storage/nvme -Idrivers/net -Idrivers/gpu/drm -Idrivers/audio \
        -Igraphics -Iwm/novus-wm -Ifs/novusfs -Ifs \
        -Ifs/fat -Ifs/iso9660 -Ifs/ext4 -Ifs/ntfs -Ifs/exfat -Ilib \
-       -Isecurity/nkm -Isecurity/novu -Isecurity/tls -Ibuild
+       -Isecurity/nkm -Isecurity/novu -Isecurity/tls -Isecurity/ssh -Ibuild
 
 # Freestanding UEFI environment: no libc, no host runtime, no PIC, no Red
 # Zone (interrupts may clobber it), small code model, 16-bit wchar_t to
