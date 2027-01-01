@@ -2,13 +2,15 @@
 # Build a non-x86_64 port ISO image (arm64 or riscv64).
 #
 # Usage:
-#   bash scripts/port-iso.sh arm64       -> out/novus-arm64.iso
-#   bash scripts/port-iso.sh riscv64     -> out/novus-riscv64.iso
-#   bash scripts/port-iso.sh loongarch   -> out/novus-loongarch.iso
+#   bash scripts/port-iso.sh arm64        -> out/novus-arm64.iso (Desktop)
+#   bash scripts/port-iso.sh arm64-server -> out/novus-arm64-server.iso (Server)
+#   bash scripts/port-iso.sh riscv64      -> out/novus-riscv64.iso
+#   bash scripts/port-iso.sh loongarch    -> out/novus-loongarch.iso
 #
 # The ISO reuses the normal mkfat + mkiso toolchain. The ESP carries the
 # architecture-specific firmware fallback path:
-#   arm64   : EFI/BOOT/BOOTAA64.EFI (PE32+ / ARM64, UEFI bootable)
+#   arm64   : EFI/BOOT/BOOTAA64.EFI (PE32+ / ARM64, UEFI bootable Desktop)
+#   arm64-server : EFI/BOOT/BOOTAA64.EFI (PE32+ / ARM64, UEFI bootable Server)
 #   riscv64 : EFI/BOOT/BOOTRV64.ELF (ELF64 EM_RISCV, not yet UEFI-bootable;
 #             lld-link has no /machine:riscv64, see docs/RISC-V 移植说明.md)
 #   loongarch : EFI/BOOT/BOOTLOONGARCH64.EFI (PE32+/LoongArch; this one is a
@@ -24,11 +26,23 @@ ARCH_NAME="${1:-}"
 case "$ARCH_NAME" in
   arm64)
     BOOT_FILE="BOOTAA64.EFI"
-    PAYLOAD="build/arm64/NOVUS-ARM64.EFI"
+    PAYLOAD="build/arm64/NOVUS-ARM64-DESKTOP.EFI"
     ISO="out/novus-arm64.iso"
     ESP="build/arm64/port-esp.img"
     VOL="NOVUS_ARM64"
-    bash scripts/arm64-portability.sh
+    if [ "${PORT_ISO_SKIP_BUILD:-0}" != "1" ]; then
+      bash scripts/arm64-portability.sh
+    fi
+    ;;
+  arm64-server)
+    BOOT_FILE="BOOTAA64.EFI"
+    PAYLOAD="build/arm64/NOVUS-ARM64-SERVER.EFI"
+    ISO="out/novus-arm64-server.iso"
+    ESP="build/arm64/port-server-esp.img"
+    VOL="NOVUS_ARM64_SERVER"
+    if [ "${PORT_ISO_SKIP_BUILD:-0}" != "1" ]; then
+      bash scripts/arm64-portability.sh
+    fi
     ;;
   loongarch)
     BOOT_FILE="BOOTLOONGARCH64.EFI"
@@ -47,7 +61,7 @@ case "$ARCH_NAME" in
     bash scripts/riscv64-portability.sh
     ;;
   *)
-    echo "usage: $0 <arm64|riscv64|loongarch>" >&2
+    echo "usage: $0 <arm64|arm64-server|riscv64|loongarch>" >&2
     exit 2
     ;;
 esac
