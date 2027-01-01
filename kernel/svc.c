@@ -135,6 +135,7 @@ const svc_op_desc_t g_svc_ops[SVC_OP_MAX + 1u] = {
     [SYS_FCNTL] = {SYS_FCNTL, "fcntl", UID_CAP_FS, 0u, SVC_A_OPAQUE, 0u},
     [SYS_HWCAP] = {SYS_HWCAP, "hwcap", UID_CAP_DIAG, 0u, SVC_A_OUT, HWCAP_SNAPSHOT_CAP},
     [SYS_NCGL] = {SYS_NCGL, "ncgl", 0u, 1u, SVC_A_OPAQUE, 0u},
+    [SYS_SANDBOX] = {SYS_SANDBOX, "sandbox", 0u, 1u, SVC_A_OPAQUE, 0u},
 };
 
 UINT32 svc_call_count(void) { return g_svc_calls; }
@@ -155,6 +156,36 @@ int svc_is_transport(UINT32 op) {
    * the real trap frame and wait rewrites its exit status there. Allowing
    * them on the service port would rebuild a frame with no caller context. */
   return svc_op_desc(op)->transport != 0u;
+}
+
+int svc_sandbox_denies(UINT32 flags, UINT32 op) {
+  if (flags == 0u) return 0;
+  if ((flags & SANDBOX_DENY_WRITE) != 0u) {
+    switch (op) {
+      case SYS_FWRITE: case SYS_PWRITE: case SYS_WRITEV:
+      case SYS_MKDIR: case SYS_UNLINK: case SYS_RENAME: case SYS_LINK:
+      case SYS_TRUNCATE: case SYS_FTRUNCATE: case SYS_RMDIR:
+      case SYS_MOUNT: case SYS_UMOUNT: case SYS_SETUP:
+      case SYS_POWEROFF: case SYS_REBOOT: case SYS_SESSION:
+        return 1;
+      default: break;
+    }
+  }
+  if ((flags & SANDBOX_DENY_NET) != 0u) {
+    if (op == SYS_HTTPS || op == SYS_UPDATE) return 1;
+  }
+  if ((flags & SANDBOX_DENY_EXEC) != 0u) {
+    switch (op) {
+      case SYS_FORK: case SYS_CLONE: case SYS_EXECVE:
+      case SYS_PE32_EXEC: case SYS_WIN32: case SYS_KILL: case SYS_TGKILL:
+        return 1;
+      default: break;
+    }
+  }
+  /* UPDATE also mutates the signature store, so write-only sandboxes refuse
+   * it even when networking is otherwise allowed. */
+  if ((flags & SANDBOX_DENY_WRITE) != 0u && op == SYS_UPDATE) return 1;
+  return 0;
 }
 
 UINT32 svc_cap_for_op(UINT32 op) { return svc_op_desc(op)->cap; }
@@ -257,6 +288,13 @@ static void svc_handle(UINT64 dst_port, UINT64 sender, UINT16 type,
    * Win32 call and nothing else, even when it learns the native numbers. */
   if ((t->abi == TASK_ABI_WIN32 || t->abi == TASK_ABI_WOW32) &&
       req.op != SYS_WIN32 && req.op != SYS_EXIT) {
+    svc_refuse(t, sender, req.op, SVC_EACCES, req.out);
+    return;
+  }
+
+  /* Sandbox policy is checked before the capability table: a sandboxed task
+   * may hold UID_CAP_NET/FS but must still be refused by its own policy. */
+  if (svc_sandbox_denies(t->sandbox_flags, req.op) != 0) {
     svc_refuse(t, sender, req.op, SVC_EACCES, req.out);
     return;
   }

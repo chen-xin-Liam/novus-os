@@ -9,6 +9,7 @@
 pub mod app;
 pub mod events;
 pub mod fs;
+pub mod http;
 pub mod ipc;
 pub mod sandbox;
 pub mod syscalls;
@@ -148,7 +149,7 @@ impl Hal for NovusHal {
     }
 
     fn cap(&self) -> u32 {
-        CAP_TIMER
+        CAP_TIMER | CAP_SANDBOX
     }
 
     fn degrade_reason(&self, cap: u32) -> &'static [u8] {
@@ -156,7 +157,7 @@ impl Hal for NovusHal {
             CAP_FILE_EVENTS => b"no file-event syscall; directory snapshot polling every monitor tick",
             CAP_PROC_TRACE => b"no process tracing; behaviour samples sysinfo task records only",
             CAP_SYSCALL_TRACE => b"no syscall audit/probe in the kernel",
-            CAP_SANDBOX => b"cooperative policy + spawn/kill timeout; no kernel-enforced isolation",
+            CAP_SANDBOX => b"",
             _ => b"",
         }
     }
@@ -191,59 +192,83 @@ impl Hal for NovusHal {
             return Err(ERR_INVAL);
         }
         name[..raw.len()].copy_from_slice(raw);
-        let text = core::str::from_utf8(&name[..raw.len()]).map_err(|_| ERR_INVAL)?;
-        if !ipc::spawn_ok(ipc::spawn_name(self.port, text)) {
-            return Err(ERR_STATE);
-        }
+        let text = core::str::from_utf8(path).map_err(|_| ERR_INVAL)?;
+        let p = NovusPolicy::from_bytes(policy);
+        let flags = p.kernel_flags();
 
-        // `sandbox_create` reserves the slot first; fill it in when present.
+        // `sandbox_create` reserves the slot first; fill it in once forked.
         let slot = self
             .sessions
             .iter()
             .position(|s| s.active && s.name_len == 0 && s.pid == 0)
             .or_else(|| self.sessions.iter().position(|s| !s.active));
         let slot = slot.ok_or(ERR_STATE)?;
-        let id = if self.sessions[slot].active {
-            self.sessions[slot].id
-        } else {
-            let id = self.next_sid;
-            self.next_sid = self.next_sid.wrapping_add(1).max(1);
-            let p = NovusPolicy::from_bytes(policy);
+        if !self.sessions[slot].active {
             self.sessions[slot] = Session {
-                id,
+                id: self.next_sid,
                 pid: 0,
                 name: [0u8; 16],
                 name_len: 0,
                 deadline: self.now_ticks() + ((p.timeout_ms as u64 + 9) / 10),
                 active: true,
             };
-            id
-        };
+            self.next_sid = self.next_sid.wrapping_add(1).max(1);
+        }
+
+        let pid = sys::fork();
+        if pid < 0 {
+            self.sessions[slot].active = false;
+            return Err(ERR_STATE);
+        }
+        if pid == 0 {
+            // Child: tighten the kernel policy first, then replace the image.
+            let _ = sys::sandbox_enter(flags);
+            let rc = sys::execve(text);
+            sys::exit(if rc < 0 { 111 } else { 0 });
+        }
         self.sessions[slot].name = name;
         self.sessions[slot].name_len = raw.len();
-        self.sessions[slot].pid = id;
+        self.sessions[slot].pid = pid as u32;
+        self.sessions[slot].deadline =
+            self.now_ticks() + ((p.timeout_ms as u64 + 9) / 10).max(1);
         self.sessions[slot].active = true;
-        Ok(id)
+        Ok(pid as u32)
     }
 
     fn proc_kill(&mut self, pid: u32) -> Result<(), i32> {
-        let Some(slot) = self.sessions.iter().position(|s| s.active && s.id == pid) else {
+        let Some(slot) = self
+            .sessions
+            .iter()
+            .position(|s| s.active && s.pid == pid)
+            .or_else(|| self.sessions.iter().position(|s| s.active && s.id == pid))
+        else {
             return Err(ERR_NOTFOUND);
         };
-        let name = {
-            let s = &self.sessions[slot];
-            let mut n = [0u8; 16];
-            n[..s.name_len].copy_from_slice(&s.name[..s.name_len]);
-            n
+        let target = if self.sessions[slot].pid != 0 {
+            self.sessions[slot].pid
+        } else {
+            pid
         };
-        let len = self.sessions[slot].name_len;
-        if len > 0 && self.port != 0 {
-            if let Some(task_pid) = ipc::find_task(self.port, &name[..len]) {
-                let _ = ipc::kill(self.port, task_pid);
+        // The child shares the daemon's UID and is our own child, so SYS_KILL
+        // and wait are sufficient; sysinfo kill is kept as a fallback for a
+        // task that escaped the direct fork path.
+        let rc = sys::kill(target as u64, 9);
+        if rc < 0 && self.port != 0 {
+            let name = self.sessions[slot].name;
+            let len = self.sessions[slot].name_len;
+            if len > 0 {
+                if let Some(task_pid) = ipc::find_task(self.port, &name[..len]) {
+                    let _ = ipc::kill(self.port, task_pid);
+                }
             }
         }
+        let _ = sys::wait(target as u64);
         self.sessions[slot].active = false;
         Ok(())
+    }
+
+    fn http_get(&mut self, url: &[u8], out: &mut [u8]) -> Result<usize, i32> {
+        http::get(url, out)
     }
 
     fn sandbox_create(&mut self, policy: &[u8]) -> Result<u32, i32> {

@@ -937,6 +937,7 @@ INT64 sched_fork(const trap_frame_t *frame) {
     return -1;
   }
   child->waitable = 1;
+  child->sandbox_flags = parent->sandbox_flags;
   /* A fork starts a group of one, like any other task. */
   child->tid = child->pid;
   child->tgid = child->pid;
@@ -1083,6 +1084,7 @@ INT64 sched_clone_thread(const trap_frame_t *frame, UINT64 entry, UINT64 arg,
    * and spends the group's budget. */
   child->owns_uid = 0;
   child->uid = parent->uid;
+  child->sandbox_flags = parent->sandbox_flags;
   child->abi = parent->abi;
   child->state = TASK_FREE;
   child->exit_code = -1;

@@ -16565,7 +16565,7 @@ fn cmd_novusd(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Si
 
     // The daemon has no cwd of its own, so resolve path-like arguments here.
     let wants_path = matches!(cmd.argv.get(0).copied().unwrap_or(&[]),
-        b"scan" | b"update" | b"schedule");
+        b"scan" | b"update" | b"schedule" | b"online");
     let mut abs = [0u8; PATH_MAX];
     let mut args = [0u8; 240];
     let mut n = 0usize;

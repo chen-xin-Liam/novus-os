@@ -5,11 +5,13 @@
 extern crate std;
 
 pub mod behavior;
+pub mod builtin;
 pub mod detection;
 pub mod ffi;
 pub mod fuzzy;
 pub mod heuristic;
 pub mod logging;
+pub mod online;
 pub mod policy;
 pub mod quarantine;
 pub mod sandbox;

@@ -30,11 +30,60 @@ extern "C" {
     fn nd_fnv1a32(buf: *const u8, len: u32, seed: u32) -> u32;
     fn nd_crc32(buf: *const u8, len: u32, seed: u32) -> u32;
     fn nd_sha256(buf: *const u8, len: u32, out32: *mut u8);
+    fn nd_sha256_init(ctx: *mut Sha256Ctx);
+    fn nd_sha256_update(ctx: *mut Sha256Ctx, buf: *const u8, len: u32);
+    fn nd_sha256_final(ctx: *mut Sha256Ctx, out32: *mut u8);
     fn nd_heuristic_score(buf: *const u8, len: u32, score: *mut u32) -> i32;
     fn nd_fuzzy_digest(buf: *const u8, len: u32, out32: *mut u8) -> i32;
     fn nd_fuzzy_similarity(a: *const u8, b: *const u8, pct: *mut u32) -> i32;
     fn nd_db_verify_header(db: *const u8, len: u32, version: *mut u32, count: *mut u32) -> i32;
     fn nd_db_crc(db: *const u8, len: u32) -> u32;
+}
+
+#[repr(C)]
+pub struct Sha256Ctx {
+    pub h: [u32; 8],
+    pub total: u64,
+    pub buf_len: u32,
+    pub buf: [u8; 64],
+}
+
+const _: [(); 112] = [(); core::mem::size_of::<Sha256Ctx>()];
+
+pub struct Sha256 {
+    ctx: Sha256Ctx,
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        let mut ctx = Sha256Ctx {
+            h: [0u32; 8],
+            total: 0,
+            buf_len: 0,
+            buf: [0u8; 64],
+        };
+        unsafe { nd_sha256_init(&mut ctx) };
+        Self { ctx }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        unsafe { nd_sha256_update(&mut self.ctx, data.as_ptr(), data.len() as u32) };
+    }
+
+    pub fn finish(mut self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        unsafe { nd_sha256_final(&mut self.ctx, out.as_mut_ptr()) };
+        out
+    }
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[repr(C)]
