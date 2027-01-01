@@ -180,6 +180,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_random
     {"random", k_app_random, &k_app_random_len, &k_app_random_bss},
 #endif
+#ifdef NOVUS_APP_hexdump
+    {"hexdump", k_app_hexdump, &k_app_hexdump_len, &k_app_hexdump_bss},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the
