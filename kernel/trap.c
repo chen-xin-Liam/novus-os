@@ -1690,6 +1690,186 @@ static void sys_https_call(trap_frame_t *f) {
   }
 }
 
+static UINT8 g_netproto_buf[NETPROTO_RX_MAX];
+
+static void sys_netproto_call_body(trap_frame_t *f) {
+  task_t *t = sched_current();
+  user_netproto_req_t req;
+  UINT32 ip = 0;
+  UINT32 cap;
+  UINT32 timeout;
+  UINT16 port;
+  int rc;
+
+  if (t == NULL || user_copy(t->cr3, f->rdi, &req, sizeof(req), 0) != 0) {
+    f->rax = (UINT64)-1;
+    return;
+  }
+  if ((req.mode != NETPROTO_MODE_TCP && req.mode != NETPROTO_MODE_UDP) ||
+      req.port == 0u || req.tx_len > NETPROTO_TX_MAX ||
+      bounded_strlen(req.host, sizeof(req.host)) >= sizeof(req.host)) {
+    f->rax = (UINT64)-1;
+    return;
+  }
+  cap = (UINT32)f->rdx;
+  if (cap == 0u) {
+    f->rax = (UINT64)-1;
+    return;
+  }
+  if (cap > (UINT32)sizeof(g_netproto_buf)) {
+    cap = (UINT32)sizeof(g_netproto_buf);
+  }
+  if (net_host_addr(req.host, &ip) == 0) {
+    UINT64 give_up;
+    UINT64 kick_at = 0;
+
+    if (net_dns_resolve(req.host) != 0) {
+      f->rax = (UINT64)-3;
+      return;
+    }
+    give_up = cpu_uptime_us() + 5000000ull;
+    while (net_dns_status() == 1 || net_dns_status() == 4) {
+      UINT64 now = cpu_uptime_us();
+      if (net_dns_status() == 4) {
+        (void)net_dns_tcp();
+        break;
+      }
+      net_tick();
+      if (now >= kick_at) {
+        (void)net_dns_kick();
+        kick_at = now + 250000ull;
+      }
+      sched_yield();
+      if (now > give_up) {
+        f->rax = (UINT64)-3;
+        return;
+      }
+    }
+    if (net_dns_status() != 2) {
+      f->rax = (UINT64)-3;
+      return;
+    }
+    ip = net_dns_addr();
+  }
+  port = req.port;
+  timeout = req.timeout_ms;
+  if (timeout == 0u) {
+    timeout = 5000u;
+  }
+  if (timeout < 100u) {
+    timeout = 100u;
+  }
+  if (timeout > 30000u) {
+    timeout = 30000u;
+  }
+  if (req.mode == NETPROTO_MODE_TCP) {
+    rc = net_proto_tcp(ip, port, req.tx, req.tx_len, g_netproto_buf, cap, timeout);
+  } else {
+    rc = net_proto_udp(ip, port, req.tx, req.tx_len, g_netproto_buf, cap, timeout);
+  }
+  kputs("[NETPROTO] mode=");
+  kputs_dec((UINT64)req.mode);
+  kputs(" rc=");
+  if (rc < 0) {
+    kputs("-");
+    kputs_dec((UINT64)(-rc));
+  } else {
+    kputs_dec((UINT64)rc);
+  }
+  kputs("\n");
+  if (rc < 0) {
+    f->rax = (UINT64)rc;
+    return;
+  }
+  if (rc > 0 && user_copy(t->cr3, f->rsi, g_netproto_buf, (UINT64)rc, 1) != 0) {
+    f->rax = (UINT64)-1;
+    return;
+  }
+  f->rax = (UINT64)rc;
+}
+
+static void sys_netproto_call(trap_frame_t *f) {
+  sys_netproto_call_body(f);
+}
+
+/* SYS_FTPD: control the built-in FTP server. op 0 start(port), 1 stop,
+ * 2 status (copies user_ftp_status_t to rdx when rcx is large enough). */
+static void sys_ftpd_call(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT64 op = f->rdi;
+  UINT16 port = (UINT16)f->rsi;
+
+  if (op == 0u) {
+    f->rax = (UINT64)(INT64)net_ftp_start(port);
+    return;
+  }
+  if (op == 1u) {
+    net_ftp_stop();
+    f->rax = 0u;
+    return;
+  }
+  if (op == 2u) {
+    user_ftp_status_t st;
+    if (t == NULL || f->rcx < sizeof(st) || f->rdx == 0u) {
+      f->rax = (UINT64)-1;
+      return;
+    }
+    st.active = (UINT32)net_ftp_active();
+    st.port = (UINT32)net_ftp_port();
+    st.data_connected = (UINT32)net_ftp_data_connected();
+    st.commands = net_ftp_commands();
+    st.files_sent = net_ftp_files_sent();
+    st.files_recv = net_ftp_files_recv();
+    if (user_copy(t->cr3, f->rdx, &st, sizeof(st), 1) != 0) {
+      f->rax = (UINT64)-1;
+      return;
+    }
+    f->rax = 0u;
+    return;
+  }
+  f->rax = (UINT64)-1;
+}
+
+/* SYS_SMBD: control the built-in SMB2 server. op 0 start(port), 1 stop,
+ * 2 status (copies user_smb_status_t to rdx when rcx is large enough). */
+static void sys_smbd_call(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT64 op = f->rdi;
+  UINT16 port = (UINT16)f->rsi;
+
+  if (op == 0u) {
+    f->rax = (UINT64)(INT64)net_smb_start(port);
+    return;
+  }
+  if (op == 1u) {
+    net_smb_stop();
+    f->rax = 0u;
+    return;
+  }
+  if (op == 2u) {
+    user_smb_status_t st;
+    if (t == NULL || f->rcx < sizeof(st) || f->rdx == 0u) {
+      f->rax = (UINT64)-1;
+      return;
+    }
+    st.active = (UINT32)net_smb_active();
+    st.port = (UINT32)net_smb_port();
+    st.connected = (UINT32)net_smb_connected();
+    st.connections = net_smb_connections();
+    st.requests = net_smb_requests();
+    st.reads = net_smb_reads();
+    st.writes = net_smb_writes();
+    st.dialect = net_smb_dialect();
+    if (user_copy(t->cr3, f->rdx, &st, sizeof(st), 1) != 0) {
+      f->rax = (UINT64)-1;
+      return;
+    }
+    f->rax = 0u;
+    return;
+  }
+  f->rax = (UINT64)-1;
+}
+
 /* Serial console for the no-graphics shell. op 0 writes a byte buffer to
  * COM1 (raw: the driver turns '\\n' into CRLF); op 1 drains the RX queue
  * into a buffer, non-blocking, and returns the byte count (0 when empty).
@@ -2155,8 +2335,11 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_GFX3D_QUERY, "gfx3d_query", gfx3d_sys_query},
 #endif
     {SYS_NCGL, "ncgl", ncgl_sys_call},
-    {SYS_SANDBOX, "sandbox", sys_sandbox},
     {SYS_NVGPU, "nvgpu", nvgpu_sys_call},
+    {SYS_SANDBOX, "sandbox", sys_sandbox},
+    {SYS_NETPROTO, "netproto", sys_netproto_call},
+    {SYS_FTPD, "ftpd", sys_ftpd_call},
+    {SYS_SMBD, "smbd", sys_smbd_call},
     {SYS_DMESG, "dmesg", sys_dmesg},
     {SYS_LSEEK, "lseek", sys_fs_lseek},
     {SYS_PS, "ps", sys_ps},
