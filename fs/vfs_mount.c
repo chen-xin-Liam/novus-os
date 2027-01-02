@@ -112,6 +112,24 @@ int vfs_mount_add(const char *path, vfs_fs_t *fs, const char *dev,
   return 0;
 }
 
+int vfs_mount_mark_ro(const char *path) {
+  UINT32 i;
+
+  if (path == NULL) {
+    return -1;
+  }
+  for (i = 0; i < VFS_MOUNT_MAX; i++) {
+    if (g_mounts[i].active != 0u && m_eq(g_mounts[i].path, path)) {
+      g_mounts[i].readonly = 1u;
+      if (g_mounts[i].fs != NULL) {
+        g_mounts[i].fs->readonly = 1u;
+      }
+      return 0;
+    }
+  }
+  return -1;
+}
+
 int vfs_mount_remove(const char *path) {
   UINT32 i;
 

@@ -58,6 +58,10 @@ _Static_assert(sizeof(user_space_t) == 32u, "statfs ABI drift");
 int vfs_mount_add(const char *path, vfs_fs_t *fs, const char *dev,
                   const char *fstype, int readonly);
 int vfs_mount_remove(const char *path);
+/* Force an active mount read-only (hot-unplug safety). Both the mount row
+ * and its back-end view are marked so every write path sees the change.
+ * Returns 0 when the mount exists, -1 otherwise. */
+int vfs_mount_mark_ro(const char *path);
 const vfs_mount_t *vfs_mount_at(UINT32 index);
 UINT32 vfs_mount_count(void);
 const vfs_mount_t *vfs_mount_find_path(const char *path);
