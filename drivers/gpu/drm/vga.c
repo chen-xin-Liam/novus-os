@@ -8,6 +8,8 @@
 #include "klog.h"
 #include "vga_font.h"
 #include "nd_input.h"
+#include "mm.h"
+#include "shared_mem.h"
 
 #define VGA_WIDTH  80
 #define VGA_HEIGHT 25
@@ -15,6 +17,20 @@
 
 #define VGA_CRTC_INDEX 0x3D4
 #define VGA_CRTC_DATA  0x3D5
+
+/* Forward declarations for the two text backends (VGA text / GOP FB). */
+static UINT32  g_gop_w, g_gop_h, g_gop_pitch, g_gop_fmt;
+static UINT32  g_gop_cols, g_gop_rows;
+static int     g_gop_active;
+static UINT32  g_cx, g_cy;
+static UINT8   g_attr = 0x0Fu; /* bright white on black */
+static UINT32  scr_cols(void);
+static UINT32  scr_rows(void);
+static void    scr_put(UINT32 col, UINT32 row, UINT8 ch, UINT8 attr);
+static void    scr_clear(void);
+static void    scr_scroll(void);
+static void    scr_cursor(void);
+static void    gop_cursor(void);
 
 static UINTN vga_col;
 static UINTN vga_row;
@@ -78,7 +94,7 @@ void vga_init(void) {
   /* One cursor update, timed: four port accesses, so the per-access cost is
    * a quarter of it. */
   t0 = vga_rdtsc();
-  vga_update_cursor();
+  scr_cursor();
   t1 = vga_rdtsc();
   g_vga_cost = (t1 - t0) / 4u;
   g_vga_cursor_off = (g_vga_cost > VGA_SLOW_CYCLES) ? 1 : 0;
@@ -100,7 +116,7 @@ void vga_init(void) {
     g_vga_text_off = (g_vga_store_cost > VGA_SLOW_CYCLES) ? 1 : 0;
   }
   if (g_vga_cursor_off == 0) {
-    vga_update_cursor();
+    scr_cursor();
   }
 }
 
@@ -125,14 +141,14 @@ void vga_putc(char c) {
     /* Nothing on the panel reads this plane, and this machine charges a
      * millisecond a character to write it. Keep the bookkeeping (the row
      * counter is what a later fbcon handoff reads) and skip the stores. */
-    if (c == '\n' || vga_col >= VGA_WIDTH) {
+    if (c == '\n' || vga_col >= scr_cols()) {
       vga_col = 0;
       vga_row++;
     } else if (c != '\r') {
       vga_col++;
     }
-    if (vga_row >= VGA_HEIGHT) {
-      vga_row = VGA_HEIGHT - 1;
+    if (vga_row >= scr_rows()) {
+      vga_row = scr_rows() - 1;
     }
     return;
   }
@@ -143,23 +159,28 @@ void vga_putc(char c) {
   } else if (c == '\r') {
     vga_col = 0;
   } else {
-    VGA_MEM[vga_row * VGA_WIDTH + vga_col] = vga_entry(c, vga_attr);
+    scr_put((UINT32)vga_col, (UINT32)vga_row, (UINT8)c, vga_attr);
     vga_col++;
-    if (vga_col >= VGA_WIDTH) {
+    if (vga_col >= scr_cols()) {
       vga_col = 0;
       vga_row++;
       g_vga_cursor_due = 1;
     }
   }
-  if (vga_row >= VGA_HEIGHT) {
-    vga_scroll();
+  if (vga_row >= scr_rows()) {
+    scr_scroll();
     g_vga_cursor_due = 1;
+  }
+  if (g_gop_active) {
+    g_cx = (UINT32)vga_col;
+    g_cy = (UINT32)vga_row;
+    gop_cursor();
   }
   /* B-19: once a line, not once a character. */
   if (g_vga_cursor_due != 0) {
     g_vga_cursor_due = 0;
     if (g_vga_cursor_off == 0) {
-      vga_update_cursor();
+      scr_cursor();
     }
   }
 }
@@ -187,21 +208,181 @@ static int g_vga_log_off;
 
 int vga_text_active(void) { return g_vga_text_active; }
 
+
+/* ---- GOP framebuffer text backend (no graphics stack) ---------------- */
+/* When the firmware only offers a linear GOP framebuffer (QEMU QXL /
+ * virtio-gpu, UEFI-only hardware), render the same 8x16 character cells
+ * directly into it instead of relying on legacy VGA text mode. */
+static UINT8  *g_gop_fb;
+static UINT8   g_gop_chars[128u * 64u];
+static UINT8   g_gop_attrs[128u * 64u];
+static UINT32  g_cur_cx;
+static UINT32  g_cur_cy;
+static UINT32  g_prev_cx = 0xFFFFFFFFu;
+static UINT32  g_prev_cy = 0xFFFFFFFFu;
+
+/* 16-colour palette for the VGA text attributes (0xRRGGBB). */
+static const UINT32 g_rgb[16] = {
+  0x000000u, 0x0000AAu, 0x00AA00u, 0x00AAAAu,
+  0xAA0000u, 0xAA00AAu, 0xAA5500u, 0xAAAAAAu,
+  0x555555u, 0x5555FFu, 0x55FF55u, 0x55FFFFu,
+  0xFF5555u, 0xFF55FFu, 0xFFFF55u, 0xFFFFFFu
+};
+
+static void gop_put_pixel(UINT32 x, UINT32 y, UINT32 rgb) {
+  UINT32 *p;
+  if (g_gop_fb == 0 || x >= g_gop_w || y >= g_gop_h) {
+    return;
+  }
+  p = (UINT32 *)(g_gop_fb + (UINT64)(y * g_gop_pitch + x) * 4u);
+  if (g_gop_fmt == PixelRedGreenBlueReserved8BitPerColor) {
+    *p = ((rgb & 0xFFu) << 16) | (rgb & 0x00FF00u) | ((rgb >> 16) & 0xFFu);
+  } else {
+    *p = rgb;
+  }
+}
+
+static void gop_draw_cell(UINT32 col, UINT32 row, UINT8 ch, UINT8 attr) {
+  UINT32 fg = g_rgb[attr & 0x0Fu];
+  UINT32 x0 = col * 8u;
+  UINT32 y0 = row * 16u;
+  UINT32 r;
+
+  if (col >= g_gop_cols || row >= g_gop_rows) {
+    return;
+  }
+  g_gop_chars[row * 128u + col] = ch;
+  g_gop_attrs[row * 128u + col] = attr;
+  for (r = 0u; r < 16u; r++) {
+    UINT8 bits = k_vga_font[(UINT32)ch * 16u + r];
+    UINT32 c;
+    for (c = 0u; c < 8u; c++) {
+      gop_put_pixel(x0 + c, y0 + r, (bits & (0x80u >> c)) ? fg : 0u);
+    }
+  }
+}
+
+static void gop_clear(void) {
+  UINT32 r, c;
+  for (r = 0u; r < g_gop_rows; r++) {
+    for (c = 0u; c < g_gop_cols; c++) {
+      gop_draw_cell(c, r, ' ', g_attr);
+    }
+  }
+  g_prev_cx = 0xFFFFFFFFu;
+  g_prev_cy = 0xFFFFFFFFu;
+}
+
+static void gop_scroll(void) {
+  UINT32 r, c;
+  for (r = 0u; r + 1u < g_gop_rows; r++) {
+    for (c = 0u; c < g_gop_cols; c++) {
+      gop_draw_cell(c, r, g_gop_chars[(r + 1u) * 128u + c],
+                    g_gop_attrs[(r + 1u) * 128u + c]);
+    }
+  }
+  for (c = 0u; c < g_gop_cols; c++) {
+    gop_draw_cell(c, g_gop_rows - 1u, ' ', g_attr);
+  }
+}
+
+static void gop_cursor(void) {
+  UINT32 col = (g_cx < g_gop_cols) ? g_cx : (g_gop_cols - 1u);
+  UINT32 row = (g_cy < g_gop_rows) ? g_cy : (g_gop_rows - 1u);
+  UINT32 r, c;
+  if (g_prev_cx != 0xFFFFFFFFu && g_prev_cy != 0xFFFFFFFFu) {
+    gop_draw_cell(g_prev_cx, g_prev_cy,
+                  g_gop_chars[g_prev_cy * 128u + g_prev_cx],
+                  g_gop_attrs[g_prev_cy * 128u + g_prev_cx]);
+  }
+  /* Solid white block cursor. */
+  for (r = 0u; r < 16u; r++) {
+    for (c = 0u; c < 8u; c++) {
+      gop_put_pixel(col * 8u + c, row * 16u + r, 0xFFFFFFu);
+    }
+  }
+  g_prev_cx = col;
+  g_prev_cy = row;
+}
+
+/* Backend dispatch: cell writes, clear, scroll, cursor. */
+static void scr_put(UINT32 col, UINT32 row, UINT8 ch, UINT8 attr) {
+  if (g_gop_active) {
+    gop_draw_cell(col, row, ch, attr);
+  } else if (col < VGA_WIDTH && row < VGA_HEIGHT) {
+    VGA_MEM[row * VGA_WIDTH + col] = vga_entry((char)ch, attr);
+  }
+}
+
+static void scr_clear(void) {
+  if (g_gop_active) {
+    gop_clear();
+  } else {
+    vga_clear();
+  }
+}
+
+static void scr_scroll(void) {
+  if (g_gop_active) {
+    gop_scroll();
+  } else {
+    vga_scroll();
+  }
+}
+
+static void scr_cursor(void) {
+  if (g_gop_active) {
+    gop_cursor();
+  } else {
+    scr_cursor();
+  }
+}
+
+int vga_gop_active(void) { return g_gop_active; }
+static UINT32 scr_cols(void) { return g_gop_active ? g_gop_cols : VGA_WIDTH; }
+static UINT32 scr_rows(void) { return g_gop_active ? g_gop_rows : VGA_HEIGHT; }
+
+/* Try to bind the GOP framebuffer captured by the boot stage. Returns 1
+ * when the text console can render directly into it. */
+static int gop_bind(void) {
+  shared_mem_t *shm = shared_mem_get();
+  if (shm == 0 || shm->gop_active == 0u || shm->gop_fb_phys == 0ULL ||
+      shm->gop_fb_size == 0ULL || shm->gop_width < 64u ||
+      shm->gop_height < 16u) {
+    klog_emit(KLOG_WARN, "[CON] GOP framebuffer not captured by boot stage");
+    return 0;
+  }
+  /* mm_init() already mapped this range; ask it for the virtual address. */
+  g_gop_fb = (UINT8 *)mm_map_phys(shm->gop_fb_phys, shm->gop_fb_size, 0u);
+  if (g_gop_fb == 0) {
+    klog_emit(KLOG_WARN, "[CON] GOP framebuffer map failed");
+    return 0;
+  }
+  g_gop_w = shm->gop_width;
+  g_gop_h = shm->gop_height;
+  g_gop_pitch = shm->gop_pitch ? shm->gop_pitch : shm->gop_width;
+  g_gop_fmt = shm->gop_pixel_fmt;
+  g_gop_cols = (g_gop_w / 8u);
+  g_gop_rows = (g_gop_h / 16u);
+  if (g_gop_cols > 128u) g_gop_cols = 128u;
+  if (g_gop_rows > 64u) g_gop_rows = 64u;
+  g_gop_active = 1;
+  g_vga_text_active = 1;
+  return 1;
+}
+
 /* ANSI console state for vga_con_out(). */
 static int g_esc;        /* 0 none, 1 after ESC, 2 after ESC[ */
 static int g_esc_num;
 static int g_esc_param;
-static UINT8 g_attr = 0x0F; /* bright white on black */
 
 /* The 16-colour VGA text palette indices for SGR 30..37 / 90..97. */
 static const UINT8 sgr_fg[8] = { 0, 4, 2, 6, 1, 5, 3, 7 };
 
 static void vga_clear_line_from_cursor(void) {
-  UINTN i = vga_row * VGA_WIDTH + vga_col;
-  UINTN end = vga_row * VGA_WIDTH + VGA_WIDTH;
-  while (i < end) {
-    VGA_MEM[i] = vga_entry(' ', g_attr);
-    i++;
+  UINT32 c;
+  for (c = (UINT32)vga_col; c < scr_cols(); c++) {
+    scr_put(c, (UINT32)vga_row, ' ', g_attr);
   }
 }
 
@@ -211,43 +392,43 @@ static void vga_esc_end(int final) {
   case 'J':
     if (g_esc_param == 2 || g_esc_param == 3) {
       vga_clear();
-      vga_update_cursor();
+      scr_cursor();
     }
     break;
   case 'H':
   case 'f':
     vga_col = 0;
     vga_row = 0;
-    vga_update_cursor();
+    scr_cursor();
     break;
   case 'G':
     vga_col = (UINTN)(p - 1);
-    if (vga_col >= VGA_WIDTH) {
-      vga_col = VGA_WIDTH - 1;
+    if (vga_col >= scr_cols()) {
+      vga_col = scr_cols() - 1;
     }
-    vga_update_cursor();
+    scr_cursor();
     break;
   case 'C':
     vga_col += (UINTN)p;
-    if (vga_col >= VGA_WIDTH) {
-      vga_col = VGA_WIDTH - 1;
+    if (vga_col >= scr_cols()) {
+      vga_col = scr_cols() - 1;
     }
-    vga_update_cursor();
+    scr_cursor();
     break;
   case 'D':
     vga_col = (vga_col > (UINTN)p) ? vga_col - (UINTN)p : 0;
-    vga_update_cursor();
+    scr_cursor();
     break;
   case 'A':
     vga_row = (vga_row > (UINTN)p) ? vga_row - (UINTN)p : 0;
-    vga_update_cursor();
+    scr_cursor();
     break;
   case 'B':
     vga_row += (UINTN)p;
     if (vga_row >= VGA_HEIGHT) {
       vga_row = VGA_HEIGHT - 1;
     }
-    vga_update_cursor();
+    scr_cursor();
     break;
   case 'K':
     vga_clear_line_from_cursor();
@@ -317,35 +498,37 @@ void vga_con_out(const UINT8 *buf, UINT32 len) {
     if (b == '\n') {
       vga_col = 0;
       vga_row++;
-      if (vga_row >= VGA_HEIGHT) {
-        vga_scroll();
+      if (vga_row >= scr_rows()) {
+        scr_scroll();
       }
     } else if (b == '\r') {
       vga_col = 0;
     } else if (b == '\b' || b == 0x7Fu) {
       if (vga_col > 0) {
         vga_col--;
-        VGA_MEM[vga_row * VGA_WIDTH + vga_col] = vga_entry(' ', g_attr);
+        scr_put((UINT32)vga_col, (UINT32)vga_row, ' ', g_attr);
       }
     } else if (b == '\t') {
       UINTN to = (vga_col / 8u + 1u) * 8u;
-      while (vga_col < to && vga_col < VGA_WIDTH) {
-        VGA_MEM[vga_row * VGA_WIDTH + vga_col] = vga_entry(' ', g_attr);
+      while (vga_col < to && vga_col < scr_cols()) {
+        scr_put((UINT32)vga_col, (UINT32)vga_row, ' ', g_attr);
         vga_col++;
       }
     } else if (b >= 0x20u) {
-      if (vga_col >= VGA_WIDTH) {
+      if (vga_col >= scr_cols()) {
         vga_col = 0;
         vga_row++;
-        if (vga_row >= VGA_HEIGHT) {
-          vga_scroll();
+        if (vga_row >= scr_rows()) {
+          scr_scroll();
         }
       }
-      VGA_MEM[vga_row * VGA_WIDTH + vga_col] = vga_entry((char)b, g_attr);
+      scr_put((UINT32)vga_col, (UINT32)vga_row, b, g_attr);
       vga_col++;
     }
   }
-  vga_update_cursor();
+  g_cx = (UINT32)vga_col;
+  g_cy = (UINT32)vga_row;
+  scr_cursor();
 }
 
 /* ---- PS/2 keyboard for the text console (polled, set 1) ---------- */
@@ -541,6 +724,21 @@ int vga_text_mode(void) {
   UINT32 i;
   UINT8  rb;
 
+  /* Prefer the UEFI GOP framebuffer text backend: it works on QEMU
+   * QXL / virtio-gpu and on UEFI-only hardware where legacy VGA text
+   * mode does not exist. */
+  if (gop_bind() != 0) {
+    vga_col = 0;
+    vga_row = 0;
+    g_attr = 0x0F;
+    g_vga_log_off = 0;
+    scr_clear();
+    g_cx = 0;
+    g_cy = 0;
+    scr_cursor();
+    return 1;
+  }
+
   /* QEMU stdvga / Bochs VBE: OVMF leaves the adapter in a VBE graphics
    * mode, and while VBE is enabled the legacy mode-3 register writes have
    * no effect on the scanout. Disable VBE first (harmless no-op on cards
@@ -597,7 +795,7 @@ int vga_text_mode(void) {
     vga_clear();
     g_vga_cursor_off = 0;
     g_vga_text_off = 0;
-    vga_update_cursor();
+    scr_cursor();
   }
   return g_vga_text_active;
 }
@@ -611,8 +809,10 @@ void vga_text_takeover(void) {
   g_esc = 0;
   g_esc_num = 0;
   g_esc_param = 0;
-  vga_clear();
-  vga_update_cursor();
+  scr_clear();
+  g_cx = 0;
+  g_cy = 0;
+  scr_cursor();
 }
 
 int vga_log_off(void) { return g_vga_log_off; }
@@ -636,11 +836,12 @@ void vga_boot_status(const char *init, const char *load) {
   p = load;
   while (*p != '\0' && n + 1u < sizeof(line)) line[n++] = *p++;
   line[n] = '\0';
-  col = (n >= VGA_WIDTH) ? 0u : VGA_WIDTH - n;
+  col = (n >= scr_cols()) ? 0u : scr_cols() - n;
   for (UINTN i = 0u; i < n; i++) {
-    VGA_MEM[(VGA_HEIGHT - 1u) * VGA_WIDTH + col + i] =
-      vga_entry(line[i], 0x0Au); /* bright green status */
+    scr_put((UINT32)(col + i), scr_rows() - 1u, (UINT8)line[i],
+            0x0Au); /* bright green status */
   }
+  scr_cursor();
 }
 
 /* Feed a key event from the USB HID boot keyboard into the text console

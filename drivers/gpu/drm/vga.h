@@ -20,6 +20,7 @@ int  vga_text_mode(void);
 int  vga_text_active(void);
 void vga_text_takeover(void); /* clear screen, stop kernel log mirroring */
 int  vga_log_off(void);
+int  vga_gop_active(void);
 void vga_boot_status(const char *init, const char *load); /* bottom-right hint */
 void vga_con_out(const UINT8 *buf, UINT32 len);
 UINT32 vga_con_read(UINT8 *buf, UINT32 len);

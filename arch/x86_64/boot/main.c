@@ -1151,6 +1151,30 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
    * boot_timeline() now also fill the shared log ring, and the kernel seeds
    * its own ring from it before printing its first line. */
   shared_mem_bootstage_init(CONFIG_NOVUS_A_CORE_DISABLE ? 0 : 1);
+#if CONFIG_NOVUS_SERVER
+  /* Pure-text server edition: capture the firmware's GOP framebuffer
+   * numbers before ExitBootServices. The kernel renders text directly
+   * into this linear framebuffer (no NovusDisplay / widget stack), so
+   * the console works on QEMU QXL/virtio-gpu and on UEFI-only hardware
+   * that has no legacy VGA text mode. */
+  {
+    EFI_GUID gop_guid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = NULL;
+    if (!EFI_ERROR(SystemTable->BootServices->LocateProtocol(
+                       &gop_guid, NULL, (VOID **)&gop)) &&
+        gop != NULL && gop->Mode != NULL && gop->Mode->Info != NULL &&
+        gop->Mode->FrameBufferBase != 0ULL) {
+      shared_mem_t *shm = shared_mem_get();
+      shm->gop_fb_phys = gop->Mode->FrameBufferBase;
+      shm->gop_fb_size = gop->Mode->FrameBufferSize;
+      shm->gop_width = gop->Mode->Info->HorizontalResolution;
+      shm->gop_height = gop->Mode->Info->VerticalResolution;
+      shm->gop_pitch = gop->Mode->Info->PixelsPerScanLine;
+      shm->gop_pixel_fmt = gop->Mode->Info->PixelFormat;
+      shm->gop_active = 1u;
+    }
+  }
+#endif
   boot_timeline("efi_main start");
 
 #if CONFIG_NOVUS_DISPLAY
