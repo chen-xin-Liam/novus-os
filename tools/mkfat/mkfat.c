@@ -614,7 +614,11 @@ static void write_bpb(void) {
     put_u16(bpb + 24, SECTORS_PER_TRACK); /* geometry filler */
     put_u16(bpb + 26, HEADS);
     put_u32(bpb + 28, 0);      /* hidden sectors */
-    put_u32(bpb + 32, 0);      /* total sectors 32: must be 0 when ts16 != 0 */
+    /* FAT16 volumes of exactly 65536 sectors (32 MiB) do not fit in the
+     * 16-bit count; per the FAT spec BPB_TotalSectors16 is then zero and
+     * BPB_TotalSectors32 carries the real count. Leaving it zero made the
+     * 32 MiB installer template unreadable to OVMF and mtools. */
+    put_u32(bpb + 32, total_sectors < 0x10000u ? 0u : (uint32_t)total_sectors);
     bpb[36] = 0x80u; /* drive number */
     bpb[37] = 0x00u; /* reserved */
     bpb[38] = 0x29u; /* boot signature */
