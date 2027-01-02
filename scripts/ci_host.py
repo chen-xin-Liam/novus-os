@@ -518,6 +518,9 @@ OPTIONAL_SHELL = (
     # Multi-monitor topology state: mode lists, clone/extend canvas, relative
     # and free layout, overlap rejection, primary switching.
     "multimon-selftest.sh",
+    # Batch rename rule engine: sequence templates, literal find/replace,
+    # regex captures/classes/quantifiers/UTF-8 and conflict resolution.
+    "batchrename-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",

@@ -65,6 +65,7 @@ pub mod listview;
 pub mod explorer;
 pub mod clip;
 pub mod fsmsg;
+pub mod batchrename;
 
 #[cfg(target_os = "none")]
 use core::panic::PanicInfo;
