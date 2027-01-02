@@ -616,6 +616,13 @@ static ng_widget_t *g_menu_shell_win; /* shell demo window, not a WM one */
 static ng_widget_t *g_clock_label;
 static ng_widget_t *g_date_label;
 static ng_widget_t *g_run_dot[7];
+/* Shortcut tiles owned by the shell scene, so a right click on an icon opens
+ * that application's own menu instead of a generic desktop list. */
+static ng_widget_t *g_desktop_tiles[7];
+static UINT32       g_desktop_n;
+static ng_widget_t *g_start_tiles[6];
+static UINT32       g_start_tile_app[6];
+static UINT32       g_start_tile_n;
 static UINT32       g_theme_seen;
 static UINT32       g_lang_seen;
 static UINT32       g_dock_seen;
@@ -1523,7 +1530,19 @@ enum {
   CM_WIN_MIN,
   CM_WIN_MAX,
   CM_WIN_CLOSE,
-  CM_WIN_CLOSE_SHELL
+  CM_WIN_CLOSE_SHELL,
+  CM_WALL_NEXT,
+  CM_DISKMGR,
+  CM_PERFMON,
+  CM_RESMON,
+  CM_DISPLAY,
+  CM_CONTROL,
+  CM_DXDIAG,
+  CM_DEMO,
+  CM_WIDGETS,
+  CM_CLOCK,
+  CM_CALENDAR,
+  CM_CMD
 };
 
 static void on_menu_select(ng_ctx_t *c, ng_widget_t *w, INT32 value) {
@@ -1567,6 +1586,22 @@ static void on_menu_select(ng_ctx_t *c, ng_widget_t *w, INT32 value) {
       ng_show(g_menu_shell_win, 0);
     }
     break;
+  case CM_WALL_NEXT:
+    nwm_wallpaper_set((nwm_wallpaper_get() + 1u) %
+                      (UINT32)ND_WALLPAPER_COUNT);
+    set_status("壁纸已切换");
+    break;
+  case CM_DISKMGR: launch("diskmgmt"); break;
+  case CM_PERFMON: launch("perfmon"); break;
+  case CM_RESMON: launch("resmon"); break;
+  case CM_DISPLAY: launch("display"); break;
+  case CM_CONTROL: launch("control"); break;
+  case CM_DXDIAG: launch("dxdiag"); break;
+  case CM_DEMO: on_open_demo(0, 0); break;
+  case CM_WIDGETS: on_open_widgets(0, 0); break;
+  case CM_CLOCK: launch("clock"); break;
+  case CM_CALENDAR: launch("calendar"); break;
+  case CM_CMD: launch("cmd"); break;
   default: break;
   }
 }
@@ -1604,23 +1639,47 @@ static ng_widget_t *shell_window_at(INT32 x, INT32 y) {
   return 0;
 }
 
+static int tile_at(ng_widget_t *const *tiles, const UINT32 *apps, UINT32 n,
+                   INT32 x, INT32 y) {
+  UINT32 i;
+
+  for (i = 0; i < n; i++) {
+    ng_widget_t *w = tiles[i];
+
+    if (w != 0 && (w->flags & NG_WF_VISIBLE) != 0u &&
+        nd_rect_contains(w->abs, x, y)) {
+      return (int)(apps != 0 ? apps[i] : i);
+    }
+  }
+  return -1;
+}
+
 static void on_menu_context(ng_ctx_t *c, ng_widget_t *w) {
-  static const char *desktop_text[] = {"刷新桌面", "文件管理器", "任务管理器",
-                                       "终端", "设置", "关于本系统"};
-  static const INT32 desktop_ids[] = {CM_REFRESH, CM_FILES, CM_TASKS,
-                                      CM_TERMINAL, CM_SETTINGS, CM_ABOUT};
-  static const UINT8 desktop_flags[] = {0, 0, 0, 0, 0, 0};
-  static const char *start_text[] = {"设置", "终端", "设备管理器", "",
-                                     "关闭开始菜单"};
-  static const INT32 start_ids[] = {CM_SETTINGS, CM_TERMINAL, CM_DEVMGR, 0,
-                                    CM_CLOSE_MENU};
-  static const UINT8 start_flags[] = {0, 0, 0, NG_MENU_SEPARATOR, 0};
+  static const char *desktop_text[] = {
+      "刷新桌面", "",
+      "下一张壁纸", "浅色", "深色", "跟随时间", "",
+      "文件管理器", "终端", "任务管理器", "设置", "设备管理器", "网络管理",
+      "浏览器", "",
+      "开始菜单", "快速设置", "关于本系统"};
+  static const INT32 desktop_ids[] = {
+      CM_REFRESH, 0,
+      CM_WALL_NEXT, CM_LIGHT, CM_DARK, CM_AUTO, 0,
+      CM_FILES, CM_TERMINAL, CM_TASKS, CM_SETTINGS, CM_DEVMGR, CM_NET,
+      CM_BROWSER, 0,
+      CM_START, CM_QUICK, CM_ABOUT};
+  static const UINT8 desktop_flags[] = {0, NG_MENU_SEPARATOR, 0, 0, 0, 0,
+      NG_MENU_SEPARATOR, 0, 0, 0, 0, 0, 0, 0, NG_MENU_SEPARATOR, 0, 0, 0};
+  static const char *start_text[] = {"文件管理器", "终端", "设备管理器", "设置",
+                                     "", "关闭开始菜单"};
+  static const INT32 start_ids[] = {CM_FILES, CM_TERMINAL, CM_DEVMGR,
+                                    CM_SETTINGS, 0, CM_CLOSE_MENU};
+  static const UINT8 start_flags[] = {0, 0, 0, 0, NG_MENU_SEPARATOR, 0};
   static const char *quick_text[] = {"浅色", "深色", "跟随时间", "",
-                                     "重启", "关机"};
+                                     "下一张壁纸", "", "重启", "关机"};
   static const INT32 quick_ids[] = {CM_LIGHT, CM_DARK, CM_AUTO, 0,
-                                    CM_REBOOT, CM_SHUTDOWN};
+                                    CM_WALL_NEXT, 0, CM_REBOOT, CM_SHUTDOWN};
   static const UINT8 quick_flags[] = {0, 0, 0, NG_MENU_SEPARATOR, 0,
-                                      NG_MENU_DANGER};
+                                      NG_MENU_SEPARATOR, 0, NG_MENU_DANGER};
   static const char *task_text[] = {"任务管理器", "设置", "浏览器", "刷新桌面"};
   static const INT32 task_ids[] = {CM_TASKS, CM_SETTINGS, CM_BROWSER, CM_REFRESH};
   static const UINT8 task_flags[] = {0, 0, 0, 0};
@@ -1630,35 +1689,98 @@ static void on_menu_context(ng_ctx_t *c, ng_widget_t *w) {
   static const char *shell_win_text[] = {"关闭窗口"};
   static const INT32 shell_win_ids[] = {CM_WIN_CLOSE_SHELL};
   static const UINT8 shell_win_flags[] = {NG_MENU_DANGER};
+  static const char *files_text[] = {"打开文件管理器", "打开磁盘管理", "",
+                                     "在终端中打开"};
+  static const INT32 files_ids[] = {CM_FILES, CM_DISKMGR, 0, CM_TERMINAL};
+  static const UINT8 files_flags[] = {0, 0, NG_MENU_SEPARATOR, 0};
+  static const char *tasks_text[] = {"打开任务管理器", "打开性能监视器",
+                                     "打开资源监视器"};
+  static const INT32 tasks_ids[] = {CM_TASKS, CM_PERFMON, CM_RESMON};
+  static const UINT8 tasks_flags[] = {0, 0, 0};
+  static const char *settings_text[] = {"打开设置", "打开显示设置",
+                                        "打开控制面板"};
+  static const INT32 settings_ids[] = {CM_SETTINGS, CM_DISPLAY, CM_CONTROL};
+  static const UINT8 settings_flags[] = {0, 0, 0};
+  static const char *net_text[] = {"打开网络管理", "快速设置", "打开设备管理器"};
+  static const INT32 net_ids[] = {CM_NET, CM_QUICK, CM_DEVMGR};
+  static const UINT8 net_flags[] = {0, 0, 0};
+  static const char *term_text[] = {"打开终端", "打开命令提示符", "打开文件管理器"};
+  static const INT32 term_ids[] = {CM_TERMINAL, CM_CMD, CM_FILES};
+  static const UINT8 term_flags[] = {0, 0, 0};
+  static const char *dev_text[] = {"打开设备管理器", "打开 DX 诊断",
+                                   "打开性能监视器"};
+  static const INT32 dev_ids[] = {CM_DEVMGR, CM_DXDIAG, CM_PERFMON};
+  static const UINT8 dev_flags[] = {0, 0, 0};
+  static const char *browser_text[] = {"打开浏览器", "打开网络管理", "打开设置"};
+  static const INT32 browser_ids[] = {CM_BROWSER, CM_NET, CM_SETTINGS};
+  static const UINT8 browser_flags[] = {0, 0, 0};
+  static const char *widgets_text[] = {"打开控件演示", "打开控件与列表", "",
+                                       "关于本系统"};
+  static const INT32 widgets_ids[] = {CM_DEMO, CM_WIDGETS, 0, CM_ABOUT};
+  static const UINT8 widgets_flags[] = {0, 0, NG_MENU_SEPARATOR, 0};
+  static const char *install_text[] = {"启动安装程序", "", "关于本系统"};
+  static const INT32 install_ids[] = {CM_SETUP, 0, CM_ABOUT};
+  static const UINT8 install_flags[] = {0, NG_MENU_SEPARATOR, 0};
+  static const char *start_btn_text[] = {"开始菜单", "", "终端", "文件管理器",
+                                         "关于本系统"};
+  static const INT32 start_btn_ids[] = {CM_START, 0, CM_TERMINAL, CM_FILES,
+                                        CM_ABOUT};
+  static const UINT8 start_btn_flags[] = {0, NG_MENU_SEPARATOR, 0, 0, 0};
+  static const char *search_btn_text[] = {"搜索（打开开始菜单）", "终端",
+                                          "文件管理器"};
+  static const INT32 search_btn_ids[] = {CM_START, CM_TERMINAL, CM_FILES};
+  static const UINT8 search_btn_flags[] = {0, 0, 0};
+  static const char *tray_net_text[] = {"快速设置", "打开网络管理", "刷新桌面"};
+  static const INT32 tray_net_ids[] = {CM_QUICK, CM_NET, CM_REFRESH};
+  static const UINT8 tray_net_flags[] = {0, 0, 0};
+  static const char *tray_vol_text[] = {"快速设置", "切换音量档位", "刷新桌面"};
+  static const INT32 tray_vol_ids[] = {CM_QUICK, CM_VOLUME, CM_REFRESH};
+  static const UINT8 tray_vol_flags[] = {0, 0, 0};
+  static const char *tray_clock_text[] = {"快速设置", "打开时钟", "打开日历",
+                                          "关于本系统"};
+  static const INT32 tray_clock_ids[] = {CM_QUICK, CM_CLOCK, CM_CALENDAR,
+                                         CM_ABOUT};
+  static const UINT8 tray_clock_flags[] = {0, 0, 0, 0};
   const char *labels[NG_MENU_MAX];
   INT32 ids[NG_MENU_MAX];
   UINT8 flags[NG_MENU_MAX];
   const char **texts = desktop_text;
   const INT32 *values = desktop_ids;
   const UINT8 *bits = desktop_flags;
-  UINT32 count = 6u;
+  UINT32 count = 18u;
   nd_surface_t *s;
   INT32 W;
   INT32 H;
   INT32 tx;
   nd_dock_geom_t dg;
+  int app = -1;
+  int have = 0;
+  UINT32 i;
 
   if (w == 0 || c == 0) {
     return;
   }
-  if (g_start_menu != 0 &&
-      (g_start_menu->flags & NG_WF_VISIBLE) != 0u &&
-      nd_rect_contains(g_start_menu->abs, c->mouse_x, c->mouse_y)) {
-    texts = start_text; values = start_ids; bits = start_flags; count = 5u;
-  } else if (g_quick != 0 &&
-             (g_quick->flags & NG_WF_VISIBLE) != 0u &&
-             nd_rect_contains(g_quick->abs, c->mouse_x, c->mouse_y)) {
-    texts = quick_text; values = quick_ids; bits = quick_flags; count = 6u;
+  g_menu_shell_win = 0;
+  if (g_quick != 0 &&
+      (g_quick->flags & NG_WF_VISIBLE) != 0u &&
+      nd_rect_contains(g_quick->abs, c->mouse_x, c->mouse_y)) {
+    texts = quick_text; values = quick_ids; bits = quick_flags; count = 8u;
+    have = 1;
+  } else if (g_start_menu != 0 &&
+             (g_start_menu->flags & NG_WF_VISIBLE) != 0u &&
+             nd_rect_contains(g_start_menu->abs, c->mouse_x, c->mouse_y)) {
+    app = tile_at(g_start_tiles, g_start_tile_app, g_start_tile_n,
+                  c->mouse_x, c->mouse_y);
+    if (app < 0) {
+      texts = start_text; values = start_ids; bits = start_flags; count = 6u;
+      have = 1;
+    }
   } else if ((g_menu_shell_win = shell_window_at(c->mouse_x,
                                                  c->mouse_y)) != 0) {
     ng_raise(g_menu_shell_win);
     texts = shell_win_text; values = shell_win_ids;
     bits = shell_win_flags; count = 1u;
+    have = 1;
   } else {
     s = nd_screen();
     if (s == 0) {
@@ -1668,20 +1790,75 @@ static void on_menu_context(ng_ctx_t *c, ng_widget_t *w) {
     H = s->h;
     dock_geom(&dg, W, H);
     tx = dg.x;
-    if (c->mouse_y >= dg.y) {
-      if (c->mouse_x <= tx + ng_ui_px(100)) {
-        texts = task_text; values = task_ids; bits = task_flags; count = 4u;
-      } else if (c->mouse_x >= tx + dg.app_x &&
-                 c->mouse_x <= tx + dg.app_x + 7 * dg.step) {
-        texts = task_text; values = task_ids; bits = task_flags; count = 4u;
-      } else if (c->mouse_x >= tx + dg.tray_x) {
-        texts = tray_text; values = tray_ids; bits = tray_flags; count = 4u;
+    app = tile_at(g_desktop_tiles, 0, g_desktop_n, c->mouse_x, c->mouse_y);
+    if (app == 6) {
+      app = 8; /* desktop tile 7 is the installer, not the browser slot */
+    }
+    if (app < 0 && c->mouse_y >= dg.y) {
+      INT32 lx = c->mouse_x - tx;
+
+      if (lx >= dg.app_x && lx < dg.app_x + 7 * dg.step) {
+        INT32 k = (lx - dg.app_x) / dg.step;
+
+        app = k < 0 ? 0 : (k > 6 ? 6 : k);
+      } else if (lx >= dg.start_x && lx < dg.start_x + dg.icon) {
+        app = 9;
+      } else if (lx >= dg.search_x && lx < dg.search_x + dg.icon) {
+        app = 10;
+      } else if (lx >= dg.tray_x) {
+        if (lx >= dg.tray_icon_x && lx < dg.tray_icon_x + dg.tray_icon) {
+          app = 11;
+        } else if (lx >= dg.tray_icon_x + ng_ui_px(40) &&
+                   lx < dg.tray_icon_x + ng_ui_px(40) + dg.tray_icon) {
+          app = 12;
+        } else if (lx >= dg.clock_x) {
+          app = 13;
+        } else {
+          texts = tray_text; values = tray_ids; bits = tray_flags;
+          count = 4u; have = 1;
+        }
       } else {
-        texts = task_text; values = task_ids; bits = task_flags; count = 4u;
+        texts = task_text; values = task_ids; bits = task_flags;
+        count = 4u; have = 1;
       }
     }
   }
+  if (app >= 0) {
+    have = 1;
+    switch (app) {
+    case 0: texts = files_text; values = files_ids; bits = files_flags; count = 4u; break;
+    case 1: texts = tasks_text; values = tasks_ids; bits = tasks_flags; count = 3u; break;
+    case 2: texts = settings_text; values = settings_ids; bits = settings_flags; count = 3u; break;
+    case 3: texts = net_text; values = net_ids; bits = net_flags; count = 3u; break;
+    case 4: texts = term_text; values = term_ids; bits = term_flags; count = 3u; break;
+    case 5: texts = dev_text; values = dev_ids; bits = dev_flags; count = 3u; break;
+    case 6: texts = browser_text; values = browser_ids; bits = browser_flags; count = 3u; break;
+    case 7: texts = widgets_text; values = widgets_ids; bits = widgets_flags; count = 4u; break;
+    case 8: texts = install_text; values = install_ids; bits = install_flags; count = 3u; break;
+    case 9: texts = start_btn_text; values = start_btn_ids; bits = start_btn_flags; count = 5u; break;
+    case 10: texts = search_btn_text; values = search_btn_ids; bits = search_btn_flags; count = 3u; break;
+    case 11: texts = tray_net_text; values = tray_net_ids; bits = tray_net_flags; count = 3u; break;
+    case 12: texts = tray_vol_text; values = tray_vol_ids; bits = tray_vol_flags; count = 3u; break;
+    case 13: texts = tray_clock_text; values = tray_clock_ids; bits = tray_clock_flags; count = 4u; break;
+    default: break;
+    }
+  }
+  if (!have) {
+    texts = desktop_text; values = desktop_ids; bits = desktop_flags;
+    count = 18u;
+  }
   menu_entries(labels, ids, flags, texts, values, bits, count);
+  {
+    UINT32 mode = nwm_theme_mode();
+
+    for (i = 0; i < count; i++) {
+      if ((ids[i] == CM_LIGHT && mode == ND_THEME_LIGHT) ||
+          (ids[i] == CM_DARK && mode == ND_THEME_DARK) ||
+          (ids[i] == CM_AUTO && mode == ND_THEME_AUTO)) {
+        flags[i] = (UINT8)(flags[i] | NG_MENU_CHECKED);
+      }
+    }
+  }
   ng_menu_items(w, labels, ids, flags, count);
   {
     nd_surface_t *screen = nd_screen();
@@ -1781,6 +1958,10 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
    * query is re-applied to the new widgets on the next idle. */
   g_dock_n = 0;
   memset(g_dock, 0, sizeof(g_dock));
+  g_desktop_n = 0;
+  memset(g_desktop_tiles, 0, sizeof(g_desktop_tiles));
+  g_start_tile_n = 0;
+  memset(g_start_tiles, 0, sizeof(g_start_tiles));
   g_menu_entry_n = 0;
   memset(g_menu_entries, 0, sizeof(g_menu_entries));
   g_menu_query_seen[0] = '\0';
@@ -1910,6 +2091,7 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
       ng_widget_t *tile = ng_create(ctx->root, NG_BUTTON, ix,
                                     iy + i * pitch, iw, ih);
 
+      g_desktop_tiles[i] = tile;
       ng_button_icon(tile, names[i], kinds[i], acts[i]);
       /* The desktop tiles are the first thing you see: use the real
        * multi-colour artwork, with the vector glyph as the fallback. */
@@ -1921,6 +2103,7 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
        * under itself instead (same rule the brand card already uses). */
       ng_set_paper_ink(tile, 1);
     }
+    g_desktop_n = n;
   }
 
   /* Start menu: a floating card above the taskbar, hidden until asked. */
@@ -1943,27 +2126,33 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
                        "文件管理器", NG_ICON_FILES, on_launch_files);
     ng_button_icon_image(b, nd_icon_get("files", 28));
     menu_entry_add(b, "文件管理器", "files");
+    g_start_tiles[g_start_tile_n] = b; g_start_tile_app[g_start_tile_n++] = 0u;
     b = ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 168, 92, 136, 100),
                        "任务管理器", NG_ICON_TASKS, on_launch_tasks);
     ng_button_icon_image(b, nd_icon_get("tasks", 28));
     menu_entry_add(b, "任务管理器", "task manager");
+    g_start_tiles[g_start_tile_n] = b; g_start_tile_app[g_start_tile_n++] = 1u;
     b = ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 316, 92, 136, 100),
                        "设置", NG_ICON_SETTINGS, on_launch_settings);
     ng_button_icon_image(b, nd_icon_get("settings", 28));
     menu_entry_add(b, "设置", "settings");
+    g_start_tiles[g_start_tile_n] = b; g_start_tile_app[g_start_tile_n++] = 2u;
     b = ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 20, 202, 136, 100),
                        "网络", NG_ICON_NET, on_launch_net);
     ng_button_icon_image(b, nd_icon_get("net", 28));
     menu_entry_add(b, "网络", "network");
+    g_start_tiles[g_start_tile_n] = b; g_start_tile_app[g_start_tile_n++] = 3u;
     b = ng_button_icon(
         ng_create(g_start_menu, NG_BUTTON, 168, 202, 136, 100),
         "控件演示", NG_ICON_AUTO, on_open_demo);
     menu_entry_add(b, "控件演示", "widgets");
+    g_start_tiles[g_start_tile_n] = b; g_start_tile_app[g_start_tile_n++] = 7u;
     if (install_available()) {
       b = ng_button_icon(ng_create(g_start_menu, NG_BUTTON, 316, 202, 136, 100),
                          "安装系统", NG_ICON_INSTALL, on_launch_install);
       ng_button_icon_image(b, nd_icon_get("setup", 28));
       menu_entry_add(b, "安装系统", "install");
+      g_start_tiles[g_start_tile_n] = b; g_start_tile_app[g_start_tile_n++] = 8u;
     }
   }
 

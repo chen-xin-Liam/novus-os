@@ -4903,6 +4903,73 @@ fn erase_at(buf: &mut [u8], len: &mut usize, caret: usize) {
     remove_range(buf, len, caret, b);
 }
 
+fn browser_menu(menu: &mut ui::Menu, p: &Page, x: i32, y: i32) {
+    let back_flags = if p.hpos > 0 { 0 } else { ui::MENU_DISABLED };
+    let fwd_flags = if p.hpos + 1 < p.hcount { 0 } else { ui::MENU_DISABLED };
+    let last = p.nlines.saturating_sub(visible());
+    let top_flags = if p.scroll > 0 { 0 } else { ui::MENU_DISABLED };
+    let bottom_flags = if p.scroll < last { 0 } else { ui::MENU_DISABLED };
+    menu.set(&[
+        ui::MenuItem::with_hint(ui::l("后退", "Back"), "←", 1, back_flags),
+        ui::MenuItem::with_hint(ui::l("前进", "Forward"), "→", 2, fwd_flags),
+        ui::MenuItem::new("", 0, ui::MENU_SEPARATOR),
+        ui::MenuItem::with_hint(ui::l("刷新", "Reload"), "F5", 3, 0),
+        ui::MenuItem::new(ui::l("主页", "Home"), 4, 0),
+        ui::MenuItem::with_hint(ui::l("帮助", "Help"), "F1", 5, 0),
+        ui::MenuItem::new("", 0, ui::MENU_SEPARATOR),
+        ui::MenuItem::with_hint(ui::l("页首", "Top"), "Home", 6, top_flags),
+        ui::MenuItem::with_hint(ui::l("页尾", "Bottom"), "End", 7, bottom_flags),
+        ui::MenuItem::new(ui::l("编辑地址栏", "Edit address bar"), 8, 0),
+        ui::MenuItem::new(ui::l("还原当前地址", "Restore address"), 9, 0),
+    ]);
+    menu.open(x, y, ui::cw(), ui::ch());
+}
+
+fn browser_menu_action(win: &mut wm::Win, p: &mut Page, action: u16) {
+    match action {
+        1 => {
+            if p.hpos > 0 {
+                let prev = p.hpos - 1;
+                go_entry(win, p, prev);
+            }
+        }
+        2 => {
+            if p.hpos + 1 < p.hcount {
+                let next = p.hpos + 1;
+                go_entry(win, p, next);
+            }
+        }
+        3 => load(win, p),
+        4 => {
+            p.focused = false;
+            p.sel = false;
+            set_nav_url(p, b"about:novus");
+            remember(p);
+            load(win, p);
+        }
+        5 => {
+            p.focused = false;
+            p.sel = false;
+            set_nav_url(p, b"about:help");
+            remember(p);
+            load(win, p);
+        }
+        6 => p.scroll = 0,
+        7 => p.scroll = p.nlines.saturating_sub(visible()),
+        8 => {
+            p.focused = true;
+            p.sel = p.url_len > 0;
+            p.caret = p.url_len;
+        }
+        9 => {
+            p.focused = false;
+            p.sel = false;
+            restore_addr(p);
+        }
+        _ => {}
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     sys::write(b"[APP] browser up\n");
@@ -4938,6 +5005,7 @@ pub extern "C" fn _start() -> ! {
         hcount: 0,
         hpos: 0,
     };
+    let mut menu = ui::Menu::new();
     /* Start on the built-in page: the first frame then proves the whole
      * strip/wrap/paint path before any network is involved. */
     p.url_len = copy_str(&mut p.url, "about:novus");
@@ -4985,6 +5053,35 @@ pub extern "C" fn _start() -> ! {
                 wm::Ev::Close => {
                     let _ = win.destroy();
                     sys::exit(0);
+                }
+                wm::Ev::Mouse(m) if menu.is_open() && m.kind == wm::MOUSE_MOVE => {
+                    menu.motion(m.x, m.y);
+                    repaint = 2;
+                }
+                wm::Ev::Mouse(m) if menu.is_open() && m.kind == wm::MOUSE_WHEEL => {
+                    menu.close();
+                    repaint = 2;
+                }
+                wm::Ev::Mouse(m)
+                    if menu.is_open()
+                        && m.kind == wm::MOUSE_DOWN
+                        && m.button == wm::BUTTON_LEFT =>
+                {
+                    if let Some(a) = menu.click(m.x, m.y) {
+                        browser_menu_action(&mut win, &mut p, a);
+                    }
+                    menu.close();
+                    repaint = 2;
+                }
+                wm::Ev::Mouse(m)
+                    if m.kind == wm::MOUSE_DOWN && m.button == wm::BUTTON_RIGHT =>
+                {
+                    browser_menu(&mut menu, &p, m.x, m.y);
+                    repaint = 2;
+                }
+                wm::Ev::Key(k, _) if k == KEY_ESC && menu.is_open() => {
+                    menu.close();
+                    repaint = 2;
                 }
                 wm::Ev::Mouse(m) if m.kind == wm::MOUSE_WHEEL => {
                     /* The wheel scrolls the page, three lines a notch, and
@@ -5328,6 +5425,7 @@ pub extern "C" fn _start() -> ! {
                    has to be rewrapped or a window that grew keeps its old
                    break points and its old scroll range. */
                 wm::Ev::Resize(w, h) => {
+                    menu.close();
                     if ui::adopt_client_size(w as i16, h as i16) {
                         if p.nlines > 0 {
                             let tl = unsafe { *core::ptr::addr_of!(PAGE_TLEN) };
@@ -5349,13 +5447,22 @@ pub extern "C" fn _start() -> ! {
         let (used_s, used_t) = win.list_used();
         let room = used_s + 10 <= wm::MAX_SHAPES && used_t + 6 <= wm::MAX_TEXTS;
 
+        if menu.is_open() {
+            repaint = 2;
+        }
         if repaint == 2 || (repaint == 1 && !room) {
             draw(&mut win, &p);
+            if menu.is_open() {
+                menu.draw(&mut win);
+            }
         } else if repaint == 1 {
             patch_addr(&mut win, &p);
         }
         if sys_port != 0 && ui::poll(sys_port) {
             draw(&mut win, &p);
+            if menu.is_open() {
+                menu.draw(&mut win);
+            }
         }
         /* No sleep here: the loop parks on the inbox at the top, so an idle
          * browser costs nothing and the next key wakes it directly. The wait

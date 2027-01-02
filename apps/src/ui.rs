@@ -682,14 +682,17 @@ pub const ROW_H: i16 = 22;
 // Context menu
 // ---------------------------------------------------------------------------
 
-/// Fixed capacity of a context menu. Applications never allocate; eight
-/// entries are enough for every built-in action set.
-pub const MENU_MAX: usize = 8;
+/// Fixed capacity of a context menu. Applications never allocate; sixteen
+/// entries leave room for richer app-specific action sets, separators and
+/// checked state without heap allocation.
+pub const MENU_MAX: usize = 16;
 pub const MENU_DISABLED: u8 = 1;
 pub const MENU_DANGER: u8 = 2;
 pub const MENU_SEPARATOR: u8 = 4;
+pub const MENU_CHECKED: u8 = 8;
 
 const MENU_LABEL_MAX: usize = 48;
+const MENU_HINT_MAX: usize = 20;
 const MENU_ITEM_H: i16 = 26;
 const MENU_SEP_H: i16 = 9;
 
@@ -697,6 +700,8 @@ const MENU_SEP_H: i16 = 9;
 pub struct MenuItem {
     label: [u8; MENU_LABEL_MAX],
     len: u8,
+    hint: [u8; MENU_HINT_MAX],
+    hint_len: u8,
     pub action: u16,
     pub flags: u8,
 }
@@ -714,6 +719,8 @@ impl MenuItem {
         let mut item = MenuItem {
             label: [0u8; MENU_LABEL_MAX],
             len: n as u8,
+            hint: [0u8; MENU_HINT_MAX],
+            hint_len: 0,
             action,
             flags,
         };
@@ -721,12 +728,38 @@ impl MenuItem {
         item
     }
 
+    /// Attach a right-aligned shortcut hint (for example "Ctrl+S").
+    pub fn with_hint(label: &str, hint: &str, action: u16, flags: u8) -> MenuItem {
+        let mut item = MenuItem::new(label, action, flags);
+        let bytes = hint.as_bytes();
+        let n = bytes.len().min(MENU_HINT_MAX - 1);
+        item.hint[..n].copy_from_slice(&bytes[..n]);
+        item.hint_len = n as u8;
+        item
+    }
+
     pub fn label(&self) -> &str {
         core::str::from_utf8(&self.label[..self.len as usize]).unwrap_or("")
     }
 
+    pub fn hint(&self) -> &str {
+        core::str::from_utf8(&self.hint[..self.hint_len as usize]).unwrap_or("")
+    }
+
     fn painted_width(&self) -> i16 {
-        self.label()[..].chars().fold(0i16, |acc, c| acc + char_adv(c))
+        let mut w = self.label()[..].chars().fold(0i16, |acc, c| acc + char_adv(c));
+        let hint = self.hint();
+        if !hint.is_empty() {
+            w += hint.chars().fold(0i16, |acc, c| acc + char_adv(c)) + 24;
+        }
+        if self.flags & MENU_CHECKED != 0 {
+            w += 12;
+        }
+        w
+    }
+
+    fn hint_width(&self) -> i16 {
+        self.hint()[..].chars().fold(0i16, |acc, c| acc + char_adv(c))
     }
 
     fn height(&self) -> i16 {
@@ -860,10 +893,22 @@ impl Menu {
             if i as i16 == self.hover && !disabled {
                 w.round_fill(self.x + 4, yy, self.w - 8, MENU_ITEM_H - 2, 5, row_sel());
             }
+            if it.flags & MENU_CHECKED != 0 {
+                w.round_fill(self.x + 9, yy + (MENU_ITEM_H - 6) / 2, 6, 6, 3, accent());
+            }
             let color = if disabled { dim() }
                 else if it.flags & MENU_DANGER != 0 { danger() }
                 else { text() };
-            w.text(self.x + 14, yy + 5, color, it.label());
+            let lx = if it.flags & MENU_CHECKED != 0 { self.x + 18 } else { self.x + 14 };
+            w.text(lx, yy + 5, color, it.label());
+            let hint = it.hint();
+            if !hint.is_empty() {
+                let hx = self.x + self.w - 10 - it.hint_width();
+                let lw = it.label()[..].chars().fold(0i16, |acc, c| acc + char_adv(c));
+                if hx > lx + lw + 6 {
+                    w.text(hx, yy + 5, dim(), hint);
+                }
+            }
             yy += MENU_ITEM_H;
         }
     }
