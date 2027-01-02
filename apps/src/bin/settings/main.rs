@@ -586,20 +586,21 @@ fn page_time(w: &mut wm::Win, s: &State) {
 }
 
 fn page_look(w: &mut wm::Win, s: &State) {
-    /* Language first: it changes every label on this page too. */
+    /* Language first: it changes every label on this page too. The pack
+     * list comes from the generated registry, so adding a pack only means
+     * adding a TOML file and regenerating - the row lays itself out. */
     card(w, ui::content_x(), ui::px(76), ui::content_w(), ui::px(64), "语言");
-    let langs = ["中文", "English"];
-    /* The pitch follows the scale but the box used to keep the design size,
-     * so at 1.16x the pair shrank by a sixth and the gap between them grew
-     * from 14 to 38 px. Colour swatches and wallpaper previews on this same
-     * page are already px-ised; these two rows were the last bare ones. */
-    let lw = ui::px(136);
+    let n = crate::lang::pack_count();
+    let inner = ui::px(14);
+    let gap = ui::px(8);
+    let lw = (ui::content_w() - inner * 2 - gap * (n as i16 - 1)) / n as i16;
     let lh = ui::px(28);
-    for i in 0..2usize {
-        let x = ui::content_x() + 14 + i as i16 * ui::px(150);
+    let cur = crate::lang::get();
+    for i in 0..n {
+        let x = ui::content_x() + inner + i as i16 * (lw + gap);
         let y = ui::px(LANGUAGE_Y);
-        let sel = (crate::lang::get() == 1) == (i == 1);
-        let label = langs[i];
+        let sel = cur == i as u32;
+        let label = crate::lang::pack_native(i);
         let tw = ui::width(label);
 
         if sel {
@@ -1344,17 +1345,22 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
             }
         }
         Page::Look => {
-            /* Language buttons. */
-            for i in 0..2usize {
-                let px = ui::content_x() + 14 + i as i16 * ui::px(150);
+            /* Language buttons: laid out by pack count, hit-tested with the
+             * same formula page_look draws with. */
+            let n = lang::pack_count();
+            let inner = ui::px(14);
+            let gap = ui::px(8);
+            let lw = (ui::content_w() - inner * 2 - gap * (n as i16 - 1)) / n as i16;
+            for i in 0..n {
+                let px = ui::content_x() + inner + i as i16 * (lw + gap);
                 let py = ui::px(LANGUAGE_Y);
 
-                if x >= px as i32 && x < (px + ui::px(136)) as i32
+                if x >= px as i32 && x < (px + lw) as i32
                     && y >= py as i32 && y < (py + ui::px(28)) as i32
                 {
                     if let Some(t) = sinfo::set_lang(sys_port, i as u32) {
                         lang::set(t.lang);
-                        s.note = if i == 0 { "已切换到中文" } else { "Switched to English" };
+                        s.note = "已切换语言";
                     }
                     return;
                 }

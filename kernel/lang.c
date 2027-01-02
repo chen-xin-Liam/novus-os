@@ -26,10 +26,11 @@ void lang_init(void) {
     return;
   }
   if (vfs_read_file(fs, LANG_FILE, &cfg, sizeof(cfg)) == 0 &&
-      cfg.magic == LANG_MAGIC && cfg.lang <= ND_LANG_EN) {
+      cfg.magic == LANG_MAGIC && cfg.lang < ND_LANG_COUNT) {
     nd_lang_init(cfg.lang);
     kputs("[LANG] loaded: ");
-    kputs(cfg.lang == ND_LANG_EN ? "en\n" : "zh\n");
+    kputs(nd_lang_pack_code(cfg.lang) != NULL ? nd_lang_pack_code(cfg.lang) : "?");
+    kputs("\n");
   }
 }
 
@@ -41,7 +42,7 @@ void lang_save(UINT32 lang) {
     return;
   }
   fs = vfs_root();
-  if (fs == NULL || lang > ND_LANG_EN) {
+  if (fs == NULL || lang >= ND_LANG_COUNT) {
     return;
   }
   cfg.magic = LANG_MAGIC;

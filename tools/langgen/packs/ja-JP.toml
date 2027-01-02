@@ -1,0 +1,392 @@
+# Japanese (ja-JP) UI language pack.
+# Keys are the Simplified Chinese source strings; missing entries fall back
+# to English and then to the source string.
+
+[pack]
+code = "ja-JP"
+native = "日本語"
+english = "Japanese"
+
+[[string]]
+zh = "已应用设置"
+text = "設定を適用しました"
+
+[[string]]
+zh = "已取消"
+text = "キャンセルしました"
+
+[[string]]
+zh = "窗口已关闭"
+text = "ウィンドウを閉じました"
+
+[[string]]
+zh = "显示与控件"
+text = "表示とコントロール"
+
+[[string]]
+zh = "应用"
+text = "アプリ"
+
+[[string]]
+zh = "取消"
+text = "キャンセル"
+
+[[string]]
+zh = "文件管理器"
+text = "ファイル エクスプローラー"
+
+[[string]]
+zh = "任务管理器"
+text = "タスク マネージャー"
+
+[[string]]
+zh = "设置"
+text = "設定"
+
+[[string]]
+zh = "网络"
+text = "ネットワーク"
+
+[[string]]
+zh = "安装系统"
+text = "システムをインストール"
+
+[[string]]
+zh = "搜索应用、设置与文件"
+text = "アプリ、設定、ファイルを検索"
+
+[[string]]
+zh = "关于本系统"
+text = "このシステムについて"
+
+[[string]]
+zh = "快速设置"
+text = "クイック設定"
+
+[[string]]
+zh = "主题"
+text = "テーマ"
+
+[[string]]
+zh = "浅色"
+text = "ライト"
+
+[[string]]
+zh = "深色"
+text = "ダーク"
+
+[[string]]
+zh = "跟随时间"
+text = "時刻に追従"
+
+[[string]]
+zh = "网络已连接"
+text = "ネットワークに接続済み"
+
+[[string]]
+zh = "重启"
+text = "再起動"
+
+[[string]]
+zh = "关机"
+text = "シャットダウン"
+
+[[string]]
+zh = "磁盘"
+text = "ディスク"
+
+[[string]]
+zh = "系统"
+text = "システム"
+
+[[string]]
+zh = "关于"
+text = "バージョン情報"
+
+[[string]]
+zh = "设备信息与实时资源"
+text = "デバイス情報とリアルタイム リソース"
+
+[[string]]
+zh = "颜色与应用外观"
+text = "色とアプリの外観"
+
+[[string]]
+zh = "内置应用的运行状态"
+text = "組み込みアプリの実行状態"
+
+[[string]]
+zh = "退出"
+text = "終了"
+
+[[string]]
+zh = "显示"
+text = "ディスプレイ"
+
+[[string]]
+zh = "资源"
+text = "リソース"
+
+[[string]]
+zh = "运行时间"
+text = "稼働時間"
+
+[[string]]
+zh = "内存"
+text = "メモリ"
+
+[[string]]
+zh = "任务数"
+text = "タスク数"
+
+[[string]]
+zh = "窗口数"
+text = "ウィンドウ数"
+
+[[string]]
+zh = "打开"
+text = "開く"
+
+[[string]]
+zh = "颜色"
+text = "色"
+
+[[string]]
+zh = "桌面背景"
+text = "デスクトップの背景"
+
+[[string]]
+zh = "没有正在运行的内置应用"
+text = "実行中の組み込みアプリはありません"
+
+[[string]]
+zh = "桌面"
+text = "デスクトップ"
+
+[[string]]
+zh = "文件"
+text = "ファイル"
+
+[[string]]
+zh = "完成"
+text = "完了"
+
+[[string]]
+zh = "下一步"
+text = "次へ"
+
+[[string]]
+zh = "上一步"
+text = "戻る"
+
+[[string]]
+zh = "返回"
+text = "戻る"
+
+[[string]]
+zh = "继续"
+text = "続行"
+
+[[string]]
+zh = "安装"
+text = "インストール"
+
+[[string]]
+zh = "选择安装语言"
+text = "インストール言語の選択"
+
+[[string]]
+zh = "用户协议"
+text = "使用許諾契約"
+
+[[string]]
+zh = "我已阅读并同意"
+text = "内容を読み、同意します"
+
+[[string]]
+zh = "同意并继续"
+text = "同意して続行"
+
+[[string]]
+zh = "开始安装"
+text = "インストール開始"
+
+[[string]]
+zh = "确认安装"
+text = "インストールの確認"
+
+[[string]]
+zh = "立即重启"
+text = "今すぐ再起動"
+
+[[string]]
+zh = "选择磁盘"
+text = "ディスクの選択"
+
+[[string]]
+zh = "安装方案"
+text = "インストール プラン"
+
+[[string]]
+zh = "文件系统"
+text = "ファイル システム"
+
+[[string]]
+zh = "系统分区"
+text = "システム パーティション"
+
+[[string]]
+zh = "正在安装"
+text = "インストール中"
+
+[[string]]
+zh = "安装完成"
+text = "インストール完了"
+
+[[string]]
+zh = "安装失败"
+text = "インストール失敗"
+
+[[string]]
+zh = "系统已就绪"
+text = "システムの準備ができました"
+
+[[string]]
+zh = "登录"
+text = "サインイン"
+
+[[string]]
+zh = "创建账户"
+text = "アカウントの作成"
+
+[[string]]
+zh = "本地账户"
+text = "ローカル アカウント"
+
+[[string]]
+zh = "已切换语言"
+text = "言語を切り替えました"
+
+[[string]]
+zh = "已切换到浅色主题"
+text = "ライト テーマに切り替えました"
+
+[[string]]
+zh = "已切换到深色主题"
+text = "ダーク テーマに切り替えました"
+
+[[string]]
+zh = "已应用强调色"
+text = "アクセント カラーを適用しました"
+
+[[string]]
+zh = "已更换桌面背景"
+text = "デスクトップの背景を変更しました"
+
+[[string]]
+zh = "已启动应用"
+text = "アプリを起動しました"
+
+[[string]]
+zh = "已结束所选应用"
+text = "選択したアプリを終了しました"
+
+[[string]]
+zh = "该应用已在运行"
+text = "このアプリは既に実行中です"
+
+[[string]]
+zh = "任务已结束"
+text = "タスクを終了しました"
+
+[[string]]
+zh = "结束任务"
+text = "タスクの終了"
+
+[[string]]
+zh = "退出码 0"
+text = "終了コード 0"
+
+[[string]]
+zh = "资源监视器"
+text = "リソース モニター"
+
+[[string]]
+zh = "峰值"
+text = "ピーク"
+
+[[string]]
+zh = "核心"
+text = "コア"
+
+[[string]]
+zh = "实时曲线 · 已暂停（空格继续，R 重置）"
+text = "リアルタイム曲線 · 一時停止中（Space で再開、R でリセット）"
+
+[[string]]
+zh = "实时曲线 · 500 ms 采样（空格暂停，R 重置）"
+text = "リアルタイム曲線 · 500 ms サンプル（Space で一時停止、R でリセット）"
+
+[[string]]
+zh = "KiB/s 读"
+text = "KiB/s 読み取り"
+
+[[string]]
+zh = "KiB/s 收"
+text = "KiB/s ダウンロード"
+
+[[string]]
+zh = "写"
+text = "書き込み"
+
+[[string]]
+zh = "收"
+text = "受信"
+
+[[string]]
+zh = "发"
+text = "送信"
+
+[[string]]
+zh = "已用"
+text = "使用中"
+
+[[string]]
+zh = "安装语言"
+text = "インストール言語"
+
+[[string]]
+zh = "中文"
+text = "中国語"
+
+[[string]]
+zh = "选择语言后，安装界面会立即切换。"
+text = "言語を選択すると、インストーラーの画面がすぐに切り替わります。"
+
+[[string]]
+zh = "常用"
+text = "よく使う"
+
+[[string]]
+zh = "硬件时钟"
+text = "ハードウェア クロック"
+
+[[string]]
+zh = "保存位置"
+text = "保存先"
+
+[[string]]
+zh = "时钟来源"
+text = "時計のソース"
+
+[[string]]
+zh = "已切换到中文"
+text = "中国語に切り替えました"
+
+[[string]]
+zh = "语言"
+text = "言語"
+
+[[string]]
+zh = "在线"
+text = "オンライン"

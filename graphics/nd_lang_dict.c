@@ -1,18 +1,32 @@
 /**
- * Novus OS - Chinese to English UI string table (generated).
+ * Novus OS - unified UI language pack registry (generated).
  *
- * Source: tools/langgen/strings.toml. Sorted by UTF-8 bytes so
- * the lookup is a binary search over the source text.
+ * Sources: tools/langgen/strings*.toml (en-US) and
+ * tools/langgen/packs/<code>.toml (additional packs). Keys are the
+ * Simplified Chinese source strings, sorted by UTF-8 bytes so lookup
+ * is a binary search. Pack order matches graphics/nd_lang.h.
  */
 
 #include "nd_lang.h"
 #include <assert.h>
 #include <stddef.h>
 
+#if ND_LANG_COUNT != 4
+#error "langgen: update ND_LANG_COUNT and pack ids in graphics/nd_lang.h"
+#endif
+
 typedef struct {
   const char * const zh;
   const char * const en;
 } nd_lang_pair_t;
+
+typedef struct {
+  const char * const code;
+  const char * const native;
+  const char * const english;
+  const nd_lang_pair_t * const pairs;
+  const size_t count;
+} nd_lang_pack_t;
 
 static const nd_lang_pair_t g_pairs[] = {
   {"  发", "  TX"},
@@ -161,6 +175,7 @@ static const nd_lang_pair_t g_pairs[] = {
   {"已切换到浅色主题", "Switched to the light theme"},
   {"已切换到深色主题", "Switched to the dark theme"},
   {"已切换到该应用", "Switched to the running app"},
+  {"已切换语言", "Language switched"},
   {"已发出 ping", "Ping sent"},
   {"已取消", "Cancelled"},
   {"已启动", "Started"},
@@ -375,10 +390,217 @@ static const nd_lang_pair_t g_pairs[] = {
   {"首次启动：创建本地账户", "First boot: create a local account"},
   {"（空）", "(empty)"},
 };
-
-/* The table size as a constant expression: `static const size_t` is not
- * one in C, so the static assertion below could not read it. */
 #define ND_PAIR_COUNT ((size_t)(sizeof(g_pairs) / sizeof(g_pairs[0])))
+
+static const nd_lang_pair_t g_pairs_ja_jp[] = {
+  {"KiB/s 收", "KiB/s ダウンロード"},
+  {"KiB/s 读", "KiB/s 読み取り"},
+  {"上一步", "戻る"},
+  {"下一步", "次へ"},
+  {"中文", "中国語"},
+  {"主题", "テーマ"},
+  {"任务已结束", "タスクを終了しました"},
+  {"任务数", "タスク数"},
+  {"任务管理器", "タスク マネージャー"},
+  {"保存位置", "保存先"},
+  {"关于", "バージョン情報"},
+  {"关于本系统", "このシステムについて"},
+  {"关机", "シャットダウン"},
+  {"内存", "メモリ"},
+  {"内置应用的运行状态", "組み込みアプリの実行状態"},
+  {"写", "書き込み"},
+  {"创建账户", "アカウントの作成"},
+  {"发", "送信"},
+  {"取消", "キャンセル"},
+  {"同意并继续", "同意して続行"},
+  {"在线", "オンライン"},
+  {"安装", "インストール"},
+  {"安装失败", "インストール失敗"},
+  {"安装完成", "インストール完了"},
+  {"安装方案", "インストール プラン"},
+  {"安装系统", "システムをインストール"},
+  {"安装语言", "インストール言語"},
+  {"完成", "完了"},
+  {"实时曲线 · 500 ms 采样（空格暂停，R 重置）", "リアルタイム曲線 · 500 ms サンプル（Space で一時停止、R でリセット）"},
+  {"实时曲线 · 已暂停（空格继续，R 重置）", "リアルタイム曲線 · 一時停止中（Space で再開、R でリセット）"},
+  {"峰值", "ピーク"},
+  {"已切换到中文", "中国語に切り替えました"},
+  {"已切换到浅色主题", "ライト テーマに切り替えました"},
+  {"已切换到深色主题", "ダーク テーマに切り替えました"},
+  {"已切换语言", "言語を切り替えました"},
+  {"已取消", "キャンセルしました"},
+  {"已启动应用", "アプリを起動しました"},
+  {"已应用强调色", "アクセント カラーを適用しました"},
+  {"已应用设置", "設定を適用しました"},
+  {"已更换桌面背景", "デスクトップの背景を変更しました"},
+  {"已用", "使用中"},
+  {"已结束所选应用", "選択したアプリを終了しました"},
+  {"常用", "よく使う"},
+  {"应用", "アプリ"},
+  {"开始安装", "インストール開始"},
+  {"快速设置", "クイック設定"},
+  {"我已阅读并同意", "内容を読み、同意します"},
+  {"打开", "開く"},
+  {"搜索应用、设置与文件", "アプリ、設定、ファイルを検索"},
+  {"收", "受信"},
+  {"文件", "ファイル"},
+  {"文件管理器", "ファイル エクスプローラー"},
+  {"文件系统", "ファイル システム"},
+  {"时钟来源", "時計のソース"},
+  {"显示", "ディスプレイ"},
+  {"显示与控件", "表示とコントロール"},
+  {"本地账户", "ローカル アカウント"},
+  {"核心", "コア"},
+  {"桌面", "デスクトップ"},
+  {"桌面背景", "デスクトップの背景"},
+  {"正在安装", "インストール中"},
+  {"没有正在运行的内置应用", "実行中の組み込みアプリはありません"},
+  {"浅色", "ライト"},
+  {"深色", "ダーク"},
+  {"用户协议", "使用許諾契約"},
+  {"登录", "サインイン"},
+  {"硬件时钟", "ハードウェア クロック"},
+  {"确认安装", "インストールの確認"},
+  {"磁盘", "ディスク"},
+  {"窗口已关闭", "ウィンドウを閉じました"},
+  {"窗口数", "ウィンドウ数"},
+  {"立即重启", "今すぐ再起動"},
+  {"系统", "システム"},
+  {"系统分区", "システム パーティション"},
+  {"系统已就绪", "システムの準備ができました"},
+  {"结束任务", "タスクの終了"},
+  {"继续", "続行"},
+  {"网络", "ネットワーク"},
+  {"网络已连接", "ネットワークに接続済み"},
+  {"设备信息与实时资源", "デバイス情報とリアルタイム リソース"},
+  {"设置", "設定"},
+  {"该应用已在运行", "このアプリは既に実行中です"},
+  {"语言", "言語"},
+  {"资源", "リソース"},
+  {"资源监视器", "リソース モニター"},
+  {"跟随时间", "時刻に追従"},
+  {"运行时间", "稼働時間"},
+  {"返回", "戻る"},
+  {"退出", "終了"},
+  {"退出码 0", "終了コード 0"},
+  {"选择安装语言", "インストール言語の選択"},
+  {"选择磁盘", "ディスクの選択"},
+  {"选择语言后，安装界面会立即切换。", "言語を選択すると、インストーラーの画面がすぐに切り替わります。"},
+  {"重启", "再起動"},
+  {"颜色", "色"},
+  {"颜色与应用外观", "色とアプリの外観"},
+};
+#define ND_JA_JP_COUNT ((size_t)(sizeof(g_pairs_ja_jp) / sizeof(g_pairs_ja_jp[0])))
+
+static const nd_lang_pair_t g_pairs_zh_tw[] = {
+  {"KiB/s 收", "KiB/s 下載"},
+  {"KiB/s 读", "KiB/s 讀取"},
+  {"上一步", "上一步"},
+  {"下一步", "下一步"},
+  {"中文", "中文"},
+  {"主题", "主題"},
+  {"任务已结束", "工作已結束"},
+  {"任务数", "工作數"},
+  {"任务管理器", "工作管理員"},
+  {"保存位置", "儲存位置"},
+  {"关于", "關於"},
+  {"关于本系统", "關於本系統"},
+  {"关机", "關閉電源"},
+  {"内存", "記憶體"},
+  {"内置应用的运行状态", "內建應用程式的執行狀態"},
+  {"写", "寫入"},
+  {"创建账户", "建立帳戶"},
+  {"发", "傳送"},
+  {"取消", "取消"},
+  {"同意并继续", "同意並繼續"},
+  {"在线", "線上"},
+  {"安装", "安裝"},
+  {"安装失败", "安裝失敗"},
+  {"安装完成", "安裝完成"},
+  {"安装方案", "安裝方案"},
+  {"安装系统", "安裝系統"},
+  {"安装语言", "安裝語言"},
+  {"完成", "完成"},
+  {"实时曲线 · 500 ms 采样（空格暂停，R 重置）", "即時曲線 · 500 ms 取樣（空白鍵暫停，R 重設）"},
+  {"实时曲线 · 已暂停（空格继续，R 重置）", "即時曲線 · 已暫停（空白鍵繼續，R 重設）"},
+  {"峰值", "峰值"},
+  {"已关闭 NX 保护", "已關閉 NX 保護"},
+  {"已切换到中文", "已切換為中文"},
+  {"已切换到浅色主题", "已切換到淺色主題"},
+  {"已切换到深色主题", "已切換到深色主題"},
+  {"已切换语言", "已切換語言"},
+  {"已取消", "已取消"},
+  {"已启动应用", "已啟動應用程式"},
+  {"已应用强调色", "已套用強調色"},
+  {"已应用设置", "已套用設定"},
+  {"已更换桌面背景", "已更換桌面背景"},
+  {"已用", "已使用"},
+  {"已结束所选应用", "已結束所選應用程式"},
+  {"常用", "常用"},
+  {"应用", "應用程式"},
+  {"开始安装", "開始安裝"},
+  {"快速设置", "快速設定"},
+  {"我已阅读并同意", "我已閱讀並同意"},
+  {"打开", "開啟"},
+  {"搜索应用、设置与文件", "搜尋應用程式、設定與檔案"},
+  {"收", "接收"},
+  {"文件", "檔案"},
+  {"文件管理器", "檔案總管"},
+  {"文件系统", "檔案系統"},
+  {"时钟来源", "時鐘來源"},
+  {"显示", "顯示"},
+  {"显示与控件", "顯示與控制項"},
+  {"本地账户", "本機帳戶"},
+  {"核心", "核心"},
+  {"桌面", "桌面"},
+  {"桌面背景", "桌面背景"},
+  {"正在安装", "正在安裝"},
+  {"没有正在运行的内置应用", "沒有正在執行的內建應用程式"},
+  {"浅色", "淺色"},
+  {"深色", "深色"},
+  {"用户协议", "使用者授權合約"},
+  {"登录", "登入"},
+  {"硬件时钟", "硬體時鐘"},
+  {"确认安装", "確認安裝"},
+  {"磁盘", "磁碟"},
+  {"窗口已关闭", "視窗已關閉"},
+  {"窗口数", "視窗數"},
+  {"立即重启", "立即重新啟動"},
+  {"系统", "系統"},
+  {"系统分区", "系統分區"},
+  {"系统已就绪", "系統已就緒"},
+  {"结束任务", "結束工作"},
+  {"继续", "繼續"},
+  {"网络", "網路"},
+  {"网络已连接", "網路已連線"},
+  {"设备信息与实时资源", "裝置資訊與即時資源"},
+  {"设置", "設定"},
+  {"该应用已在运行", "該應用程式已在執行"},
+  {"语言", "語言"},
+  {"资源", "資源"},
+  {"资源监视器", "資源監視器"},
+  {"跟随时间", "跟隨時間"},
+  {"运行时间", "執行時間"},
+  {"返回", "返回"},
+  {"退出", "結束"},
+  {"退出码 0", "結束碼 0"},
+  {"选择安装语言", "選擇安裝語言"},
+  {"选择磁盘", "選擇磁碟"},
+  {"选择语言后，安装界面会立即切换。", "選擇語言後，安裝介面會立即切換。"},
+  {"重启", "重新啟動"},
+  {"颜色", "色彩"},
+  {"颜色与应用外观", "色彩與應用程式外觀"},
+};
+#define ND_ZH_TW_COUNT ((size_t)(sizeof(g_pairs_zh_tw) / sizeof(g_pairs_zh_tw[0])))
+
+static const nd_lang_pack_t g_packs[ND_LANG_COUNT] = {
+  {"zh-CN", "简体中文", "Chinese (Simplified)", NULL, 0u},
+  {"en-US", "English", "English", g_pairs, ND_PAIR_COUNT},
+  {"ja-JP", "日本語", "Japanese", g_pairs_ja_jp, ND_JA_JP_COUNT},
+  {"zh-TW", "繁體中文", "Chinese (Traditional)", g_pairs_zh_tw, ND_ZH_TW_COUNT},
+};
+
+#define ND_PACK_COUNT ((size_t)(sizeof(g_packs) / sizeof(g_packs[0])))
 
 static int pair_cmp(const char *a, const char *b) {
   const unsigned char *pa = (const unsigned char *)a;
@@ -391,25 +613,37 @@ static int pair_cmp(const char *a, const char *b) {
   return (int)*pa - (int)*pb;
 }
 
-const char *nd_lang_lookup(const char *zh) {
-  size_t lo = 0u;
-  size_t hi = ND_PAIR_COUNT; /* half-open: hi is a count, never a key */
+static int code_ieq(const char *a, const char *b) {
+  while (*a != 0 && *b != 0) {
+    unsigned char ca = (unsigned char)*a;
+    unsigned char cb = (unsigned char)*b;
 
-  if (zh == NULL) {
+    if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+    if (ca != cb) {
+      return 0;
+    }
+    a++;
+    b++;
+  }
+  return *a == 0 && *b == 0;
+}
+
+/* Half-open binary search: the upper bound is a count, never a key. */
+static const char *pack_lookup(const nd_lang_pair_t *pairs, size_t count,
+                               const char *zh) {
+  size_t lo = 0u;
+  size_t hi = count;
+
+  if (pairs == NULL || zh == NULL) {
     return NULL;
   }
-  /* The closed form `hi = mid - 1` with an unsigned mid wraps when mid is
-   * 0 and the key sorts before the first entry: hi becomes SIZE_MAX, the
-   * next mid lands around 2^63 and g_pairs[] is read megabytes past the
-   * table. Every drawn string comes through here, so one empty or
-   * whitespace-only label in English mode faulted the kernel. A half-open
-   * range cannot go below zero: hi = mid only ever lowers hi. */
   while (lo < hi) {
     size_t mid = lo + (hi - lo) / 2u;
-    int c = pair_cmp(zh, g_pairs[mid].zh);
+    int c = pair_cmp(zh, pairs[mid].zh);
 
     if (c == 0) {
-      return g_pairs[mid].en;
+      return pairs[mid].en;
     }
     if (c < 0) {
       hi = mid;
@@ -417,8 +651,96 @@ const char *nd_lang_lookup(const char *zh) {
       lo = mid + 1u;
     }
   }
-  /* Not translated: hand the source back so the UI never blanks. */
+  return NULL;
+}
+
+static const nd_lang_pack_t *pack_at(UINT32 lang) {
+  if (lang >= (UINT32)ND_PACK_COUNT) {
+    return NULL;
+  }
+  return &g_packs[lang];
+}
+
+UINT32 nd_lang_pack_count(void) { return (UINT32)ND_PACK_COUNT; }
+
+const char *nd_lang_pack_code(UINT32 lang) {
+  const nd_lang_pack_t *p = pack_at(lang);
+
+  return (p != NULL) ? p->code : NULL;
+}
+
+const char *nd_lang_pack_native(UINT32 lang) {
+  const nd_lang_pack_t *p = pack_at(lang);
+
+  return (p != NULL) ? p->native : NULL;
+}
+
+const char *nd_lang_pack_english(UINT32 lang) {
+  const nd_lang_pack_t *p = pack_at(lang);
+
+  return (p != NULL) ? p->english : NULL;
+}
+
+/* Resolve a locale code such as "ja-JP", "ja", "zh-TW" or "en-US". */
+UINT32 nd_lang_by_code(const char *code) {
+  size_t i;
+
+  if (code == NULL || *code == 0) {
+    return ND_LANG_COUNT;
+  }
+  for (i = 0u; i < ND_PACK_COUNT; i++) {
+    if (code_ieq(code, g_packs[i].code)) {
+      return (UINT32)i;
+    }
+  }
+  if (code_ieq(code, "zh") || code_ieq(code, "zh-cn") ||
+      code_ieq(code, "zh-hans")) {
+    return ND_LANG_ZH;
+  }
+  if (code_ieq(code, "en") || code_ieq(code, "en-us") ||
+      code_ieq(code, "en-gb")) {
+    return ND_LANG_EN;
+  }
+  if (code_ieq(code, "ja") || code_ieq(code, "ja-jp")) {
+    return ND_LANG_JA;
+  }
+  if (code_ieq(code, "zh-tw") || code_ieq(code, "zh-hant") ||
+      code_ieq(code, "zh-hk") || code_ieq(code, "zh-mo")) {
+    return ND_LANG_ZH_TW;
+  }
+  return ND_LANG_COUNT;
+}
+
+/* Translate a Chinese source string through one pack, then the en-US
+ * pack, then hand the source back so the UI never blanks. */
+const char *nd_lang_translate(UINT32 lang, const char *zh) {
+  const nd_lang_pack_t *p;
+  const char *t;
+
+  if (zh == NULL) {
+    return NULL;
+  }
+  if (lang >= ND_LANG_COUNT || lang == ND_LANG_ZH) {
+    return zh;
+  }
+  p = &g_packs[lang];
+  t = pack_lookup(p->pairs, p->count, zh);
+  if (t != NULL) {
+    return t;
+  }
+  if (lang != ND_LANG_EN) {
+    p = &g_packs[ND_LANG_EN];
+    t = pack_lookup(p->pairs, p->count, zh);
+    if (t != NULL) {
+      return t;
+    }
+  }
   return zh;
+}
+
+/* Legacy English lookup: translated text or the source unchanged. */
+const char *nd_lang_lookup(const char *zh) {
+  return nd_lang_translate(ND_LANG_EN, zh);
 }
 
 #if defined(static_assert)

@@ -1,9 +1,19 @@
-//! Chinese to English UI string table (generated).
+//! Unified UI language pack registry (generated).
 //!
-//! Source: tools/langgen/strings.toml. Sorted by UTF-8 bytes;
-//! `lookup` is a binary search over the Chinese source text.
+//! Sources: tools/langgen/strings*.toml (en-US) and
+//! tools/langgen/packs/<code>.toml (additional packs). Entries are sorted by
+//! UTF-8 bytes; pack order matches graphics/nd_lang.h.
 
-static PAIRS: &[(&str, &str)] = &[
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub struct Pack {
+    pub code: &'static str,
+    pub native: &'static str,
+    pub english: &'static str,
+    pub pairs: &'static [(&'static str, &'static str)],
+}
+
+static EN_PAIRS: &[(&str, &str)] = &[
     ("  发", "  TX"),
     ("  错", "  ERR"),
     (" 丢弃", " dropped"),
@@ -150,6 +160,7 @@ static PAIRS: &[(&str, &str)] = &[
     ("已切换到浅色主题", "Switched to the light theme"),
     ("已切换到深色主题", "Switched to the dark theme"),
     ("已切换到该应用", "Switched to the running app"),
+    ("已切换语言", "Language switched"),
     ("已发出 ping", "Ping sent"),
     ("已取消", "Cancelled"),
     ("已启动", "Started"),
@@ -365,16 +376,240 @@ static PAIRS: &[(&str, &str)] = &[
     ("（空）", "(empty)"),
 ];
 
-pub fn lookup(s: &str) -> Option<&'static str> {
+static JA_JP_PAIRS: &[(&str, &str)] = &[
+    ("KiB/s 收", "KiB/s ダウンロード"),
+    ("KiB/s 读", "KiB/s 読み取り"),
+    ("上一步", "戻る"),
+    ("下一步", "次へ"),
+    ("中文", "中国語"),
+    ("主题", "テーマ"),
+    ("任务已结束", "タスクを終了しました"),
+    ("任务数", "タスク数"),
+    ("任务管理器", "タスク マネージャー"),
+    ("保存位置", "保存先"),
+    ("关于", "バージョン情報"),
+    ("关于本系统", "このシステムについて"),
+    ("关机", "シャットダウン"),
+    ("内存", "メモリ"),
+    ("内置应用的运行状态", "組み込みアプリの実行状態"),
+    ("写", "書き込み"),
+    ("创建账户", "アカウントの作成"),
+    ("发", "送信"),
+    ("取消", "キャンセル"),
+    ("同意并继续", "同意して続行"),
+    ("在线", "オンライン"),
+    ("安装", "インストール"),
+    ("安装失败", "インストール失敗"),
+    ("安装完成", "インストール完了"),
+    ("安装方案", "インストール プラン"),
+    ("安装系统", "システムをインストール"),
+    ("安装语言", "インストール言語"),
+    ("完成", "完了"),
+    ("实时曲线 · 500 ms 采样（空格暂停，R 重置）", "リアルタイム曲線 · 500 ms サンプル（Space で一時停止、R でリセット）"),
+    ("实时曲线 · 已暂停（空格继续，R 重置）", "リアルタイム曲線 · 一時停止中（Space で再開、R でリセット）"),
+    ("峰值", "ピーク"),
+    ("已切换到中文", "中国語に切り替えました"),
+    ("已切换到浅色主题", "ライト テーマに切り替えました"),
+    ("已切换到深色主题", "ダーク テーマに切り替えました"),
+    ("已切换语言", "言語を切り替えました"),
+    ("已取消", "キャンセルしました"),
+    ("已启动应用", "アプリを起動しました"),
+    ("已应用强调色", "アクセント カラーを適用しました"),
+    ("已应用设置", "設定を適用しました"),
+    ("已更换桌面背景", "デスクトップの背景を変更しました"),
+    ("已用", "使用中"),
+    ("已结束所选应用", "選択したアプリを終了しました"),
+    ("常用", "よく使う"),
+    ("应用", "アプリ"),
+    ("开始安装", "インストール開始"),
+    ("快速设置", "クイック設定"),
+    ("我已阅读并同意", "内容を読み、同意します"),
+    ("打开", "開く"),
+    ("搜索应用、设置与文件", "アプリ、設定、ファイルを検索"),
+    ("收", "受信"),
+    ("文件", "ファイル"),
+    ("文件管理器", "ファイル エクスプローラー"),
+    ("文件系统", "ファイル システム"),
+    ("时钟来源", "時計のソース"),
+    ("显示", "ディスプレイ"),
+    ("显示与控件", "表示とコントロール"),
+    ("本地账户", "ローカル アカウント"),
+    ("核心", "コア"),
+    ("桌面", "デスクトップ"),
+    ("桌面背景", "デスクトップの背景"),
+    ("正在安装", "インストール中"),
+    ("没有正在运行的内置应用", "実行中の組み込みアプリはありません"),
+    ("浅色", "ライト"),
+    ("深色", "ダーク"),
+    ("用户协议", "使用許諾契約"),
+    ("登录", "サインイン"),
+    ("硬件时钟", "ハードウェア クロック"),
+    ("确认安装", "インストールの確認"),
+    ("磁盘", "ディスク"),
+    ("窗口已关闭", "ウィンドウを閉じました"),
+    ("窗口数", "ウィンドウ数"),
+    ("立即重启", "今すぐ再起動"),
+    ("系统", "システム"),
+    ("系统分区", "システム パーティション"),
+    ("系统已就绪", "システムの準備ができました"),
+    ("结束任务", "タスクの終了"),
+    ("继续", "続行"),
+    ("网络", "ネットワーク"),
+    ("网络已连接", "ネットワークに接続済み"),
+    ("设备信息与实时资源", "デバイス情報とリアルタイム リソース"),
+    ("设置", "設定"),
+    ("该应用已在运行", "このアプリは既に実行中です"),
+    ("语言", "言語"),
+    ("资源", "リソース"),
+    ("资源监视器", "リソース モニター"),
+    ("跟随时间", "時刻に追従"),
+    ("运行时间", "稼働時間"),
+    ("返回", "戻る"),
+    ("退出", "終了"),
+    ("退出码 0", "終了コード 0"),
+    ("选择安装语言", "インストール言語の選択"),
+    ("选择磁盘", "ディスクの選択"),
+    ("选择语言后，安装界面会立即切换。", "言語を選択すると、インストーラーの画面がすぐに切り替わります。"),
+    ("重启", "再起動"),
+    ("颜色", "色"),
+    ("颜色与应用外观", "色とアプリの外観"),
+];
+
+static ZH_TW_PAIRS: &[(&str, &str)] = &[
+    ("KiB/s 收", "KiB/s 下載"),
+    ("KiB/s 读", "KiB/s 讀取"),
+    ("上一步", "上一步"),
+    ("下一步", "下一步"),
+    ("中文", "中文"),
+    ("主题", "主題"),
+    ("任务已结束", "工作已結束"),
+    ("任务数", "工作數"),
+    ("任务管理器", "工作管理員"),
+    ("保存位置", "儲存位置"),
+    ("关于", "關於"),
+    ("关于本系统", "關於本系統"),
+    ("关机", "關閉電源"),
+    ("内存", "記憶體"),
+    ("内置应用的运行状态", "內建應用程式的執行狀態"),
+    ("写", "寫入"),
+    ("创建账户", "建立帳戶"),
+    ("发", "傳送"),
+    ("取消", "取消"),
+    ("同意并继续", "同意並繼續"),
+    ("在线", "線上"),
+    ("安装", "安裝"),
+    ("安装失败", "安裝失敗"),
+    ("安装完成", "安裝完成"),
+    ("安装方案", "安裝方案"),
+    ("安装系统", "安裝系統"),
+    ("安装语言", "安裝語言"),
+    ("完成", "完成"),
+    ("实时曲线 · 500 ms 采样（空格暂停，R 重置）", "即時曲線 · 500 ms 取樣（空白鍵暫停，R 重設）"),
+    ("实时曲线 · 已暂停（空格继续，R 重置）", "即時曲線 · 已暫停（空白鍵繼續，R 重設）"),
+    ("峰值", "峰值"),
+    ("已关闭 NX 保护", "已關閉 NX 保護"),
+    ("已切换到中文", "已切換為中文"),
+    ("已切换到浅色主题", "已切換到淺色主題"),
+    ("已切换到深色主题", "已切換到深色主題"),
+    ("已切换语言", "已切換語言"),
+    ("已取消", "已取消"),
+    ("已启动应用", "已啟動應用程式"),
+    ("已应用强调色", "已套用強調色"),
+    ("已应用设置", "已套用設定"),
+    ("已更换桌面背景", "已更換桌面背景"),
+    ("已用", "已使用"),
+    ("已结束所选应用", "已結束所選應用程式"),
+    ("常用", "常用"),
+    ("应用", "應用程式"),
+    ("开始安装", "開始安裝"),
+    ("快速设置", "快速設定"),
+    ("我已阅读并同意", "我已閱讀並同意"),
+    ("打开", "開啟"),
+    ("搜索应用、设置与文件", "搜尋應用程式、設定與檔案"),
+    ("收", "接收"),
+    ("文件", "檔案"),
+    ("文件管理器", "檔案總管"),
+    ("文件系统", "檔案系統"),
+    ("时钟来源", "時鐘來源"),
+    ("显示", "顯示"),
+    ("显示与控件", "顯示與控制項"),
+    ("本地账户", "本機帳戶"),
+    ("核心", "核心"),
+    ("桌面", "桌面"),
+    ("桌面背景", "桌面背景"),
+    ("正在安装", "正在安裝"),
+    ("没有正在运行的内置应用", "沒有正在執行的內建應用程式"),
+    ("浅色", "淺色"),
+    ("深色", "深色"),
+    ("用户协议", "使用者授權合約"),
+    ("登录", "登入"),
+    ("硬件时钟", "硬體時鐘"),
+    ("确认安装", "確認安裝"),
+    ("磁盘", "磁碟"),
+    ("窗口已关闭", "視窗已關閉"),
+    ("窗口数", "視窗數"),
+    ("立即重启", "立即重新啟動"),
+    ("系统", "系統"),
+    ("系统分区", "系統分區"),
+    ("系统已就绪", "系統已就緒"),
+    ("结束任务", "結束工作"),
+    ("继续", "繼續"),
+    ("网络", "網路"),
+    ("网络已连接", "網路已連線"),
+    ("设备信息与实时资源", "裝置資訊與即時資源"),
+    ("设置", "設定"),
+    ("该应用已在运行", "該應用程式已在執行"),
+    ("语言", "語言"),
+    ("资源", "資源"),
+    ("资源监视器", "資源監視器"),
+    ("跟随时间", "跟隨時間"),
+    ("运行时间", "執行時間"),
+    ("返回", "返回"),
+    ("退出", "結束"),
+    ("退出码 0", "結束碼 0"),
+    ("选择安装语言", "選擇安裝語言"),
+    ("选择磁盘", "選擇磁碟"),
+    ("选择语言后，安装界面会立即切换。", "選擇語言後，安裝介面會立即切換。"),
+    ("重启", "重新啟動"),
+    ("颜色", "色彩"),
+    ("颜色与应用外观", "色彩與應用程式外觀"),
+];
+
+pub static PACKS: &[Pack] = &[
+    Pack { code: "zh-CN", native: "简体中文", english: "Chinese (Simplified)", pairs: &[] },
+    Pack { code: "en-US", native: "English", english: "English", pairs: EN_PAIRS },
+    Pack { code: "ja-JP", native: "日本語", english: "Japanese", pairs: JA_JP_PAIRS },
+    Pack { code: "zh-TW", native: "繁體中文", english: "Chinese (Traditional)", pairs: ZH_TW_PAIRS },
+];
+
+#[allow(dead_code)]
+pub fn pack_count() -> usize {
+    PACKS.len()
+}
+
+#[allow(dead_code)]
+pub fn pack(index: usize) -> Option<&'static Pack> {
+    PACKS.get(index)
+}
+
+#[allow(dead_code)]
+pub fn entries(lang: u32) -> &'static [(&'static str, &'static str)] {
+    match PACKS.get(lang as usize) {
+        Some(p) => p.pairs,
+        None => &[],
+    }
+}
+
+fn lookup_in_pairs(pairs: &[(&'static str, &'static str)], s: &str) -> Option<&'static str> {
     let key = s.as_bytes();
     let mut lo = 0usize;
-    let mut hi = PAIRS.len();
+    let mut hi = pairs.len();
 
     while lo < hi {
         let mid = (lo + hi) / 2;
-        let zh = PAIRS[mid].0.as_bytes();
+        let zh = pairs[mid].0.as_bytes();
         match zh.cmp(key) {
-            core::cmp::Ordering::Equal => return Some(PAIRS[mid].1),
+            core::cmp::Ordering::Equal => return Some(pairs[mid].1),
             core::cmp::Ordering::Less => lo = mid + 1,
             core::cmp::Ordering::Greater => hi = mid,
         }
@@ -382,6 +617,70 @@ pub fn lookup(s: &str) -> Option<&'static str> {
     None
 }
 
+#[allow(dead_code)]
+pub fn lookup_in(lang: u32, s: &str) -> Option<&'static str> {
+    lookup_in_pairs(entries(lang), s)
+}
+
+/* Requested pack -> en-US pack -> source string. */
+#[allow(dead_code)]
+pub fn translate<'a>(lang: u32, s: &'a str) -> &'a str {
+    if lang == 0 || lang as usize >= PACKS.len() {
+        return s;
+    }
+    if let Some(t) = lookup_in(lang, s) {
+        return t;
+    }
+    if lang != 1 {
+        if let Some(t) = lookup_in(1, s) {
+            return t;
+        }
+    }
+    s
+}
+
+/* Legacy English lookup: translated text or None. */
+#[allow(dead_code)]
+pub fn lookup(s: &str) -> Option<&'static str> {
+    lookup_in(1, s)
+}
+
+#[allow(dead_code)]
 pub fn len() -> usize {
-    PAIRS.len()
+    entries(1).len()
+}
+
+#[allow(dead_code)]
+pub fn by_code(code: &str) -> Option<u32> {
+    if code.is_empty() {
+        return None;
+    }
+    for (i, p) in PACKS.iter().enumerate() {
+        if code.eq_ignore_ascii_case(p.code) {
+            return Some(i as u32);
+        }
+    }
+    if code.eq_ignore_ascii_case("zh")
+        || code.eq_ignore_ascii_case("zh-cn")
+        || code.eq_ignore_ascii_case("zh-hans")
+    {
+        return Some(0);
+    }
+    if code.eq_ignore_ascii_case("en")
+        || code.eq_ignore_ascii_case("en-us")
+        || code.eq_ignore_ascii_case("en-gb")
+    {
+        return Some(1);
+    }
+    if code.eq_ignore_ascii_case("ja") || code.eq_ignore_ascii_case("ja-jp") {
+        return Some(2);
+    }
+    if code.eq_ignore_ascii_case("zh-tw")
+        || code.eq_ignore_ascii_case("zh-hant")
+        || code.eq_ignore_ascii_case("zh-hk")
+        || code.eq_ignore_ascii_case("zh-mo")
+    {
+        return Some(3);
+    }
+    None
 }

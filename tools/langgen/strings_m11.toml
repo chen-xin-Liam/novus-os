@@ -108,3 +108,7 @@ en = "Please accept the Terms of Use first"
 [[string]]
 zh = "滚轮或上下键浏览条款"
 en = "Scroll or use Up/Down to read the terms"
+
+[[string]]
+zh = "已切换语言"
+en = "Language switched"

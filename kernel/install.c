@@ -261,7 +261,7 @@ static void build_specs(gpt_part_spec_t *specs, UINT8 fs, UINT32 count) {
 }
 
 void install_set_language(UINT8 lang) {
-  if (lang <= ND_LANG_EN) {
+  if (lang < ND_LANG_COUNT) {
     g_lang = lang;
     g_lang_set = 1u;
   }

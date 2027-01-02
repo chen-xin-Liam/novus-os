@@ -570,7 +570,7 @@ static void req_lang(const ipc_msg_t *m) {
 
   if (m->hdr.len >= sizeof(q)) {
     memcpy(&q, m->payload, sizeof(q));
-    if (q.set != 0u && q.value <= ND_LANG_EN) {
+    if (q.set != 0u && q.value < ND_LANG_COUNT) {
       nd_lang_set(q.value);
       lang_save(q.value);
     }

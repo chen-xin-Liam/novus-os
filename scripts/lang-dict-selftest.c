@@ -144,6 +144,125 @@ int main(void) {
     CHECK(nd_lang_version() == before + 1u);
   }
 
+  /* ---- 7. unified pack registry ---------------------------------------- */
+  CHECK(ND_LANG_COUNT == 4u);
+  CHECK(ND_LANG_ZH == 0u && ND_LANG_EN == 1u);
+  CHECK(ND_LANG_JA == 2u && ND_LANG_ZH_TW == 3u);
+  CHECK(nd_lang_pack_count() == ND_LANG_COUNT);
+  CHECK(strcmp(nd_lang_pack_code(ND_LANG_ZH), "zh-CN") == 0);
+  CHECK(strcmp(nd_lang_pack_code(ND_LANG_EN), "en-US") == 0);
+  CHECK(strcmp(nd_lang_pack_code(ND_LANG_JA), "ja-JP") == 0);
+  CHECK(strcmp(nd_lang_pack_code(ND_LANG_ZH_TW), "zh-TW") == 0);
+  CHECK(strcmp(nd_lang_pack_native(ND_LANG_JA), "日本語") == 0);
+  CHECK(strcmp(nd_lang_pack_native(ND_LANG_ZH_TW), "繁體中文") == 0);
+  CHECK(strcmp(nd_lang_pack_english(ND_LANG_JA), "Japanese") == 0);
+  CHECK(nd_lang_pack_code(ND_LANG_COUNT) == NULL);
+  CHECK(nd_lang_pack_native(99u) == NULL);
+  CHECK(nd_lang_pack_english(99u) == NULL);
+
+  CHECK(nd_lang_by_code("ja-JP") == ND_LANG_JA);
+  CHECK(nd_lang_by_code("JA") == ND_LANG_JA);
+  CHECK(nd_lang_by_code("ja") == ND_LANG_JA);
+  CHECK(nd_lang_by_code("zh-TW") == ND_LANG_ZH_TW);
+  CHECK(nd_lang_by_code("zh-hant") == ND_LANG_ZH_TW);
+  CHECK(nd_lang_by_code("ZH-HK") == ND_LANG_ZH_TW);
+  CHECK(nd_lang_by_code("en") == ND_LANG_EN);
+  CHECK(nd_lang_by_code("en-US") == ND_LANG_EN);
+  CHECK(nd_lang_by_code("zh") == ND_LANG_ZH);
+  CHECK(nd_lang_by_code("zh-CN") == ND_LANG_ZH);
+  CHECK(nd_lang_by_code("fr-FR") == ND_LANG_COUNT);
+  CHECK(nd_lang_by_code("") == ND_LANG_COUNT);
+  CHECK(nd_lang_by_code(NULL) == ND_LANG_COUNT);
+
+  /* Extra packs: sorted, own keys resolve, English table untouched. */
+  for (i = 1u; i < g_packs[ND_LANG_JA].count; i++) {
+    if (bytes_cmp(g_packs[ND_LANG_JA].pairs[i - 1u].zh,
+                  g_packs[ND_LANG_JA].pairs[i].zh) >= 0) {
+      CHECK(0);
+    }
+  }
+  for (i = 1u; i < g_packs[ND_LANG_ZH_TW].count; i++) {
+    if (bytes_cmp(g_packs[ND_LANG_ZH_TW].pairs[i - 1u].zh,
+                  g_packs[ND_LANG_ZH_TW].pairs[i].zh) >= 0) {
+      CHECK(0);
+    }
+  }
+  CHECK(g_packs[ND_LANG_JA].count > 50u);
+  CHECK(g_packs[ND_LANG_ZH_TW].count > 50u);
+  for (i = 0u; i < g_packs[ND_LANG_JA].count; i++) {
+    const char *k = g_packs[ND_LANG_JA].pairs[i].zh;
+    CHECK(nd_lang_translate(ND_LANG_JA, k) == g_packs[ND_LANG_JA].pairs[i].en);
+  }
+  for (i = 0u; i < g_packs[ND_LANG_ZH_TW].count; i++) {
+    const char *k = g_packs[ND_LANG_ZH_TW].pairs[i].zh;
+    CHECK(nd_lang_translate(ND_LANG_ZH_TW, k) == g_packs[ND_LANG_ZH_TW].pairs[i].en);
+  }
+
+  CHECK(strcmp(nd_lang_translate(ND_LANG_JA, "语言"), "言語") == 0);
+  CHECK(strcmp(nd_lang_translate(ND_LANG_ZH_TW, "语言"), "語言") == 0);
+  CHECK(strcmp(nd_lang_translate(ND_LANG_ZH_TW, "磁盘"), "磁碟") == 0);
+  CHECK(strcmp(nd_lang_translate(ND_LANG_JA, "已切换语言"), "言語を切り替えました") == 0);
+  /* Source language and invalid ids hand the string back unchanged. */
+  {
+    const char *src = "语言";
+    CHECK(nd_lang_translate(ND_LANG_ZH, src) == src);
+    CHECK(nd_lang_translate(99u, src) == src);
+    CHECK(nd_lang_translate(ND_LANG_ZH_TW, "已切换语言") != NULL);
+  }
+
+  /* Missing entry in an extra pack falls back to en-US, then source. */
+  {
+    size_t k = ND_PAIR_COUNT;
+    const char *key = NULL;
+
+    for (i = 0u; i < ND_PAIR_COUNT; i++) {
+      if (pack_lookup(g_packs[ND_LANG_JA].pairs, g_packs[ND_LANG_JA].count,
+                      g_pairs[i].zh) == NULL) {
+        k = i;
+        key = g_pairs[i].zh;
+        break;
+      }
+    }
+    CHECK(key != NULL);
+    if (key != NULL) {
+      CHECK(nd_lang_translate(ND_LANG_JA, key) == g_pairs[k].en);
+    }
+  }
+  {
+    const char *unk = "zzz \xe4\xb8\x8d\xe5\xad\x98\xe5\x9c\xa8";
+    CHECK(nd_lang_translate(ND_LANG_JA, unk) == unk);
+    CHECK(nd_lang_translate(ND_LANG_ZH_TW, unk) == unk);
+    CHECK(nd_lang_translate(ND_LANG_JA, NULL) == NULL);
+    CHECK(nd_lang_translate(ND_LANG_ZH, NULL) == NULL);
+  }
+
+  /* Runtime switch across all packs: gated init/set and ND_L fallback. */
+  nd_lang_init(ND_LANG_ZH);
+  {
+    UINT32 before = nd_lang_version();
+
+    nd_lang_init(ND_LANG_JA);
+    CHECK(nd_lang_get() == ND_LANG_JA);
+    CHECK(strcmp(nd_lang_tr("语言"), "言語") == 0);
+    CHECK(strcmp(ND_L("语言", "Language"), "言語") == 0);
+    CHECK(strcmp(ND_L("zzz-unknown", "Fallback"), "Fallback") == 0);
+    nd_lang_set(ND_LANG_ZH_TW);
+    CHECK(nd_lang_version() == before + 1u);
+    CHECK(strcmp(nd_lang_tr("语言"), "語言") == 0);
+    CHECK(strcmp(ND_L("语言", "Language"), "語言") == 0);
+    CHECK(strcmp(ND_L("zzz-unknown", "Fallback"), "Fallback") == 0);
+    nd_lang_set(ND_LANG_JA);
+    CHECK(nd_lang_version() == before + 2u);
+    nd_lang_set(7u);
+    CHECK(nd_lang_get() == ND_LANG_JA);
+    CHECK(nd_lang_version() == before + 2u);
+    nd_lang_init(99u);
+    CHECK(nd_lang_get() == ND_LANG_ZH);
+    CHECK(strcmp(ND_L("语言", "Language"), "语言") == 0);
+    nd_lang_init(ND_LANG_EN);
+    CHECK(strcmp(ND_L("语言", "Language"), "Language") == 0);
+  }
+
   fprintf(stderr, "[LANG-DICT] %u checks, %u failures (%u strings)\n",
           checks, failures, (unsigned)ND_PAIR_COUNT);
   return failures == 0u ? 0 : 1;
