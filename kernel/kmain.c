@@ -115,7 +115,40 @@ void klog_output(const char *s) {
    * to mirror to the UART, whose byte-wise writes are not concurrency-safe.
    * Serialize the whole write so two callers cannot interleave on COM1. */
   UINT64 flags = irq_save();
+#if CONFIG_NOVUS_SERVER
+  /* Pure-text console: white logs on black, red for warnings/errors,
+   * green for PASS. Once the shell takes over the screen, logs go to the
+   * serial line only so they never overlay the prompt. */
+  if (vga_log_off() == 0) {
+    const char *p = s;
+    UINT8       attr = 0x0Fu; /* bright white */
+    int         is_err = 0;
+    int         is_pass = 0;
+    while (*p != '\0') {
+      if (p[0] == '[' && (p[1] == 'w' || p[1] == 'e' || p[1] == 'a' ||
+                          p[1] == 'E' || p[1] == 'F')) {
+        is_err = 1; /* [warn], [err], [alert], [emerg] */
+      }
+      if (p[0] == 'F' && p[1] == 'A' && p[2] == 'I' && p[3] == 'L') {
+        is_err = 1;
+      }
+      if (p[0] == 'P' && p[1] == 'A' && p[2] == 'S' && p[3] == 'S') {
+        is_pass = 1;
+      }
+      p++;
+    }
+    if (is_err) {
+      attr = 0x0Cu; /* bright red */
+    } else if (is_pass) {
+      attr = 0x0Au; /* bright green */
+    }
+    vga_set_color(attr);
+    vga_puts(s);
+    vga_set_color(0x0Fu);
+  }
+#else
   vga_puts(s);
+#endif
   serial_puts(s);
   klog_puts(s);
 #if CONFIG_NOVUS_LOG_DEBUG
@@ -980,6 +1013,18 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   klog_init();
   serial_init();
   vga_init();
+#if CONFIG_NOVUS_SERVER
+  /* Text-only edition: put the display into the VGA text plane (mode 3,
+   * 80x25, pure text - the VGA character ROM, no framebuffer, no font
+   * stack). When the hardware has no VGA text mode the console stays on
+   * the serial line. */
+  if (vga_text_mode() != 0) {
+    klog_emit(KLOG_INFO, "[CON] VGA text mode 3 (80x25, pure text)");
+    vga_boot_status("display", "kernel");
+  } else {
+    klog_emit(KLOG_INFO, "[CON] VGA text mode unavailable; serial console only");
+  }
+#endif
   /* B-19: what the two text sinks cost per character on this machine, and
    * what was done about it. One line, and it is the only line that says why
    * a serial capture or the VGA cursor is missing. */
@@ -1076,6 +1121,9 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   pmm_selftest();
   kbm(3u, 0x00u, 0xFFu, 0x00u); /* green: PMM up */
   novus_timeline("pmm init");
+#if CONFIG_NOVUS_SERVER
+  vga_boot_status("memory", "PMM");
+#endif
 
   /* Build the page tables and switch CR3 (identity map of the described
    * address space + physmap). The captured scanout goes with it: it may sit
@@ -1102,6 +1150,9 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   mm_selftest();
   kbm(4u, 0x00u, 0xFFu, 0xFFu); /* cyan: kernel CR3 installed */
   novus_timeline("mm init");
+#if CONFIG_NOVUS_SERVER
+  vga_boot_status("paging", "MMU");
+#endif
 #if CONFIG_NOVUS_SMEP_SMAP
   cpu_enable_smep_smap();
 #endif
@@ -1211,6 +1262,9 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   (void)usb_init();
   kbm(10u, 0x00u, 0xFFu, 0xA0u); /* teal: USB init returned */
   novus_timeline("usb probe done");
+#if CONFIG_NOVUS_SERVER
+  vga_boot_status("drivers", "USB/AHCI");
+#endif
   /* Local test aid: once the boot medium is a block device, the buffered
    * log can be written to it (raw sectors after the GPT image). */
   usblog_init();
@@ -1270,6 +1324,9 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   kbm(14u, 0x00u, 0x6Eu, 0x00u); /* dark green: touchpad probe done */
   nd_boot_stage(93, "检测设备");
   novus_timeline("device table done");
+#if CONFIG_NOVUS_SERVER
+  vga_boot_status("devices", "devtab");
+#endif
   klog_emit(KLOG_INFO, "[BOOT] device table built");
 
 #if CONFIG_NOVUS_DISPLAY
@@ -1291,6 +1348,9 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   /* ipc_selftest() moved to boot_deferred(): it proves the port layer with
    * messages nothing else reads, so it does not have to hold the desktop. */
   novus_timeline("ipc ready");
+#if CONFIG_NOVUS_SERVER
+  vga_boot_status("IPC", "services");
+#endif
   klog_emit(KLOG_INFO, "[BOOT] ipc ready");
   /* The identity table and the single service entry. Both have to be up
    * before the first program starts: the service port answers the requests
@@ -1359,6 +1419,9 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   nd_icon_init(novusfs_root());
   novus_timeline("fonts and icons");
   klog_emit(KLOG_INFO, "[BOOT] root, fonts and icons ready");
+#if CONFIG_NOVUS_SERVER
+  vga_boot_status("filesystem", "root");
+#endif
 
   /* M3: report what the boot stage found. The verification itself had to
    * happen before ExitBootServices - only the boot stage can still read
@@ -1512,6 +1575,9 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * machine. */
   sched_init(mmap_addr, map_size, desc_size);
   novus_timeline("scheduler init");
+#if CONFIG_NOVUS_SERVER
+  vga_boot_status("scheduler", "tasks");
+#endif
   /* The clock, the interrupt-context guard, the work queue and the signal
    * table are all state the scheduler and the timer now consult. Bring
    * them up before the first task is created so nothing observes the
@@ -1827,11 +1893,12 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
 
 
 #if CONFIG_NOVUS_SERVER
-  /* Server edition: no graphics stack is compiled into this image at all.
-   * The console is the serial line: con_init(0) leaves the framebuffer
-   * unbound, so SYS_CONSOLE reads fall back to the UART and writes are
-   * mirrored there. nsh then runs in its console mode, since no WM port
-   * exists to open a window on. */
+  /* Server edition: text-only, no graphics stack at all. The console is
+   * the VGA text mode plane (80x25 at 0xB8000, pure text - no fonts, no
+   * framebuffer, no NovusDisplay), entered early in kmain(); SYS_CONSOLE
+   * writes go there (mirrored to serial) and reads come from the PS/2
+   * keyboard plus the serial line. nsh runs in its console mode, since no
+   * WM port exists to open a window on. */
   {
     usb_hub_probe_all();
     novus_timeline("usb hub done");
@@ -1843,15 +1910,27 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
     con_init(0);
     session_init();
     novus_timeline("session init");
-    klog_emit(KLOG_INFO, "[BOOT] server edition: serial console ready");
+    vga_boot_status("session", "console");
+    klog_emit(KLOG_INFO, "[BOOT] server edition: text console ready (VGA text + serial)");
+    if (session_live()) {
+      klog_emit(KLOG_INFO, "[BOOT] session: live medium, shell runs as root");
+    } else if (session_logged_in()) {
+      klog_emit(KLOG_INFO, "[BOOT] session: logged in");
+    } else if (session_ready()) {
+      klog_emit(KLOG_INFO, "[BOOT] session: account ready, console login required");
+    } else {
+      klog_emit(KLOG_INFO, "[BOOT] session: first boot, console account setup required");
+    }
     g_console_session = 1;
     boot_deferred();
     {
       int rc = apps_launch_name("nsh");
 
-      kputs("[BOOT] server: nsh launch rc=");
-      kputs_hex((UINT64)(UINT32)rc);
-      kputs("\n");
+      if (rc == 0) {
+        klog_emit(KLOG_INFO, "[BOOT] server: nsh launched on the console");
+      } else {
+        klog_emit(KLOG_WARN, "[BOOT] server: nsh launch refused");
+      }
     }
   }
 #endif

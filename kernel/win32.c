@@ -590,6 +590,81 @@ enum {
   WIN32_API_LSTR_CAT_W,
   WIN32_API_LSTR_CPY_N_A,
   WIN32_API_LSTR_CPY_N_W,
+  /* Twenty-eighth block: WPS Office compatibility. Unicode window and
+   * message entry points (A/W), GDI fonts and DCs, locale/codepage,
+   * shell known folders, OLE activation stubs, IMM32 input methods,
+   * visual themes, DWM composition and winmm timers/sounds. */
+  WIN32_API_GET_USER_DEFAULT_UILANGUAGE,
+  WIN32_API_GET_SYSTEM_DEFAULT_UILANGUAGE,
+  WIN32_API_GET_SYSTEM_DEFAULT_LANG_ID,
+  WIN32_API_GET_LOCALE_INFO_W,
+  WIN32_API_GET_LOCALE_INFO_A,
+  WIN32_API_GET_STRING_TYPE_W,
+  WIN32_API_IS_VALID_LOCALE,
+  WIN32_API_REGISTER_WINDOW_MESSAGE_W,
+  WIN32_API_REGISTER_CLASS_EX_W,
+  WIN32_API_CREATE_WINDOW_EX_W,
+  WIN32_API_MESSAGE_BOX_W,
+  WIN32_API_FIND_WINDOW_A,
+  WIN32_API_FIND_WINDOW_W,
+  WIN32_API_GET_CLASS_NAME_A,
+  WIN32_API_GET_CLASS_NAME_W,
+  WIN32_API_GET_WINDOW_THREAD_PROCESS_ID,
+  WIN32_API_IS_WINDOW,
+  WIN32_API_GET_ACTIVE_WINDOW,
+  WIN32_API_GET_FOREGROUND_WINDOW,
+  WIN32_API_GET_SYS_COLOR,
+  WIN32_API_LOAD_CURSOR_W,
+  WIN32_API_LOAD_ICON_W,
+  WIN32_API_SET_WINDOW_TEXT_W,
+  WIN32_API_GET_WINDOW_TEXT_W,
+  WIN32_API_GET_WINDOW_TEXT_LENGTH_W,
+  WIN32_API_DRAW_TEXT_W,
+  WIN32_API_GET_MESSAGE_W,
+  WIN32_API_PEEK_MESSAGE_W,
+  WIN32_API_DISPATCH_MESSAGE_W,
+  WIN32_API_DEF_WINDOW_PROC_W,
+  WIN32_API_POST_MESSAGE_W,
+  WIN32_API_SEND_MESSAGE_W,
+  WIN32_API_CHAR_UPPER_W,
+  WIN32_API_CHAR_LOWER_W,
+  WIN32_API_CHAR_UPPER_BUFF_W,
+  WIN32_API_CHAR_LOWER_BUFF_W,
+  WIN32_API_CREATE_FONT_W,
+  WIN32_API_CREATE_FONT_INDIRECT_W,
+  WIN32_API_GET_OBJECT_W,
+  WIN32_API_GET_DEVICE_CAPS,
+  WIN32_API_CREATE_COMPATIBLE_DC,
+  WIN32_API_CREATE_COMPATIBLE_BITMAP,
+  WIN32_API_DELETE_DC,
+  WIN32_API_BIT_BLT,
+  WIN32_API_GET_TEXT_FACE_W,
+  WIN32_API_TEXT_OUT_W,
+  WIN32_API_GET_TEXT_EXTENT_POINT32_W,
+  WIN32_API_SH_GET_KNOWN_FOLDER_PATH,
+  WIN32_API_SH_GET_SPECIAL_FOLDER_PATH_W,
+  WIN32_API_IS_USER_AN_ADMIN,
+  WIN32_API_OLE_INITIALIZE,
+  WIN32_API_OLE_UNINITIALIZE,
+  WIN32_API_CO_CREATE_INSTANCE,
+  WIN32_API_IMM_GET_CONTEXT,
+  WIN32_API_IMM_RELEASE_CONTEXT,
+  WIN32_API_IMM_GET_OPEN_STATUS,
+  WIN32_API_IMM_SET_OPEN_STATUS,
+  WIN32_API_IMM_GET_DEFAULT_IME_WND,
+  WIN32_API_IMM_NOTIFY_IME,
+  WIN32_API_IMM_ASSOCIATE_CONTEXT,
+  WIN32_API_IMM_GET_CONVERSION_STATUS,
+  WIN32_API_IMM_SET_CONVERSION_STATUS,
+  WIN32_API_IS_APP_THEMED,
+  WIN32_API_IS_THEME_ACTIVE,
+  WIN32_API_OPEN_THEME_DATA,
+  WIN32_API_CLOSE_THEME_DATA,
+  WIN32_API_DWM_IS_COMPOSITION_ENABLED,
+  WIN32_API_DWM_EXTEND_FRAME_INTO_CLIENT_AREA,
+  WIN32_API_DWM_SET_WINDOW_ATTRIBUTE,
+  WIN32_API_TIME_GET_TIME,
+  WIN32_API_PLAY_SOUND_W,
 };
 
 typedef struct {
@@ -1004,6 +1079,78 @@ static const win32_api_t g_api[] = {
     {"kernel32.dll", "lstrcatW", WIN32_API_LSTR_CAT_W},
     {"kernel32.dll", "lstrcpynA", WIN32_API_LSTR_CPY_N_A},
     {"kernel32.dll", "lstrcpynW", WIN32_API_LSTR_CPY_N_W},
+    /* Twenty-eighth block: WPS Office compatibility. */
+    {"kernel32.dll", "GetUserDefaultUILanguage", WIN32_API_GET_USER_DEFAULT_UILANGUAGE},
+    {"kernel32.dll", "GetSystemDefaultUILanguage", WIN32_API_GET_SYSTEM_DEFAULT_UILANGUAGE},
+    {"kernel32.dll", "GetSystemDefaultLangID", WIN32_API_GET_SYSTEM_DEFAULT_LANG_ID},
+    {"kernel32.dll", "GetLocaleInfoW", WIN32_API_GET_LOCALE_INFO_W},
+    {"kernel32.dll", "GetLocaleInfoA", WIN32_API_GET_LOCALE_INFO_A},
+    {"kernel32.dll", "GetStringTypeW", WIN32_API_GET_STRING_TYPE_W},
+    {"kernel32.dll", "IsValidLocale", WIN32_API_IS_VALID_LOCALE},
+    {"user32.dll", "RegisterWindowMessageW", WIN32_API_REGISTER_WINDOW_MESSAGE_W},
+    {"user32.dll", "RegisterClassExW", WIN32_API_REGISTER_CLASS_EX_W},
+    {"user32.dll", "CreateWindowExW", WIN32_API_CREATE_WINDOW_EX_W},
+    {"user32.dll", "MessageBoxW", WIN32_API_MESSAGE_BOX_W},
+    {"user32.dll", "FindWindowA", WIN32_API_FIND_WINDOW_A},
+    {"user32.dll", "FindWindowW", WIN32_API_FIND_WINDOW_W},
+    {"user32.dll", "GetClassNameA", WIN32_API_GET_CLASS_NAME_A},
+    {"user32.dll", "GetClassNameW", WIN32_API_GET_CLASS_NAME_W},
+    {"user32.dll", "GetWindowThreadProcessId", WIN32_API_GET_WINDOW_THREAD_PROCESS_ID},
+    {"user32.dll", "IsWindow", WIN32_API_IS_WINDOW},
+    {"user32.dll", "GetActiveWindow", WIN32_API_GET_ACTIVE_WINDOW},
+    {"user32.dll", "GetForegroundWindow", WIN32_API_GET_FOREGROUND_WINDOW},
+    {"user32.dll", "GetSysColor", WIN32_API_GET_SYS_COLOR},
+    {"user32.dll", "LoadCursorW", WIN32_API_LOAD_CURSOR_W},
+    {"user32.dll", "LoadIconW", WIN32_API_LOAD_ICON_W},
+    {"user32.dll", "SetWindowTextW", WIN32_API_SET_WINDOW_TEXT_W},
+    {"user32.dll", "GetWindowTextW", WIN32_API_GET_WINDOW_TEXT_W},
+    {"user32.dll", "GetWindowTextLengthW", WIN32_API_GET_WINDOW_TEXT_LENGTH_W},
+    {"user32.dll", "DrawTextW", WIN32_API_DRAW_TEXT_W},
+    {"user32.dll", "GetMessageW", WIN32_API_GET_MESSAGE_W},
+    {"user32.dll", "PeekMessageW", WIN32_API_PEEK_MESSAGE_W},
+    {"user32.dll", "DispatchMessageW", WIN32_API_DISPATCH_MESSAGE_W},
+    {"user32.dll", "DefWindowProcW", WIN32_API_DEF_WINDOW_PROC_W},
+    {"user32.dll", "PostMessageW", WIN32_API_POST_MESSAGE_W},
+    {"user32.dll", "SendMessageW", WIN32_API_SEND_MESSAGE_W},
+    {"user32.dll", "CharUpperW", WIN32_API_CHAR_UPPER_W},
+    {"user32.dll", "CharLowerW", WIN32_API_CHAR_LOWER_W},
+    {"user32.dll", "CharUpperBuffW", WIN32_API_CHAR_UPPER_BUFF_W},
+    {"user32.dll", "CharLowerBuffW", WIN32_API_CHAR_LOWER_BUFF_W},
+    {"gdi32.dll", "CreateFontW", WIN32_API_CREATE_FONT_W},
+    {"gdi32.dll", "CreateFontIndirectW", WIN32_API_CREATE_FONT_INDIRECT_W},
+    {"gdi32.dll", "GetObjectW", WIN32_API_GET_OBJECT_W},
+    {"gdi32.dll", "GetDeviceCaps", WIN32_API_GET_DEVICE_CAPS},
+    {"gdi32.dll", "CreateCompatibleDC", WIN32_API_CREATE_COMPATIBLE_DC},
+    {"gdi32.dll", "CreateCompatibleBitmap", WIN32_API_CREATE_COMPATIBLE_BITMAP},
+    {"gdi32.dll", "DeleteDC", WIN32_API_DELETE_DC},
+    {"gdi32.dll", "BitBlt", WIN32_API_BIT_BLT},
+    {"gdi32.dll", "GetTextFaceW", WIN32_API_GET_TEXT_FACE_W},
+    {"gdi32.dll", "TextOutW", WIN32_API_TEXT_OUT_W},
+    {"gdi32.dll", "GetTextExtentPoint32W", WIN32_API_GET_TEXT_EXTENT_POINT32_W},
+    {"shell32.dll", "SHGetKnownFolderPath", WIN32_API_SH_GET_KNOWN_FOLDER_PATH},
+    {"shell32.dll", "SHGetSpecialFolderPathW", WIN32_API_SH_GET_SPECIAL_FOLDER_PATH_W},
+    {"shell32.dll", "IsUserAnAdmin", WIN32_API_IS_USER_AN_ADMIN},
+    {"ole32.dll", "OleInitialize", WIN32_API_OLE_INITIALIZE},
+    {"ole32.dll", "OleUninitialize", WIN32_API_OLE_UNINITIALIZE},
+    {"ole32.dll", "CoCreateInstance", WIN32_API_CO_CREATE_INSTANCE},
+    {"imm32.dll", "ImmGetContext", WIN32_API_IMM_GET_CONTEXT},
+    {"imm32.dll", "ImmReleaseContext", WIN32_API_IMM_RELEASE_CONTEXT},
+    {"imm32.dll", "ImmGetOpenStatus", WIN32_API_IMM_GET_OPEN_STATUS},
+    {"imm32.dll", "ImmSetOpenStatus", WIN32_API_IMM_SET_OPEN_STATUS},
+    {"imm32.dll", "ImmGetDefaultIMEWnd", WIN32_API_IMM_GET_DEFAULT_IME_WND},
+    {"imm32.dll", "ImmNotifyIME", WIN32_API_IMM_NOTIFY_IME},
+    {"imm32.dll", "ImmAssociateContext", WIN32_API_IMM_ASSOCIATE_CONTEXT},
+    {"imm32.dll", "ImmGetConversionStatus", WIN32_API_IMM_GET_CONVERSION_STATUS},
+    {"imm32.dll", "ImmSetConversionStatus", WIN32_API_IMM_SET_CONVERSION_STATUS},
+    {"uxtheme.dll", "IsAppThemed", WIN32_API_IS_APP_THEMED},
+    {"uxtheme.dll", "IsThemeActive", WIN32_API_IS_THEME_ACTIVE},
+    {"uxtheme.dll", "OpenThemeData", WIN32_API_OPEN_THEME_DATA},
+    {"uxtheme.dll", "CloseThemeData", WIN32_API_CLOSE_THEME_DATA},
+    {"dwmapi.dll", "DwmIsCompositionEnabled", WIN32_API_DWM_IS_COMPOSITION_ENABLED},
+    {"dwmapi.dll", "DwmExtendFrameIntoClientArea", WIN32_API_DWM_EXTEND_FRAME_INTO_CLIENT_AREA},
+    {"dwmapi.dll", "DwmSetWindowAttribute", WIN32_API_DWM_SET_WINDOW_ATTRIBUTE},
+    {"winmm.dll", "timeGetTime", WIN32_API_TIME_GET_TIME},
+    {"winmm.dll", "PlaySoundW", WIN32_API_PLAY_SOUND_W},
 };
 
 /* ---- small helpers ----------------------------------------------------- */
@@ -1083,9 +1230,22 @@ static int read_user_str(UINT64 cr3, UINT64 va, char *out, UINT32 cap) {
  * one that ever reaches the stack. */
 static int stack_arg(trap_frame_t *f, task_t *t, UINT32 n, UINT64 *out) {
   UINT64 va;
+  UINT32 v32;
 
   if (t == NULL || n < 5u) {
     return -1;
+  }
+  if (t->abi == TASK_ABI_WOW32) {
+    /* A WOW32 stdcall frame has no Win64 shadow space or 8-byte slots:
+     * argument n (1-based) sits at user ESP + 4 + (n-1)*4. Reading it as a
+     * Win64 stack slot picked up unrelated bytes for every forwarded import
+     * with more than four arguments (CreateFileW, RegCreateKeyExW, ...). */
+    va = (f->rsp & 0xFFFFFFFFULL) + 4u + (UINT64)(n - 1u) * 4u;
+    if (user_copy(t->cr3, va, &v32, 4u, 0) != 0) {
+      return -1;
+    }
+    *out = v32;
+    return 0;
   }
   va = f->rsp + 0x28u + (UINT64)(n - 5u) * 8u;
   return user_copy(t->cr3, va, out, 8u, 0);
@@ -2765,6 +2925,7 @@ typedef struct {
   UINT8  painting;
   UINT8  dirty;   /* InvalidateRect asked for a repaint */
   char   title[NWM_TITLE_MAX];
+  char   cls[32];   /* registered class name, for GetClassName */
   UINT64 userdata; /* SetWindowLongPtrA(GWLP_USERDATA) */
   /* The menu attached with SetMenu, and the popup the user has open. The
    * popup is a state the layer keeps, not a separate window. */
@@ -2833,6 +2994,10 @@ typedef struct {
   UINT8       quit_pending;
   UINT32      quit_code;
   UINT32      paint_hwnd;
+  /* imm32 input-method context state (one per process) */
+  UINT32      imm_ctx;
+  UINT32      imm_conv;
+  UINT8       imm_open;
   UINT32      focus_hwnd; /* the window the WM is routing keys to */
   /* A message box: the layer's own modal window, no class and no procedure.
    * While it is up the program is parked inside MessageBoxA, so its events
@@ -3726,6 +3891,7 @@ static void api_create_window(trap_frame_t *f) {
     me->x = (INT32)x;
     me->y = (INT32)y;
     me->bg = c->bg;
+    copy_text(me->cls, sizeof(me->cls), c->name);
     break;
   }
   gui_set_wndproc(t, hwnd, c->wndproc);
@@ -8200,7 +8366,8 @@ static void api_get_proc_address(trap_frame_t *f) {
       return;
     }
     if ((UINT32)id < WIN32_API_COUNT &&
-        (UINT32)id != (UINT32)WIN32_API_DISPATCH_MESSAGE) {
+        (UINT32)id != (UINT32)WIN32_API_DISPATCH_MESSAGE &&
+        (UINT32)id != (UINT32)WIN32_API_DISPATCH_MESSAGE_W) {
       UINT8 code[WIN32_THUNK_LEN];
 
       win32_thunk_bytes((UINT32)id, code);
@@ -8966,7 +9133,7 @@ static const char *const g_builtin_dlls[] = {
   "shell32.dll", "ole32.dll", "msvcrt.dll", "ucrtbase.dll", "ntdll.dll",
   "oleaut32.dll", "comctl32.dll", "comdlg32.dll", "shlwapi.dll",
   "version.dll", "wininet.dll", "winhttp.dll", "vcruntime140.dll",
-  "msvcp140.dll",
+  "msvcp140.dll", "imm32.dll", "uxtheme.dll", "dwmapi.dll", "winmm.dll",
 };
 
 static const char *win32_builtin_dll_name(UINT32 index) {
@@ -11494,6 +11661,13 @@ static const char *win32_shell_folder(UINT32 csidl) {
   case 0x24u: return "C:\\Windows";
   case 0x25u: return "C:\\Windows\\System32";
   case 0x23u: return "C:\\ProgramData";
+  case 0x2au: return "C:\\Program Files (x86)";
+  case 0x1bu: return "C:\\ProgramData";
+  case 0x14u: return "C:\\Windows\\Fonts";
+  case 0x0du: return "C:\\Users\\alice\\Music";
+  case 0x0eu: return "C:\\Users\\alice\\Videos";
+  case 0x27u: return "C:\\Users\\alice\\Pictures";
+  case 0x2eu: return "C:\\Users\\Public\\Documents";
   default:    return "C:\\Users\\alice";
   }
 }
@@ -14009,7 +14183,1178 @@ static void api_lstr_cpyn_w(trap_frame_t *f) {
   f->rax = f->rdi;
 }
 
+
+/* ---- twenty-eighth block: WPS Office compatibility --------------------- */
+
+static int win32_ci_eq(const char *a, const char *b) {
+  while (*a != '\0' && *b != '\0') {
+    if (lower(*a) != lower(*b)) {
+      return 0;
+    }
+    a++;
+    b++;
+  }
+  return *a == '\0' && *b == '\0';
+}
+
+static int win32_str_len(const char *s) {
+  int n = 0;
+
+  while (s != NULL && s[n] != '\0') {
+    n++;
+  }
+  return n;
+}
+
+static const char *const g_zh_day_names[7] = {
+  "星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六",
+};
+static const char *const g_en_day_names[7] = {
+  "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+};
+static const char *const g_zh_day_abbr[7] = {
+  "周日", "周一", "周二", "周三", "周四", "周五", "周六",
+};
+static const char *const g_en_day_abbr[7] = {
+  "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat",
+};
+static const char *const g_zh_month_names[12] = {
+  "一月", "二月", "三月", "四月", "五月", "六月",
+  "七月", "八月", "九月", "十月", "十一月", "十二月",
+};
+static const char *const g_en_month_names[12] = {
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+};
+static const char *const g_en_month_abbr[12] = {
+  "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+};
+
+/* A compact GetLocaleInfo table good enough for WPS' UI language probe and
+ * for the formatting helpers it initialises at startup.  Chinese (zh-CN) and
+ * English (en-US) are both modelled; anything else falls back to en-US. */
+static const char *win32_locale_value(UINT32 lcid, UINT32 type) {
+  UINT32 t = type & 0xFFFFu;
+  int zh = (lcid == 0x0804u || lcid == 0x0404u || lcid == 0x0C04u ||
+            lcid == 0x1004u);
+  UINT32 i;
+
+  if (t >= 0x002Au && t <= 0x0030u) {
+    i = t - 0x002Au;
+    return zh ? g_zh_day_names[i] : g_en_day_names[i];
+  }
+  if (t >= 0x0031u && t <= 0x0037u) {
+    i = t - 0x0031u;
+    return zh ? g_zh_day_abbr[i] : g_en_day_abbr[i];
+  }
+  if (t >= 0x0038u && t <= 0x0043u) {
+    i = t - 0x0038u;
+    return zh ? g_zh_month_names[i] : g_en_month_names[i];
+  }
+  if (t >= 0x0044u && t <= 0x004Fu) {
+    i = t - 0x0044u;
+    return g_en_month_abbr[i];
+  }
+  switch (t) {
+  case 0x0001u: return zh ? "0804" : "0409";
+  case 0x0002u: return zh ? "中文(中国)" : "English (United States)";
+  case 0x0003u: return zh ? "CHS" : "ENU";
+  case 0x0004u: return zh ? "中文" : "English";
+  case 0x0005u: return zh ? "86" : "1";
+  case 0x0006u: return zh ? "中国" : "United States";
+  case 0x0007u: return zh ? "CHN" : "USA";
+  case 0x0008u: return zh ? "中国" : "United States";
+  case 0x0009u: return zh ? "0804" : "0409";
+  case 0x000Au: return zh ? "86" : "1";
+  case 0x000Bu: return zh ? "936" : "1252";
+  case 0x000Cu: return ",";
+  case 0x000Du: return zh ? "1" : "0";
+  case 0x000Eu: return ".";
+  case 0x000Fu: return ",";
+  case 0x0010u: return "3;0";
+  case 0x0011u: return "2";
+  case 0x0012u: return "1";
+  case 0x0013u: return "0";
+  case 0x0014u: return zh ? "¥" : "$";
+  case 0x0015u: return zh ? "CNY" : "USD";
+  case 0x0016u: return ",";
+  case 0x0017u: return ".";
+  case 0x0018u: return zh ? "1" : "0";
+  case 0x0019u: return "2";
+  case 0x001Au: return "0";
+  case 0x001Bu: return "0";
+  case 0x001Cu: return "0";
+  case 0x001Du: return zh ? "yyyy-MM-dd" : "M/d/yyyy";
+  case 0x001Eu: return zh ? "HH:mm:ss" : "H:mm:ss";
+  case 0x001Fu: return zh ? "yyyy/M/d" : "M/d/yyyy";
+  case 0x0020u: return zh ? "yyyy'年'M'月'd'日'" : "dddd, MMMM d, yyyy";
+  case 0x0021u: return "1";
+  case 0x0022u: return "1";
+  case 0x0023u: return "1";
+  case 0x0024u: return "1";
+  case 0x0025u: return "1";
+  case 0x0028u: return zh ? "上午" : "AM";
+  case 0x0029u: return zh ? "下午" : "PM";
+  case 0x0050u: return "";
+  case 0x0051u: return "-";
+  case 0x0052u: return "1";
+  case 0x0053u: return "1";
+  case 0x0054u: return "0";
+  case 0x0055u: return "0";
+  case 0x0056u: return "0";
+  case 0x0057u: return "0";
+  case 0x0059u: return zh ? "zh" : "en";
+  case 0x005Au: return zh ? "CN" : "US";
+  case 0x005Bu: return zh ? "CHN" : "USA";
+  case 0x005Cu: return zh ? "156" : "840";
+  case 0x005Du: return "0";
+  case 0x005Eu: return "0";
+  case 0x005Fu: return "0";
+  case 0x0060u: return "0";
+  case 0x0061u: return "0";
+  case 0x0062u: return "0";
+  case 0x0063u: return "0";
+  case 0x0064u: return "0";
+  case 0x0065u: return "0";
+  case 0x0066u: return "0";
+  case 0x0067u: return "0";
+  case 0x0068u: return "0";
+  case 0x0069u: return "0";
+  case 0x006Au: return "0";
+  case 0x006Bu: return "0";
+  case 0x006Cu: return "0";
+  case 0x006Du: return "0";
+  case 0x006Eu: return "0";
+  case 0x006Fu: return "0";
+  case 0x0070u: return "0";
+  case 0x0071u: return "0";
+  case 0x1001u: return zh ? "Chinese (Simplified)" : "English";
+  case 0x1002u: return zh ? "China" : "United States";
+  case 0x1004u: return zh ? "936" : "1252";
+  case 0x1010u: return "1";
+  case 0x1011u: return zh ? "10008" : "10000";
+  default: return "";
+  }
+}
+
+static UINT32 win32_locale_number(const char *s, UINT32 type) {
+  UINT32 v = 0;
+  UINT32 base = ((type & 0xFFFFu) == 0x0001u) ? 16u : 10u;
+
+  while (*s == ' ') s++;
+  if (base == 16u && *s != '\0') {
+    while (*s != '\0') {
+      char c = *s++;
+      UINT32 d;
+      if (c >= '0' && c <= '9') d = (UINT32)(c - '0');
+      else if (c >= 'a' && c <= 'f') d = (UINT32)(c - 'a' + 10);
+      else if (c >= 'A' && c <= 'F') d = (UINT32)(c - 'A' + 10);
+      else break;
+      v = (v << 4) | d;
+    }
+    return v;
+  }
+  while (*s >= '0' && *s <= '9') {
+    v = v * 10u + (UINT32)(*s - '0');
+    s++;
+  }
+  return v;
+}
+
+static void api_get_locale_info(trap_frame_t *f, int wide) {
+  task_t *t = sched_current();
+  const char *val;
+  UINT64 buf = f->r8;
+  UINT32 cap = (UINT32)f->r9;
+  UINT32 type = (UINT32)f->rdx;
+  UINT32 n;
+
+  if (t == NULL) {
+    f->rax = 0u;
+    return;
+  }
+  val = win32_locale_value((UINT32)f->rdi, type);
+  if ((type & 0x20000000u) != 0u) {
+    UINT32 v = win32_locale_number(val, type);
+
+    if (buf == 0u || cap == 0u) {
+      f->rax = wide ? 2u : 4u;
+      return;
+    }
+    if (cap < (wide ? 2u : 4u)) {
+      t->win32_last_error = 122u;
+      f->rax = 0u;
+      return;
+    }
+    if (wide) {
+      UINT16 w[2];
+      w[0] = (UINT16)(v & 0xFFFFu);
+      w[1] = (UINT16)((v >> 16) & 0xFFFFu);
+      (void)user_copy(t->cr3, buf, w, 4u, 1);
+      f->rax = 2u;
+    } else {
+      (void)user_copy(t->cr3, buf, &v, 4u, 1);
+      f->rax = 4u;
+    }
+    return;
+  }
+  if (wide) {
+    n = win32_copy_out_w(t, 0u, 0u, val) + 1u;
+  } else {
+    n = (UINT32)win32_str_len(val) + 1u;
+  }
+  if (buf == 0u || cap == 0u) {
+    f->rax = n;
+    return;
+  }
+  if (cap < n) {
+    t->win32_last_error = 122u;
+    f->rax = 0u;
+    return;
+  }
+  if (wide) {
+    (void)win32_copy_out_w(t, buf, cap, val);
+  } else {
+    (void)win32_copy_out_a(t, buf, cap, val);
+  }
+  f->rax = n;
+}
+
+static UINT16 win32_string_type_one(UINT32 info, UINT16 ch) {
+  UINT16 out = 0u;
+
+  if (info == 0x0001u) {
+    if (ch < 0x80u) {
+      UINT8 c = (UINT8)ch;
+
+      if (c >= 'A' && c <= 'Z') out = 0x0001u | 0x0080u | 0x0100u;
+      else if (c >= 'a' && c <= 'z') out = 0x0002u | 0x0080u | 0x0100u;
+      else if (c >= '0' && c <= '9') out = 0x0004u | 0x0080u;
+      else if (c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+               c == '\v' || c == '\f') out = 0x0008u;
+      else if (c < 0x20u || c == 0x7Fu) out = 0x0020u;
+      else out = 0x0010u;
+      if (c == ' ' || c == '\t') out |= 0x0040u;
+    } else {
+      out = 0x0100u;
+    }
+  } else if (info == 0x0002u) {
+    out = 0x0001u; /* C2_LEFTTORIGHT */
+  } else if (info == 0x0004u) {
+    out = (ch < 0x80u) ? 0u : 0x8100u; /* C3_IDEOGRAPH | C3_ALPHA */
+  }
+  return out;
+}
+
+static void api_get_string_type_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT16 w[520];
+  UINT32 info = (UINT32)f->rdi;
+  UINT32 i;
+  UINT32 count;
+  UINT32 rn;
+
+  if (t == NULL || f->r9 == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  if ((INT32)f->r8 < 0) {
+    rn = wide_read_user(t, f->rdx, w, 512u);
+    count = rn;
+  } else {
+    count = (UINT32)f->r8;
+    if (count > 512u) count = 512u;
+    rn = wide_read_user(t, f->rdx, w, count + 1u);
+    if (rn > count) rn = count;
+  }
+  for (i = 0u; i < count; i++) {
+    UINT16 ch = (i < rn) ? w[i] : 0u;
+    UINT16 out = win32_string_type_one(info, ch);
+
+    (void)user_copy(t->cr3, f->r9 + (UINT64)i * 2u, &out, 2u, 1);
+  }
+  f->rax = 1u;
+}
+
+static const char *win32_child_class_name(UINT8 kind) {
+  if (kind == 1u) return "Static";
+  if (kind == 2u) return "Button";
+  if (kind == 3u) return "Edit";
+  return "Control";
+}
+
+static const char *win32_window_class_src(win32_gui_t *gu, UINT32 hwnd,
+                                          win32_wnd_t **out_w,
+                                          win32_child_t **out_k) {
+  win32_wnd_t *w = gui_window(gu, hwnd);
+  win32_child_t *k = (w == NULL) ? gui_child(gu, hwnd) : NULL;
+
+  if (out_w != NULL) *out_w = w;
+  if (out_k != NULL) *out_k = k;
+  if (w != NULL) return (w->cls[0] != '\0') ? w->cls : "NovusWindow";
+  if (k != NULL) return win32_child_class_name(k->kind);
+  return NULL;
+}
+
+static void api_get_class_name(trap_frame_t *f, int wide) {
+  task_t *t = sched_current();
+  win32_gui_t *gu = (t != NULL) ? gui_state(t->pid, 0) : NULL;
+  const char *src;
+  UINT32 cap = (UINT32)f->r8;
+  UINT32 len;
+
+  if (gu == NULL || f->rdx == 0u || cap == 0u ||
+      (src = win32_window_class_src(gu, (UINT32)f->rdi, NULL, NULL)) == NULL) {
+    f->rax = 0u;
+    return;
+  }
+  len = (UINT32)win32_str_len(src);
+  if (wide) {
+    f->rax = (UINT64)win32_copy_out_w(t, f->rdx, cap, src);
+  } else {
+    (void)win32_copy_out_a(t, f->rdx, cap, src);
+    f->rax = (len < cap - 1u) ? len : (cap - 1u);
+  }
+}
+
+static void api_find_window(trap_frame_t *f, int wide) {
+  task_t *t = sched_current();
+  win32_gui_t *gu = (t != NULL) ? gui_state(t->pid, 0) : NULL;
+  char cls[64];
+  char title[NWM_TITLE_MAX];
+  UINT32 i;
+
+  cls[0] = '\0';
+  title[0] = '\0';
+  if (t == NULL || gu == NULL) {
+    f->rax = 0u;
+    return;
+  }
+  if (f->rdi != 0u) {
+    if (wide) (void)win32_read_wide_utf8(t, f->rdi, cls, sizeof(cls));
+    else (void)read_user_str(t->cr3, f->rdi, cls, sizeof(cls));
+  }
+  if (f->rdx != 0u) {
+    if (wide) (void)win32_read_wide_utf8(t, f->rdx, title, sizeof(title));
+    else (void)read_user_str(t->cr3, f->rdx, title, sizeof(title));
+  }
+  for (i = 0u; i < WIN32_GUI_MAX_WINDOWS; i++) {
+    win32_wnd_t *w = &gu->wnd[i];
+
+    if (!w->used) continue;
+    if (cls[0] != '\0' && !win32_ci_eq(w->cls, cls)) continue;
+    if (title[0] != '\0' && !win32_ci_eq(w->title, title)) continue;
+    f->rax = w->hwnd;
+    return;
+  }
+  f->rax = 0u;
+}
+
+static void api_register_window_message_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  char s[128];
+  UINT32 h = 0x811C9DC5u;
+  UINT32 i = 0;
+
+  if (t == NULL || f->rdi == 0u ||
+      win32_read_wide_utf8(t, f->rdi, s, sizeof(s)) != 0) {
+    f->rax = 0u;
+    return;
+  }
+  while (s[i] != '\0') {
+    h = (h ^ (UINT8)s[i]) * 16777619u;
+    i++;
+  }
+  f->rax = 0xC000u | (h & 0x3FFFu);
+}
+
+static void api_register_class_ex_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  trap_frame_t g;
+  UINT8 wc[80];
+  char name[64];
+  UINT64 name_va = 0;
+  UINT64 scratch;
+  UINT64 dst = WIN32_ARGV_VA + 0x900ULL;
+
+  if (t == NULL || f->rdi == 0u ||
+      user_copy(t->cr3, f->rdi, wc, sizeof(wc), 0) != 0) {
+    f->rax = 0u;
+    return;
+  }
+  memcpy(&name_va, wc + 0x40, 8);
+  if (name_va == 0u ||
+      win32_read_wide_utf8(t, name_va, name, sizeof(name)) != 0 ||
+      name[0] == '\0') {
+    t->win32_last_error = WIN32_ERROR_INVALID_PARAM;
+    f->rax = 0u;
+    return;
+  }
+  scratch = win32_put_scratch(t, name);
+  if (scratch == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  memcpy(wc + 0x40, &scratch, 8);
+  if (user_copy(t->cr3, dst, wc, sizeof(wc), 1) != 0) {
+    f->rax = 0u;
+    return;
+  }
+  g = *f;
+  g.rdi = dst;
+  api_register_class(&g);
+  *f = g;
+}
+
+static void api_create_window_ex_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  trap_frame_t g;
+  UINT64 s1, s2;
+
+  if (t == NULL || (s1 = wide_arg_scratch(t, f->rdx, 1)) == 0u ||
+      (s2 = wide_arg_scratch(t, f->r8, 0)) == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  g = *f;
+  g.rdx = s1;
+  g.r8 = s2;
+  api_create_window(&g);
+  *f = g;
+}
+
+static void api_message_box_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  trap_frame_t g;
+  UINT64 s1, s2;
+
+  if (t == NULL || (s1 = wide_arg_scratch(t, f->rdx, 0)) == 0u ||
+      (s2 = wide_arg_scratch(t, f->r8, 1)) == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  g = *f;
+  g.rdx = s1;
+  g.r8 = s2;
+  api_message_box(&g);
+  *f = g;
+}
+
+static void api_get_window_thread_process_id(trap_frame_t *f) {
+  task_t *t = sched_current();
+  win32_gui_t *gu = (t != NULL) ? gui_state(t->pid, 0) : NULL;
+  win32_wnd_t *w = NULL;
+  win32_child_t *k = NULL;
+
+  if (t == NULL || gu == NULL ||
+      win32_window_class_src(gu, (UINT32)f->rdi, &w, &k) == NULL) {
+    f->rax = 0u;
+    return;
+  }
+  if (f->rdx != 0u && (w != NULL || k != NULL)) {
+    UINT32 pid = (UINT32)t->pid;
+    (void)user_copy(t->cr3, f->rdx, &pid, 4u, 1);
+  }
+  f->rax = (t->tid != 0u) ? t->tid : 1u;
+}
+
+static void api_get_window_text_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  win32_gui_t *gu = (t != NULL) ? gui_state(t->pid, 0) : NULL;
+  win32_wnd_t *w = NULL;
+  win32_child_t *k = NULL;
+  const char *src;
+  UINT32 cap = (UINT32)f->r8;
+
+  if (t == NULL || gu == NULL || f->rdx == 0u || cap == 0u ||
+      (src = win32_window_class_src(gu, (UINT32)f->rdi, &w, &k)) == NULL ||
+      (w == NULL && k == NULL)) {
+    f->rax = 0u;
+    return;
+  }
+  src = (k != NULL) ? k->text : w->title;
+  f->rax = (UINT64)win32_copy_out_w(t, f->rdx, cap, src);
+}
+
+static void api_get_window_text_length_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  win32_gui_t *gu = (t != NULL) ? gui_state(t->pid, 0) : NULL;
+  win32_wnd_t *w = NULL;
+  win32_child_t *k = NULL;
+  const char *src;
+
+  if (t == NULL || gu == NULL ||
+      (src = win32_window_class_src(gu, (UINT32)f->rdi, &w, &k)) == NULL ||
+      (w == NULL && k == NULL)) {
+    f->rax = 0u;
+    return;
+  }
+  src = (k != NULL) ? k->text : w->title;
+  f->rax = (UINT64)win32_copy_out_w(t, 0u, 0u, src);
+}
+
+static void api_set_window_text_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  trap_frame_t g;
+  UINT64 s;
+
+  if (t == NULL || (s = wide_arg_scratch(t, f->rdx, 0)) == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  g = *f;
+  g.rdx = s;
+  api_set_window_text(&g);
+  *f = g;
+}
+
+static void api_get_sys_color(trap_frame_t *f) {
+  switch ((UINT32)f->rdi) {
+  case 0u:  f->rax = 0x00F0F0F0u; return; /* SCROLLBAR */
+  case 1u:  f->rax = 0x00D77800u; return; /* BACKGROUND (desktop blue) */
+  case 2u:  f->rax = 0x00FFFFFFu; return; /* ACTIVECAPTION */
+  case 4u:  f->rax = 0x00F0F0F0u; return; /* MENU */
+  case 5u:  f->rax = 0x00FFFFFFu; return; /* WINDOW */
+  case 7u:  f->rax = 0x00000000u; return; /* MENUTEXT */
+  case 8u:  f->rax = 0x00000000u; return; /* WINDOWTEXT */
+  case 12u: f->rax = 0x00E6E6E6u; return; /* CAPTION */
+  case 13u: f->rax = 0x00D77800u; return; /* HIGHLIGHT */
+  case 14u: f->rax = 0x00FFFFFFu; return; /* HIGHLIGHTTEXT */
+  case 15u: f->rax = 0x00F0F0F0u; return; /* BTNFACE */
+  case 16u: f->rax = 0x00A0A0A0u; return; /* 3DSHADOW */
+  case 17u: f->rax = 0x00808080u; return; /* GRAYTEXT */
+  case 18u: f->rax = 0x00000000u; return; /* BTNTEXT */
+  case 20u: f->rax = 0x00FFFFFFu; return; /* 3DHILIGHT */
+  case 23u: f->rax = 0x00000000u; return; /* INFOTEXT */
+  case 24u: f->rax = 0x00E1FFFFu; return; /* INFOBK */
+  default:  f->rax = 0x00F0F0F0u; return;
+  }
+}
+
+static void api_load_cursor_icon_w(trap_frame_t *f, int icon) {
+  task_t *t = sched_current();
+  UINT32 id = (UINT32)f->rdx;
+  UINT64 base = icon ? 0x7E000000ULL : 0x7F000000ULL;
+
+  if (t == NULL || f->rdx == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  if (id > 0xFFFFu) {
+    char s[80];
+    UINT32 h = 0x811C9DC5u;
+    UINT32 i = 0;
+
+    if (win32_read_wide_utf8(t, f->rdx, s, sizeof(s)) != 0) {
+      f->rax = 0u;
+      return;
+    }
+    while (s[i] != '\0') {
+      h = (h ^ (UINT8)s[i]) * 16777619u;
+      i++;
+    }
+    id = 0x10000u + (h & 0xFFFFu);
+  }
+  f->rax = base | (UINT64)(id & 0xFFFFu) | ((id & 0xFFFF0000u) ? 0x100000ULL : 0ULL);
+}
+
+static void api_text_out_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  trap_frame_t g;
+  char text[NWM_TEXT_MAX];
+  UINT64 scratch;
+  UINT64 len;
+
+  if (t == NULL || f->r9 == 0u ||
+      win32_read_wide_utf8(t, f->r9, text, sizeof(text)) != 0) {
+    f->rax = 0u;
+    return;
+  }
+  len = (UINT64)win32_str_len(text);
+  scratch = win32_put_scratch(t, text);
+  if (scratch == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  g = *f;
+  g.r9 = scratch;
+  if (user_copy(t->cr3, f->rsp + 0x28ULL, &len, 8u, 1) != 0) {
+    f->rax = 0u;
+    return;
+  }
+  api_text_out(&g);
+  *f = g;
+}
+
+static void api_get_text_extent_point32_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  win32_gui_t *gu = (t != NULL) ? gui_state(t->pid, 1) : NULL;
+  UINT16 w[129];
+  char utf8[512];
+  UINT32 cap;
+  UINT32 wn;
+  UINT32 un;
+  INT32 size[2];
+
+  if (gu == NULL || f->rdx == 0u || f->r9 == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  if ((INT32)f->r8 < 0) {
+    cap = 128u;
+  } else {
+    cap = (UINT32)f->r8;
+    if (cap > 128u) cap = 128u;
+  }
+  wn = wide_read_user(t, f->rdx, w, cap + 1u);
+  if (wn > cap) wn = cap;
+  un = win32_wide_to_utf8(w, wn, utf8, sizeof(utf8));
+  size[0] = measure_text(utf8, un, gu->char_extra);
+  size[1] = 16;
+  (void)user_copy(t->cr3, f->r9, size, sizeof(size), 1);
+  f->rax = 1u;
+}
+
+static void api_draw_text_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  trap_frame_t g;
+  char text[NWM_TEXT_MAX];
+  UINT64 scratch;
+  UINT64 len;
+
+  if (t == NULL || f->rdx == 0u || f->r9 == 0u ||
+      win32_read_wide_utf8(t, f->rdx, text, sizeof(text)) != 0) {
+    f->rax = 0u;
+    return;
+  }
+  len = (UINT64)win32_str_len(text);
+  scratch = win32_put_scratch(t, text);
+  if (scratch == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  g = *f;
+  g.rdx = scratch;
+  g.r8 = len;
+  api_draw_text(&g);
+  *f = g;
+}
+
+static void api_get_text_face_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  char face[64] = "Microsoft YaHei";
+
+  if (t == NULL || f->r8 == 0u || f->rdx == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  f->rax = (UINT64)win32_copy_out_w(t, f->r8, (UINT32)f->rdx, face);
+}
+
+static void api_get_object_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT8 lf[92];
+  UINT16 face[32];
+  INT32 h = -16;
+  UINT32 weight = 400u;
+  UINT32 sn = 0u;
+  UINT32 wn;
+
+  if (t == NULL || f->rdi == 0u || f->r8 == 0u || f->rdx < 92u) {
+    f->rax = 0u;
+    return;
+  }
+  memset(lf, 0, sizeof(lf));
+  memcpy(lf + 0, &h, 4);
+  memcpy(lf + 16, &weight, 4);
+  lf[23] = 1u; /* DEFAULT_CHARSET */
+  sn = 0u;
+  {
+    const char *s = "Microsoft YaHei";
+    while (s[sn] != '\0' && sn + 1u < 32u) sn++;
+  }
+  wn = win32_utf8_to_wide("Microsoft YaHei", sn, face, 31u);
+  face[wn] = 0u;
+  if (user_copy(t->cr3, f->r8, lf, sizeof(lf), 1) != 0) {
+    f->rax = 0u;
+    return;
+  }
+  /* put the face name after the 28-byte LOGFONTW header */
+  {
+    UINT32 i;
+    for (i = 0u; i <= wn && i < 32u; i++) {
+      (void)user_copy(t->cr3, f->r8 + 28u + (UINT64)i * 2u, &face[i], 2u, 1);
+    }
+  }
+  f->rax = 92u;
+}
+
+static void api_get_device_caps(trap_frame_t *f) {
+  switch ((UINT32)f->rdx) {
+  case 8u:   f->rax = 1024u; return; /* HORZRES */
+  case 10u:  f->rax = 768u;  return; /* VERTRES */
+  case 12u:  f->rax = 32u;   return; /* BITSPIXEL */
+  case 14u:  f->rax = 1u;    return; /* PLANES */
+  case 88u:  f->rax = 96u;   return; /* LOGPIXELSX */
+  case 90u:  f->rax = 96u;   return; /* LOGPIXELSY */
+  case 108u: f->rax = 24u;   return; /* COLORRES */
+  default:   f->rax = 0u;    return;
+  }
+}
+
+static void api_char_case_w(trap_frame_t *f, int upper, int buff) {
+  task_t *t = sched_current();
+  UINT16 w[520];
+  UINT32 cap;
+  UINT32 n;
+  UINT32 i;
+
+  if (t == NULL || f->rdi == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  if (!buff && f->rdi <= 0xFFFFu) {
+    f->rax = f->rdi; /* atom: MAKEINTRESOURCE, returned unchanged */
+    return;
+  }
+  if (buff) {
+    cap = (UINT32)f->rdx;
+    if (cap > 511u) cap = 511u;
+    if (cap == 0u) {
+      f->rax = 0u;
+      return;
+    }
+    n = 0u;
+    for (i = 0u; i < cap; i++) {
+      UINT16 c = 0u;
+
+      if (user_copy(t->cr3, f->rdi + (UINT64)i * 2u, &c, 2u, 0) != 0) {
+        break;
+      }
+      w[i] = c;
+      n++;
+    }
+    for (i = 0u; i < n; i++) {
+      if (upper && w[i] >= 'a' && w[i] <= 'z') w[i] = (UINT16)(w[i] - 32u);
+      if (!upper && w[i] >= 'A' && w[i] <= 'Z') w[i] = (UINT16)(w[i] + 32u);
+      (void)user_copy(t->cr3, f->rdi + (UINT64)i * 2u, &w[i], 2u, 1);
+    }
+    f->rax = (UINT64)n;
+    return;
+  }
+  n = wide_read_user(t, f->rdi, w, 512u);
+  for (i = 0u; i < n; i++) {
+    if (upper && w[i] >= 'a' && w[i] <= 'z') w[i] = (UINT16)(w[i] - 32u);
+    if (!upper && w[i] >= 'A' && w[i] <= 'Z') w[i] = (UINT16)(w[i] + 32u);
+  }
+  w[n] = 0u;
+  wide_write_user(t, f->rdi, w);
+  f->rax = f->rdi;
+}
+
+static const UINT8 g_known_folder_local[16] = {
+  0x85, 0x27, 0xB3, 0xF1, 0xBA, 0x6F, 0xCF, 0x4F,
+  0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91
+};
+static const UINT8 g_known_folder_roaming[16] = {
+  0xDB, 0x85, 0xB6, 0x3E, 0xF9, 0x65, 0xF6, 0x4C,
+  0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D
+};
+static const UINT8 g_known_folder_docs[16] = {
+  0xD0, 0x9A, 0xD3, 0xFD, 0x8F, 0x23, 0xAF, 0x46,
+  0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7
+};
+static const UINT8 g_known_folder_desktop[16] = {
+  0x3A, 0xCC, 0xBF, 0xB4, 0x2C, 0xDB, 0x4C, 0x42,
+  0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41
+};
+static const UINT8 g_known_folder_profile[16] = {
+  0x8F, 0x85, 0x6C, 0x5E, 0x22, 0x0E, 0x60, 0x47,
+  0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73
+};
+static const UINT8 g_known_folder_pfiles[16] = {
+  0xB6, 0x63, 0x5E, 0x90, 0xBF, 0xC1, 0x4E, 0x49,
+  0xB2, 0x9C, 0x65, 0xB7, 0x32, 0xD3, 0xD2, 0x1A
+};
+static const UINT8 g_known_folder_pfiles86[16] = {
+  0xEF, 0x40, 0x5A, 0x7C, 0xFB, 0xA0, 0xFC, 0x4B,
+  0x87, 0x4A, 0xC0, 0xF2, 0xE0, 0xB9, 0xFA, 0x8E
+};
+static const UINT8 g_known_folder_windows[16] = {
+  0x04, 0xF4, 0x8B, 0xF3, 0x43, 0x1D, 0xF2, 0x42,
+  0x93, 0x05, 0x67, 0xDE, 0x0B, 0x28, 0xFC, 0x23
+};
+static const UINT8 g_known_folder_fonts[16] = {
+  0xB7, 0x8C, 0x22, 0xFD, 0x11, 0xAE, 0xE3, 0x4A,
+  0x86, 0x4C, 0x16, 0xF3, 0x91, 0x0A, 0xB8, 0xFE
+};
+
+static int win32_guid_eq(const UINT8 *a, const UINT8 *b) {
+  UINT32 i;
+
+  for (i = 0u; i < 16u; i++) {
+    if (a[i] != b[i]) return 0;
+  }
+  return 1;
+}
+
+static const char *win32_known_folder_path(const UINT8 *guid) {
+  if (win32_guid_eq(guid, g_known_folder_roaming)) return "C:\\Users\\alice\\AppData\\Roaming";
+  if (win32_guid_eq(guid, g_known_folder_docs)) return "C:\\Users\\alice\\Documents";
+  if (win32_guid_eq(guid, g_known_folder_desktop)) return "C:\\Users\\alice\\Desktop";
+  if (win32_guid_eq(guid, g_known_folder_profile)) return "C:\\Users\\alice";
+  if (win32_guid_eq(guid, g_known_folder_pfiles)) return "C:\\Program Files";
+  if (win32_guid_eq(guid, g_known_folder_pfiles86)) return "C:\\Program Files (x86)";
+  if (win32_guid_eq(guid, g_known_folder_windows)) return "C:\\Windows";
+  if (win32_guid_eq(guid, g_known_folder_fonts)) return "C:\\Windows\\Fonts";
+  (void)g_known_folder_local;
+  return "C:\\Users\\alice\\AppData\\Local";
+}
+
+static void api_sh_get_known_folder_path(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT8 guid[16];
+  const char *path;
+  UINT16 w[260];
+  UINT32 sn = 0u;
+  UINT32 wn;
+  win32_alloc_t *a;
+
+  if (t == NULL || f->r9 == 0u || f->rdi == 0u ||
+      user_copy(t->cr3, f->rdi, guid, sizeof(guid), 0) != 0) {
+    f->rax = 0x80070057u; /* E_INVALIDARG */
+    return;
+  }
+  path = win32_known_folder_path(guid);
+  while (path[sn] != '\0') sn++;
+  wn = win32_utf8_to_wide(path, sn, w, 259u);
+  w[wn] = 0u;
+  a = arena_carve(t, (wn + 1u) * 2u + 16u);
+  if (a == NULL) {
+    f->rax = 0x8007000Eu; /* E_OUTOFMEMORY */
+    return;
+  }
+  (void)user_copy(t->cr3, a->va, w, (wn + 1u) * 2u, 1);
+  {
+    UINT64 out = a->va;
+    (void)user_copy(t->cr3, f->r9, &out, 8u, 1);
+  }
+  f->rax = 0u; /* S_OK */
+}
+
+static void api_sh_get_special_folder_path_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  const char *path;
+
+  if (t == NULL || f->rdx == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  path = win32_shell_folder((UINT32)f->r8);
+  (void)win32_copy_out_w(t, f->rdx, 260u, path);
+  f->rax = 1u;
+}
+
+static void api_co_create_instance(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT64 ppv = 0u;
+  UINT64 zero = 0u;
+
+  if (t != NULL && stack_arg(f, t, 5u, &ppv) == 0 && ppv != 0u) {
+    (void)user_copy(t->cr3, ppv, &zero, 8u, 1);
+  }
+  /* No COM class factory is registered yet: return the documented
+   * REGDB_E_CLASSNOTREG so callers can fall back to their built-in path. */
+  f->rax = 0x80040154u;
+}
+
+static void api_imm_simple(trap_frame_t *f, UINT32 which) {
+  task_t *t = sched_current();
+  win32_gui_t *gu = (t != NULL) ? gui_state(t->pid, 1) : NULL;
+
+  if (which == 1u) { /* ImmGetContext */
+    if (gu == NULL) {
+      f->rax = 0u;
+      return;
+    }
+    if (gu->imm_ctx == 0u) {
+      gu->imm_ctx = 0x45000001u;
+      gu->imm_open = 1u;
+    }
+    f->rax = gu->imm_ctx;
+  } else if (which == 2u) { /* ImmGetOpenStatus */
+    f->rax = (gu != NULL) ? gu->imm_open : 0u;
+  } else if (which == 3u) { /* ImmSetOpenStatus */
+    if (gu != NULL) gu->imm_open = (f->rdx != 0u) ? 1u : 0u;
+    f->rax = 1u;
+  } else if (which == 4u) { /* ImmGetDefaultIMEWnd */
+    if (gu != NULL && gui_window(gu, (UINT32)f->rdi) != NULL) {
+      f->rax = f->rdi;
+    } else {
+      f->rax = 0u;
+    }
+  } else if (which == 5u) { /* ImmAssociateContext */
+    UINT64 old = (gu != NULL) ? gu->imm_ctx : 0u;
+    if (gu != NULL && f->rdx != 0u) gu->imm_ctx = (UINT32)f->rdx;
+    f->rax = old;
+  } else if (which == 6u) { /* ImmGetConversionStatus */
+    UINT32 conv = (gu != NULL) ? gu->imm_conv : 0u;
+    UINT32 sentence = 0u;
+    if (f->rdx != 0u) (void)user_copy(t->cr3, f->rdx, &conv, 4u, 1);
+    if (f->r8 != 0u) (void)user_copy(t->cr3, f->r8, &sentence, 4u, 1);
+    f->rax = 1u;
+  } else if (which == 7u) { /* ImmSetConversionStatus */
+    if (gu != NULL) gu->imm_conv = (UINT32)f->rdx;
+    f->rax = 1u;
+  } else {
+    f->rax = 1u; /* ReleaseContext / NotifyIME */
+  }
+}
+
+static void api_dwm_is_composition_enabled(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT32 on = 1u;
+
+  if (t == NULL || f->rdi == 0u) {
+    f->rax = 0x80070057u;
+    return;
+  }
+  (void)user_copy(t->cr3, f->rdi, &on, 4u, 1);
+  f->rax = 0u;
+}
+
+static int win32_api_wps(trap_frame_t *f, UINT32 api) {
+  task_t *t = sched_current();
+
+  switch (api) {
+  case WIN32_API_GET_USER_DEFAULT_UILANGUAGE:
+  case WIN32_API_GET_SYSTEM_DEFAULT_UILANGUAGE:
+  case WIN32_API_GET_SYSTEM_DEFAULT_LANG_ID:
+    f->rax = 0x0409u; /* en-US, consistent with the existing LCID calls */
+    return 1;
+  case WIN32_API_GET_LOCALE_INFO_W:
+    api_get_locale_info(f, 1);
+    return 1;
+  case WIN32_API_GET_LOCALE_INFO_A:
+    api_get_locale_info(f, 0);
+    return 1;
+  case WIN32_API_GET_STRING_TYPE_W:
+    api_get_string_type_w(f);
+    return 1;
+  case WIN32_API_IS_VALID_LOCALE: {
+    UINT32 lcid = (UINT32)f->rdi;
+    f->rax = (lcid == 0x0409u || lcid == 0x0804u || lcid == 0x0404u ||
+             lcid == 0x0C04u || lcid == 0x1004u) ? 1u : 0u;
+    return 1;
+  }
+  case WIN32_API_REGISTER_WINDOW_MESSAGE_W:
+    api_register_window_message_w(f);
+    return 1;
+  case WIN32_API_REGISTER_CLASS_EX_W:
+    api_register_class_ex_w(f);
+    return 1;
+  case WIN32_API_CREATE_WINDOW_EX_W:
+    api_create_window_ex_w(f);
+    return 1;
+  case WIN32_API_MESSAGE_BOX_W:
+    api_message_box_w(f);
+    return 1;
+  case WIN32_API_FIND_WINDOW_A:
+    api_find_window(f, 0);
+    return 1;
+  case WIN32_API_FIND_WINDOW_W:
+    api_find_window(f, 1);
+    return 1;
+  case WIN32_API_GET_CLASS_NAME_A:
+    api_get_class_name(f, 0);
+    return 1;
+  case WIN32_API_GET_CLASS_NAME_W:
+    api_get_class_name(f, 1);
+    return 1;
+  case WIN32_API_GET_WINDOW_THREAD_PROCESS_ID:
+    api_get_window_thread_process_id(f);
+    return 1;
+  case WIN32_API_IS_WINDOW: {
+    win32_gui_t *gu = (t != NULL) ? gui_state(t->pid, 0) : NULL;
+    f->rax = (gu != NULL &&
+              (gui_window(gu, (UINT32)f->rdi) != NULL ||
+               gui_child(gu, (UINT32)f->rdi) != NULL)) ? 1u : 0u;
+    return 1;
+  }
+  case WIN32_API_GET_ACTIVE_WINDOW:
+  case WIN32_API_GET_FOREGROUND_WINDOW: {
+    win32_gui_t *gu = (t != NULL) ? gui_state(t->pid, 0) : NULL;
+    f->rax = (gu != NULL && gui_window(gu, gu->focus_hwnd) != NULL)
+              ? gu->focus_hwnd : 0u;
+    return 1;
+  }
+  case WIN32_API_GET_SYS_COLOR:
+    api_get_sys_color(f);
+    return 1;
+  case WIN32_API_LOAD_CURSOR_W:
+    api_load_cursor_icon_w(f, 0);
+    return 1;
+  case WIN32_API_LOAD_ICON_W:
+    api_load_cursor_icon_w(f, 1);
+    return 1;
+  case WIN32_API_SET_WINDOW_TEXT_W:
+    api_set_window_text_w(f);
+    return 1;
+  case WIN32_API_GET_WINDOW_TEXT_W:
+    api_get_window_text_w(f);
+    return 1;
+  case WIN32_API_GET_WINDOW_TEXT_LENGTH_W:
+    api_get_window_text_length_w(f);
+    return 1;
+  case WIN32_API_DRAW_TEXT_W:
+    api_draw_text_w(f);
+    return 1;
+  case WIN32_API_GET_MESSAGE_W:
+    api_get_message(f);
+    return 1;
+  case WIN32_API_PEEK_MESSAGE_W: {
+    /* PeekMessageW(LPMSG, HWND, min, max, remove) puts the MSG pointer in
+     * RCX, unlike the layer's historic PeekMessageA import order (HWND in
+     * RCX). Swap them into gui_pull's GetMessage-shaped frame. */
+    trap_frame_t g = *f;
+
+    g.rdi = f->rdx;
+    g.rdx = f->rdi;
+    api_peek_message(&g);
+    *f = g;
+    return 1;
+  }
+  case WIN32_API_DISPATCH_MESSAGE_W:
+  case WIN32_API_DEF_WINDOW_PROC_W:
+    api_def_window_proc(f);
+    return 1;
+  case WIN32_API_POST_MESSAGE_W:
+    api_post_message(f);
+    return 1;
+  case WIN32_API_SEND_MESSAGE_W:
+    api_send_message(f);
+    return 1;
+  case WIN32_API_CHAR_UPPER_W:
+    api_char_case_w(f, 1, 0);
+    return 1;
+  case WIN32_API_CHAR_LOWER_W:
+    api_char_case_w(f, 0, 0);
+    return 1;
+  case WIN32_API_CHAR_UPPER_BUFF_W:
+    api_char_case_w(f, 1, 1);
+    return 1;
+  case WIN32_API_CHAR_LOWER_BUFF_W:
+    api_char_case_w(f, 0, 1);
+    return 1;
+  case WIN32_API_CREATE_FONT_W:
+  case WIN32_API_CREATE_FONT_INDIRECT_W:
+    f->rax = (f->rdi != 0u) ? 0x43000001u : 0u;
+    return 1;
+  case WIN32_API_GET_OBJECT_W:
+    api_get_object_w(f);
+    return 1;
+  case WIN32_API_GET_DEVICE_CAPS:
+    api_get_device_caps(f);
+    return 1;
+  case WIN32_API_CREATE_COMPATIBLE_DC:
+    f->rax = 0x50000001u;
+    return 1;
+  case WIN32_API_CREATE_COMPATIBLE_BITMAP:
+    f->rax = 0x43000002u;
+    return 1;
+  case WIN32_API_DELETE_DC:
+    f->rax = 1u;
+    return 1;
+  case WIN32_API_BIT_BLT:
+    f->rax = 1u;
+    return 1;
+  case WIN32_API_GET_TEXT_FACE_W:
+    api_get_text_face_w(f);
+    return 1;
+  case WIN32_API_TEXT_OUT_W:
+    api_text_out_w(f);
+    return 1;
+  case WIN32_API_GET_TEXT_EXTENT_POINT32_W:
+    api_get_text_extent_point32_w(f);
+    return 1;
+  case WIN32_API_SH_GET_KNOWN_FOLDER_PATH:
+    api_sh_get_known_folder_path(f);
+    return 1;
+  case WIN32_API_SH_GET_SPECIAL_FOLDER_PATH_W:
+    api_sh_get_special_folder_path_w(f);
+    return 1;
+  case WIN32_API_IS_USER_AN_ADMIN:
+    f->rax = 1u;
+    return 1;
+  case WIN32_API_OLE_INITIALIZE:
+  case WIN32_API_OLE_UNINITIALIZE:
+    f->rax = 0u;
+    return 1;
+  case WIN32_API_CO_CREATE_INSTANCE:
+    api_co_create_instance(f);
+    return 1;
+  case WIN32_API_IMM_GET_CONTEXT:
+    api_imm_simple(f, 1);
+    return 1;
+  case WIN32_API_IMM_RELEASE_CONTEXT:
+    api_imm_simple(f, 0);
+    return 1;
+  case WIN32_API_IMM_GET_OPEN_STATUS:
+    api_imm_simple(f, 2);
+    return 1;
+  case WIN32_API_IMM_SET_OPEN_STATUS:
+    api_imm_simple(f, 3);
+    return 1;
+  case WIN32_API_IMM_GET_DEFAULT_IME_WND:
+    api_imm_simple(f, 4);
+    return 1;
+  case WIN32_API_IMM_NOTIFY_IME:
+    api_imm_simple(f, 0);
+    return 1;
+  case WIN32_API_IMM_ASSOCIATE_CONTEXT:
+    api_imm_simple(f, 5);
+    return 1;
+  case WIN32_API_IMM_GET_CONVERSION_STATUS:
+    api_imm_simple(f, 6);
+    return 1;
+  case WIN32_API_IMM_SET_CONVERSION_STATUS:
+    api_imm_simple(f, 7);
+    return 1;
+  case WIN32_API_IS_APP_THEMED:
+  case WIN32_API_IS_THEME_ACTIVE:
+    f->rax = 1u;
+    return 1;
+  case WIN32_API_OPEN_THEME_DATA:
+    f->rax = 0x46000001u;
+    return 1;
+  case WIN32_API_CLOSE_THEME_DATA:
+    f->rax = 0u;
+    return 1;
+  case WIN32_API_DWM_IS_COMPOSITION_ENABLED:
+    api_dwm_is_composition_enabled(f);
+    return 1;
+  case WIN32_API_DWM_EXTEND_FRAME_INTO_CLIENT_AREA:
+    f->rax = 0u; /* S_OK */
+    return 1;
+  case WIN32_API_DWM_SET_WINDOW_ATTRIBUTE:
+    f->rax = 0u; /* S_OK */
+    return 1;
+  case WIN32_API_TIME_GET_TIME:
+    f->rax = (UINT64)(UINT32)(sched_ticks() * 10u);
+    return 1;
+  case WIN32_API_PLAY_SOUND_W:
+    f->rax = 1u;
+    return 1;
+  default:
+    return 0;
+  }
+}
+
 static void win32_api_ext(task_t *t, trap_frame_t *f, UINT32 api) {
+  if (win32_api_wps(f, api)) {
+    return;
+  }
   switch (api) {
   case WIN32_API_GET_MODULE_HANDLE_W:
     api_get_module_handle_w(f);
@@ -14749,7 +16094,8 @@ void win32_thunk_bytes(UINT32 api_id, UINT8 out[WIN32_THUNK_LEN]) {
  * in the program's own ring, so its IAT entry points at the stub page
  * instead of a thunk. */
 UINT64 win32_api_entry(UINT32 api_id) {
-  if (api_id == (UINT32)WIN32_API_DISPATCH_MESSAGE) {
+  if (api_id == (UINT32)WIN32_API_DISPATCH_MESSAGE ||
+      api_id == (UINT32)WIN32_API_DISPATCH_MESSAGE_W) {
     return WIN32_GUI_STUB_VA;
   }
   return WIN32_THUNK_VA + (UINT64)api_id * WIN32_THUNK_LEN;

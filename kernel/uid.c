@@ -80,7 +80,11 @@ UINT32 uid_caps_for(const char *name) {
    * task's keystrokes or the kernel's trap frames. The time zone is a
    * separate bit again, so `date` needs both. */
   if (name[0] == 'n' && name[1] == 's' && name[2] == 'h' && name[3] == '\0') {
-    return caps | UID_CAP_GPU | UID_CAP_DIAG | UID_CAP_TIME;
+    /* SESSION: the text console shell is the login surface on a text-only
+     * system (server edition / no-desktop boot). On the graphical desktop
+     * session_handle still refuses every non-manager caller, so the cap
+     * only unlocks the console path. */
+    return caps | UID_CAP_GPU | UID_CAP_DIAG | UID_CAP_TIME | UID_CAP_SESSION;
   }
   /* The JPEG viewer decodes into its own vmem objects: the pixel buffer and
    * the decoder scratch both come from SYS_VMEM_ALLOC / SYS_VMEM_MAP, and

@@ -7,6 +7,7 @@
  */
 
 #include "apps.h"
+#include "boot_menu.h"
 #if CONFIG_NOVUS_APPS
 #include "apps_blobs.h"
 #endif
@@ -289,8 +290,12 @@ static int name_is(const char *a, const char *b) {
  * being installed has no account yet). Names, not table positions - the
  * setup app shifted every index once already. */
 static int app_is_bootstrap(const char *name) {
+  /* The text console shell is the login surface on a text-only system
+   * (server edition / no-desktop boot): it must start before anyone has
+   * logged in, because it is what asks for the account. */
   return name_is(name, "session") || name_is(name, "setup") ||
-         name_is(name, "oobe");
+         name_is(name, "oobe") ||
+         (g_console_session != 0 && name_is(name, "nsh"));
 }
 #endif
 
@@ -524,6 +529,10 @@ static const app_t g_win32[] = {
      * path helpers and CommandLineToArgvW. Prints PASS/FAIL to the console
      * and draws the same rows in a window for the QEMU screenshot. */
     {"compatdemo.exe", k_app_compatdemo_exe, &k_app_compatdemo_exe_len},
+    /* WPS Office compatibility self-test: Unicode window/message/GDI path,
+     * zh-CN/en-US locale info, shell known folders, OLE/IMM32/uxtheme/DWM/
+     * winmm and the Kingsoft registry layout. */
+    {"wpsdemo.exe", k_app_wpsdemo_exe, &k_app_wpsdemo_exe_len},
     /* Not runnable, and here to say so out loud: a real 32-bit PE image and a
      * 16-bit .COM. Opening either has to produce the loader's one honest
      * rejection line rather than a silent nothing. */

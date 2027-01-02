@@ -7,6 +7,13 @@
 #define SESSION_OP_SETUP  1u
 #define SESSION_OP_LOGIN  2u
 #define SESSION_OP_LOGOUT 3u
+/* Read-only queries for the text console: STATE returns a bitmask
+ * (1 live, 2 logged in, 4 account record ready); WHOAMI copies the
+ * current account name ("root" on a live medium) into username and
+ * returns its length. */
+#define SESSION_OP_STATE  4u
+#define SESSION_OP_WHOAMI 5u
+#define SESSION_OP_ACCEPT_TERMS 6u
 
 #define SESSION_NAME_MAX 31u
 #define SESSION_PASS_MAX 63u
@@ -23,7 +30,7 @@ typedef struct {
 _Static_assert(sizeof(session_req_t) == 100u, "session request ABI drift");
 
 void session_init(void);
-int session_handle(const session_req_t *req, UINT64 caller_pid);
+int session_handle(session_req_t *req, UINT64 caller_pid);
 int session_logged_in(void);
 int session_power_allowed(UINT64 caller_pid);
 

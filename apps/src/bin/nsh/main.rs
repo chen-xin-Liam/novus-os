@@ -341,27 +341,177 @@ fn render_line(win: &mut wm::Win, text: &[u8], color: u32, skip: &mut usize, y: 
 }
 
 fn build_prompt(shell: &shell::Shell, buf: &mut [u8]) -> usize {
-    let mut n = 0;
-    for &b in b"user@novus:" {
-        if n + 1 < buf.len() {
-            buf[n] = b;
-            n += 1;
+    shell.prompt(buf)
+}
+
+/// Linux-style coloured prompt for the text console: green `user@novus:`,
+/// blue `/cwd`, default white terminator (`#` for root, `$` otherwise).
+/// Returns (raw_len including ANSI escapes, visible_len for cursor math).
+fn build_console_prompt(shell: &shell::Shell, raw: &mut [u8],
+                        vis: &mut [u8]) -> (usize, usize) {
+    let user: &[u8] = match shell.get_var(b"USER") {
+        Some(v) if !v.is_empty() => v,
+        _ => b"user",
+    };
+    let cwd = &shell.cwd[..shell.cwd_len];
+    let mut rn = 0usize;
+    let mut vn = 0usize;
+    for &b in b"\x1b[92m" {
+        if rn < raw.len() { raw[rn] = b; rn += 1; }
+    }
+    for &b in user.iter().chain(b"@novus:".iter()) {
+        if rn < raw.len() { raw[rn] = b; rn += 1; }
+        if vn < vis.len() { vis[vn] = b; vn += 1; }
+    }
+    for &b in b"\x1b[94m" {
+        if rn < raw.len() { raw[rn] = b; rn += 1; }
+    }
+    for &b in cwd.iter() {
+        if rn < raw.len() { raw[rn] = b; rn += 1; }
+        if vn < vis.len() { vis[vn] = b; vn += 1; }
+    }
+    for &b in b"\x1b[0m" {
+        if rn < raw.len() { raw[rn] = b; rn += 1; }
+    }
+    let suffix: &[u8] = if user == b"root" { b"# " } else { b"$ " };
+    for &b in suffix.iter() {
+        if rn < raw.len() { raw[rn] = b; rn += 1; }
+        if vn < vis.len() { vis[vn] = b; vn += 1; }
+    }
+    (rn, vn)
+}
+
+/// Read one line from the text console for the login prompt. `mask` hides
+/// the typed characters (password). Returns the byte length; an empty line
+/// on Enter gives 0, Ctrl-C clears and returns 0.
+fn con_prompt_line(prompt: &[u8], buf: &mut [u8], mask: bool) -> usize {
+    sys::console_write(prompt);
+    let mut n = 0usize;
+    loop {
+        let mut chunk = [0u8; 32];
+        let r = sys::console_read(&mut chunk) as usize;
+        if r == 0 {
+            sys::sleep_ticks(1);
+            continue;
+        }
+        let mut k = 0usize;
+        while k < r {
+            let b = chunk[k];
+            k += 1;
+            match b {
+                0x0d | 0x0a => {
+                    sys::console_write(b"\r\n");
+                    return n;
+                }
+                0x7f | 0x08 => {
+                    if n > 0 {
+                        n -= 1;
+                        sys::console_write(b"\x08 \x08");
+                    }
+                }
+                0x15 => {
+                    while n > 0 {
+                        n -= 1;
+                        sys::console_write(b"\x08 \x08");
+                    }
+                }
+                0x03 => {
+                    sys::console_write(b"^C\r\n");
+                    return 0;
+                }
+                c if c >= 0x20 => {
+                    if n < buf.len() {
+                        buf[n] = c;
+                        n += 1;
+                        if mask {
+                            sys::console_write(b"*");
+                        } else {
+                            sys::console_write(&[c]);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
-    let cwd = truncate_utf8(&shell.cwd[..shell.cwd_len], buf.len() - n - 1);
-    for &b in &shell.cwd[..cwd] {
-        if n + 1 < buf.len() {
-            buf[n] = b;
-            n += 1;
+}
+
+/// Text-console login gate, called once before the REPL starts.
+///
+/// Live medium: the session is already authenticated (session_init marks a
+/// live root logged in) and the shell runs as root without asking. An
+/// installed system asks for the account's user name and password; a text
+/// install that has no account yet walks through creating the local
+/// account first (the same SESSION_OP_SETUP the graphical first-boot
+/// wizard uses, with the Terms of Use accepted on the console).
+fn console_login(shell: &mut shell::Shell) {
+    let state = sys::session_state();
+    if state < 0 {
+        return; /* no session service: keep the old behaviour */
+    }
+    let live = state & 1 != 0;
+    let logged = state & 2 != 0;
+    let ready = state & 4 != 0;
+    let mut user = [0u8; 32];
+    let mut pass = [0u8; 64];
+    if !live && !logged {
+        if ready {
+            loop {
+                let un = con_prompt_line(b"novus login: ", &mut user, false);
+                if un == 0 {
+                    continue;
+                }
+                let pn = con_prompt_line(b"Password: ", &mut pass, true);
+                let rc = sys::session(2, &user, un, &pass, pn);
+                pass = [0u8; 64];
+                if rc == 0 {
+                    break;
+                }
+                if rc == -3 {
+                    sys::console_write(b"\x1b[91mLogin locked, try again later\x1b[0m\r\n");
+                } else {
+                    sys::console_write(b"\x1b[91mLogin incorrect\x1b[0m\r\n");
+                }
+            }
+        } else {
+            sys::console_write(
+                b"First boot: create the local account\r\n");
+            loop {
+                let un = con_prompt_line(b"New username: ", &mut user, false);
+                if un == 0 {
+                    sys::console_write(b"\x1b[91mThe name cannot be empty\x1b[0m\r\n");
+                    continue;
+                }
+                let pn = con_prompt_line(b"New password: ", &mut pass, true);
+                if pn == 0 {
+                    sys::console_write(b"\x1b[91mThe password cannot be empty\x1b[0m\r\n");
+                    continue;
+                }
+                let mut again = [0u8; 64];
+                let an = con_prompt_line(b"Confirm password: ", &mut again, true);
+                if an != pn || again[..an] != pass[..pn] {
+                    sys::console_write(b"\x1b[91mThe passwords do not match\x1b[0m\r\n");
+                    pass = [0u8; 64];
+                    continue;
+                }
+                let _ = sys::session_accept_terms();
+                let rc = sys::session(1, &user, un, &pass, pn);
+                pass = [0u8; 64];
+                if rc == 0 {
+                    break;
+                }
+                sys::console_write(b"\x1b[91mAccount setup failed (code ");
+                let mut b = [0u8; 12];
+                let s = ui::fmt_u32(rc.unsigned_abs() as u32, &mut b);
+                sys::console_write(s.as_bytes());
+                sys::console_write(b")\x1b[0m\r\n");
+            }
         }
     }
-    for &b in b"$ " {
-        if n + 1 < buf.len() {
-            buf[n] = b;
-            n += 1;
-        }
+    if let Some((name, n)) = sys::session_whoami() {
+        let s = core::str::from_utf8(&name[..n]).unwrap_or("user");
+        shell.set_var(b"USER", s.as_bytes());
     }
-    n
 }
 
 fn render(
@@ -1002,6 +1152,14 @@ fn console_mode() -> ! {
     let mut input = [0u8; INPUT_MAX];
     let mut ilen = 0usize;
 
+    /* Hand the display over to the shell: clears the kernel boot log off
+     * the screen and routes later log lines to the serial line only. */
+    sys::call(27u64, 2u64, 0u64, 0u64, 0u64);
+    /* Text console login gate: live medium goes straight to the root
+     * shell, an installed system asks for the account. Runs before the
+     * banner so the login prompt is the first thing on the screen. */
+    console_login(&mut shell);
+
     sys::console_write(b"\x1b[2J\x1b[H");
     sys::console_write(b"\x1b[36mNovus OS nsh (console)\x1b[0m - type 'help'.\r\n");
 
@@ -1033,14 +1191,12 @@ fn console_mode() -> ! {
     let mut hd_ran = false;
 
     loop {
-        let plen = build_prompt(&shell, &mut prompt);
-        /* The kernel counts ESC[G columns in characters, and a CJK path in the
-         * prompt is one character per 3 bytes, so hand it the character count
-         * rather than the byte length. */
-        let pcols = con_chars(&prompt[..plen]);
-        sys::console_write(b"\x1b[36m");
+        let mut vis_prompt = [0u8; 128];
+        let (plen, vlen) = build_console_prompt(&shell, &mut prompt, &mut vis_prompt);
+        /* The kernel counts ESC[G columns in characters; ANSI colour
+         * escapes in `prompt` are not visible cells, so use `vis_prompt`. */
+        let pcols = con_chars(&vis_prompt[..vlen]);
         sys::console_write(&prompt[..plen]);
-        sys::console_write(b"\x1b[0m");
         icre = 0;
 
         /* Read one command line, with in-line editing. */

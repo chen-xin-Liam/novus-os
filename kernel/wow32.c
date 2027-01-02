@@ -275,6 +275,136 @@ static const wow_api_t g_api[] = {
   {"kernel32.dll", "InitializeCriticalSectionEx", 3, 1},
   {"kernel32.dll", "SetFileAttributesW",       2, 1},
   {"kernel32.dll", "NovusImportStub",          0, 1},
+  /* UU Remote setup (4.52.1.7989) import surface. The official installer is
+   * an x86 NSIS/unicode binary; every named import it lists has a row here so
+   * the loader never falls back to the zero-arg generic stub and corrupts the
+   * stdcall stack. Rows naming an API already in win32.c forward to that
+   * implementation through win32_api_lookup(); the rest are safe placeholders
+   * returning ERROR_CALL_NOT_IMPLEMENTED until their real handlers land.
+   * wsprintfA/W are cdecl varargs, so their caller cleans the stack: nargs=0
+   * (ret 0) is the correct thunk, not a stack count. */
+  {"advapi32.dll", "RegEnumValueW", 8, 0},
+  {"advapi32.dll", "RegEnumKeyW", 4, 0},
+  {"advapi32.dll", "RegDeleteValueW", 2, 0},
+  {"advapi32.dll", "RegDeleteKeyW", 2, 0},
+  {"advapi32.dll", "AdjustTokenPrivileges", 6, 0},
+  {"advapi32.dll", "LookupPrivilegeValueW", 3, 0},
+  {"advapi32.dll", "OpenProcessToken", 3, 0},
+  {"advapi32.dll", "RegCreateKeyExW", 9, 0},
+  {"shell32.dll", "SHGetPathFromIDListW", 2, 0},
+  {"shell32.dll", "SHBrowseForFolderW", 1, 0},
+  {"shell32.dll", "SHGetFileInfoW", 5, 0},
+  {"shell32.dll", "ShellExecuteExW", 1, 0},
+  {"ole32.dll", "CoCreateInstance", 5, 0},
+  {"ole32.dll", "OleUninitialize", 0, 0},
+  {"ole32.dll", "OleInitialize", 1, 0},
+  {"ole32.dll", "IIDFromString", 2, 0},
+  {"comctl32.dll", "ImageList_Destroy", 1, 0},
+  {"comctl32.dll", "InitCommonControls", 0, 0},
+  {"comctl32.dll", "ImageList_AddMasked", 3, 0},
+  {"comctl32.dll", "ImageList_Create", 5, 0},
+  {"user32.dll", "MessageBoxIndirectW", 1, 0},
+  {"user32.dll", "GetDlgItemTextW", 4, 0},
+  {"user32.dll", "SetDlgItemTextW", 3, 0},
+  {"user32.dll", "CreatePopupMenu", 0, 0},
+  {"user32.dll", "AppendMenuW", 4, 0},
+  {"user32.dll", "TrackPopupMenu", 7, 0},
+  {"user32.dll", "OpenClipboard", 1, 0},
+  {"user32.dll", "EmptyClipboard", 0, 0},
+  {"user32.dll", "SetClipboardData", 2, 0},
+  {"user32.dll", "CloseClipboard", 0, 0},
+  {"user32.dll", "IsWindowVisible", 1, 0},
+  {"user32.dll", "CallWindowProcW", 5, 0},
+  {"user32.dll", "GetMessagePos", 0, 0},
+  {"user32.dll", "CheckDlgButton", 3, 0},
+  {"user32.dll", "LoadCursorW", 2, 0},
+  {"user32.dll", "SetCursor", 1, 0},
+  {"user32.dll", "GetSysColor", 1, 0},
+  {"user32.dll", "SetWindowPos", 7, 0},
+  {"user32.dll", "GetWindowLongW", 2, 0},
+  {"user32.dll", "IsWindowEnabled", 1, 0},
+  {"user32.dll", "SetClassLongW", 3, 0},
+  {"user32.dll", "GetSystemMenu", 2, 0},
+  {"user32.dll", "EnableMenuItem", 3, 0},
+  {"user32.dll", "GetWindowRect", 2, 0},
+  {"user32.dll", "ScreenToClient", 2, 0},
+  {"user32.dll", "EndDialog", 2, 0},
+  {"user32.dll", "RegisterClassW", 1, 0},
+  {"user32.dll", "SystemParametersInfoW", 4, 0},
+  {"user32.dll", "CharPrevW", 2, 0},
+  {"user32.dll", "GetClassInfoW", 3, 0},
+  {"user32.dll", "DialogBoxParamW", 5, 0},
+  {"user32.dll", "CharNextW", 1, 0},
+  {"user32.dll", "ExitWindowsEx", 2, 0},
+  {"user32.dll", "DestroyWindow", 1, 0},
+  {"user32.dll", "CreateDialogParamW", 5, 0},
+  {"user32.dll", "SetTimer", 4, 0},
+  {"user32.dll", "SetWindowTextW", 2, 0},
+  {"user32.dll", "PostQuitMessage", 1, 0},
+  {"user32.dll", "SetForegroundWindow", 1, 0},
+  {"user32.dll", "ShowWindow", 2, 0},
+  {"user32.dll", "wsprintfW", 0, 0},
+  {"user32.dll", "SendMessageTimeoutW", 7, 0},
+  {"user32.dll", "FindWindowExW", 4, 0},
+  {"user32.dll", "IsWindow", 1, 0},
+  {"user32.dll", "GetDlgItem", 2, 0},
+  {"user32.dll", "SetWindowLongW", 3, 0},
+  {"user32.dll", "LoadImageW", 6, 0},
+  {"user32.dll", "GetDC", 1, 0},
+  {"user32.dll", "ReleaseDC", 2, 0},
+  {"user32.dll", "EnableWindow", 2, 0},
+  {"user32.dll", "InvalidateRect", 3, 0},
+  {"user32.dll", "SendMessageW", 4, 0},
+  {"user32.dll", "DefWindowProcW", 4, 0},
+  {"user32.dll", "BeginPaint", 2, 0},
+  {"user32.dll", "GetClientRect", 2, 0},
+  {"user32.dll", "FillRect", 3, 0},
+  {"user32.dll", "DrawTextW", 5, 0},
+  {"user32.dll", "EndPaint", 2, 0},
+  {"user32.dll", "CharNextA", 1, 0},
+  {"user32.dll", "wsprintfA", 0, 0},
+  {"user32.dll", "DispatchMessageW", 1, 0},
+  {"user32.dll", "CreateWindowExW", 12, 0},
+  {"user32.dll", "PeekMessageW", 5, 0},
+  {"user32.dll", "GetSystemMetrics", 1, 0},
+  {"gdi32.dll", "GetDeviceCaps", 2, 0},
+  {"gdi32.dll", "SetBkColor", 2, 0},
+  {"gdi32.dll", "SelectObject", 2, 0},
+  {"gdi32.dll", "DeleteObject", 1, 0},
+  {"gdi32.dll", "CreateBrushIndirect", 1, 0},
+  {"gdi32.dll", "CreateFontIndirectW", 1, 0},
+  {"gdi32.dll", "SetBkMode", 2, 0},
+  {"gdi32.dll", "SetTextColor", 2, 0},
+  {"kernel32.dll", "lstrcmpiA", 2, 0},
+  {"kernel32.dll", "GlobalLock", 1, 0},
+  {"kernel32.dll", "GlobalUnlock", 1, 0},
+  {"kernel32.dll", "GetDiskFreeSpaceW", 5, 0},
+  {"kernel32.dll", "lstrcpynW", 3, 0},
+  {"kernel32.dll", "lstrlenW", 1, 0},
+  {"kernel32.dll", "SetErrorMode", 1, 0},
+  {"kernel32.dll", "GetVersionExW", 1, 0},
+  {"kernel32.dll", "GetWindowsDirectoryW", 2, 0},
+  {"kernel32.dll", "SetEnvironmentVariableW", 2, 0},
+  {"kernel32.dll", "SetCurrentDirectoryW", 1, 0},
+  {"kernel32.dll", "MoveFileW", 2, 0},
+  {"kernel32.dll", "GetFullPathNameW", 4, 0},
+  {"kernel32.dll", "GetShortPathNameW", 3, 0},
+  {"kernel32.dll", "SearchPathW", 6, 0},
+  {"kernel32.dll", "CompareFileTime", 2, 0},
+  {"kernel32.dll", "SetFileTime", 4, 0},
+  {"kernel32.dll", "lstrcmpW", 2, 0},
+  {"kernel32.dll", "ExpandEnvironmentStringsW", 3, 0},
+  {"kernel32.dll", "GlobalFree", 1, 0},
+  {"kernel32.dll", "GlobalAlloc", 2, 0},
+  {"kernel32.dll", "WritePrivateProfileStringW", 4, 0},
+  {"kernel32.dll", "GetPrivateProfileStringW", 6, 0},
+  {"kernel32.dll", "lstrlenA", 1, 0},
+  {"kernel32.dll", "SetFilePointer", 4, 0},
+  {"kernel32.dll", "MulDiv", 3, 0},
+  {"kernel32.dll", "lstrcpyA", 2, 0},
+  {"kernel32.dll", "MoveFileExW", 3, 0},
+  {"kernel32.dll", "lstrcatW", 2, 0},
+  {"kernel32.dll", "GetSystemDirectoryW", 2, 0},
 };
 
 enum {
@@ -337,9 +467,15 @@ int wow32_ordinal_lookup(const char *dll, UINT32 ordinal, UINT32 *nargs,
                          UINT32 *win32_id, UINT8 *direct) {
   const char *fn;
 
-  if (!dll_is(dll, "shell32.dll")) return -1;
-  if (ordinal == 680u) fn = "SHGetKnownFolderPath";
-  else return -1;
+  if (dll_is(dll, "shell32.dll") && ordinal == 680u) {
+    fn = "SHGetKnownFolderPath";
+  } else if (dll_is(dll, "comctl32.dll") && ordinal == 17u) {
+    /* UU Remote setup imports COMCTL32!#17; on Windows this ordinal is
+     * InitCommonControls (zero stdcall arguments). */
+    fn = "InitCommonControls";
+  } else {
+    return -1;
+  }
   return wow32_api_lookup(dll, fn, nargs, win32_id, direct);
 }
 
@@ -741,6 +877,13 @@ void wow32_syscall(trap_frame_t *f) {
     trap_frame_t tf;
     UINT32 id = g_ids[api];
 
+    if (id == 0xFFFFFFFFu) {
+      /* Known import with a correct stdcall thunk but no Win32 handler yet:
+       * fail cleanly instead of feeding an invalid id to win32_syscall. */
+      t->win32_last_error = 120u; /* ERROR_CALL_NOT_IMPLEMENTED */
+      f->rax = 0u;
+      return;
+    }
     memset(&tf, 0, sizeof(tf));
     tf.rdi = (UINT64)a[0];
     tf.rsi = (UINT64)a[1];

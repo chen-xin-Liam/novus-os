@@ -18,18 +18,18 @@
 
 ### 2. sysinfo 服务接口（`kernel/sysinfo.h`、`kernel/sysinfo.c`）
 
-- 新增 `SYSINFO_REQ_TUNE=0x0325` 与 `SYSINFO_RSP_TUNE=0x0326`。
+- 新增 `SYSINFO_REQ_TUNE=0x0329` 与 `SYSINFO_RSP_TUNE=0x032A`（0x0325/0x0326 已由任务管理器监控 `MONITOR` 占用）。
 - 请求 `sysinfo_tune_t`（16 字节，`pid/id/set/value`）：`set=0` 查询、`set=1` 应用；任务 ID 的 `pid=0` 表示调用者自身，`TUNE_ID_MODE` 忽略 pid 修改/查询全局模式。
 - 回复 `sysinfo_tune_rsp_t`（40 字节）：目标 pid、能力位图、全局模式、任务类别、配置/生效时间片、分发次数、累计 tick、全局基础片。应用后同一往返返回最新快照，客户端无需二次查询。
 - 管理端可对任意存活 pid 调优，普通应用也可经此接口查询全局模式；非法 id/越界值/不存在任务统一返回错误回复。
 
 ### 3. NUC 系统调用（`kernel/svc.h`、`kernel/svc.c`、`kernel/trap.c`、`apps/src/sys.rs`）
 
-- 新增 `SYS_TUNE=84`，服务操作表升至 `SVC_OP_MAX=84`，登记 `[SYS_TUNE] = {84, "tune", 0, 0, SVC_A_OPAQUE, 0}`（经服务端口，不走 trap 传输列表）。
+- 新增 `SYS_TUNE=89`，服务操作表升至 `SVC_OP_MAX=89`（84 已由 `SYS_NVGPU` 占用），登记 `[SYS_TUNE] = {89, "tune", 0, 0, SVC_A_OPAQUE, 0}`（经服务端口，不走 trap 传输列表）。
 - 系统调用参数：`rdi=id, rsi=set, rdx=value`，只能作用于当前进程自身；`TUNE_ID_MODE` 只允许查询，修改返回 `SVC_EPERM`，全局模式修改仅经 sysinfo。
 - 返回 0 成功、`SVC_EINVAL` 参数非法、`SVC_ENOENT` 目标不存在；查询 PRIO/SLICE 返回当前值。
 - Rust `sys.rs` 增加 `TUNE_*` 常量与 `tune(id,set,value)` 封装；`sinfo.rs` 增加 `TuneRsp`（编译期断言 40 字节）、`tune()` / `tune_set()` 客户端。
-- `scripts/check_svc_abi.py` 的 `op_max` 断言随 ABI 更新为 84。
+- `scripts/check_svc_abi.py` 的 `op_max` 断言随 ABI 更新为 89。
 
 ### 4. 宿主测试与修复（`scripts/sched-selftest.c`）
 
@@ -42,10 +42,11 @@
 - 本机 Windows/MinGW：`make all -j4` exit=0（EFI 链接成功）。
 - `bash scripts/sched-selftest.sh` exit=0（foreground 80:40、tuning 与线程描述符宿主断言全过）。
 - `bash scripts/svc-abi-selftest.sh` exit=0（2067 checks / 0 failures，100 万 fuzz 用例）。
-- `python3 scripts/check_svc_abi.py` 17/17 PASS（84 行注册表稠密、0 洞、transport 与 Rust 列表一致）。
+- `python3 scripts/check_svc_abi.py` 17/17 PASS（`SVC_OP_MAX=89`，0..89 注册表稠密、0 洞、transport 与 Rust 列表一致）。
 - `bash scripts/display-selftest.sh` exit=0（`[ND] selftest PASS`）；`bash scripts/blkdev-selftest.sh` exit=0（20 checks passed）。
 - `python3 scripts/check_components.py` 21/23，2 项为既有 OOBE/installer terms 失败，与本次改动无关。
 - 本次未改图形界面，未做 QEMU 截图；GPG 签名提交、推送 fork 并向上游开 PR。
+- 按审查意见同步上游 `main`（`b98753d0a8`）解决 `docs/系统能力完成度总表.md` 冲突并统一编号后复验：`make all -j4` exit=0；`python3 scripts/check_svc_abi.py` 17/17（`SVC_OP_MAX=89`，90 行注册表 0 洞）；`bash scripts/sched-selftest.sh` PASS；`bash scripts/svc-abi-selftest.sh` 2067 checks / 0 failures。
 
 ## 边界（如实）
 

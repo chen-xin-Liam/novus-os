@@ -69,7 +69,7 @@
 /* ExitProcess .. GetTextMetricsA, indexed by id. Every id now has exactly one
  * row: GetLocalTime stopped aliasing GetSystemTime when the kernel grew a
  * time zone, so this counts ids and rows at once. */
-#define WIN32_API_COUNT 381u
+#define WIN32_API_COUNT 452u
 
 /* TEB field offsets, as the x64 ABI defines them: the self pointer at 0x30,
  * ClientId at 0x40 with both ids pointer-wide, StackBase/StackLimit at
