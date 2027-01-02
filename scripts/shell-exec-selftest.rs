@@ -16,6 +16,8 @@
 
 #![allow(static_mut_refs)]
 
+#[path = "../apps/src/archive.rs"]
+pub mod archive;
 #[path = "../apps/src/fs.rs"]
 pub mod fs;
 #[path = "../apps/src/ipc.rs"]

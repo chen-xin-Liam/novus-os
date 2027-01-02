@@ -481,6 +481,8 @@ OPTIONAL_SHELL = (
     # ARM64 port shared layers (Desktop terminal + Server console command
     # engine, framebuffer drawing and 5x7 text) run natively on the host.
     "arm64-port-selftest.sh",
+    # Built-in archive readers: ZIP, tar/tar.gz, 7z LZMA2, RAR4/RAR5.
+    "archive-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",
