@@ -2324,10 +2324,11 @@ static void sys_localtime(trap_frame_t *f) {
       user_copy(t->cr3, f->rdi, &now, sizeof(now), 1) == 0) f->rax = 0;
 }
 
-/* The renderer may be using a TrueType face whose ASCII advance is not the
- * bitmap font's 6 px (Noto Sans SC gives 8 px for 'A'). Applications that
- * place a caret or wrap a line need the same advance the renderer uses, so
- * publish the first 256 codepoints once instead of guessing. */
+/* The renderer may be using an outline face whose ASCII advance is not the
+ * bitmap font's 6 px (Novus Sans gives 10 px for 'A'), or a built-in mono
+ * face whose ASCII cell is 8 px. Applications that place a caret or wrap a
+ * line need the same advance the renderer uses, so publish the first 256
+ * codepoints once instead of guessing. */
 static void sys_font_table(trap_frame_t *f) {
   static int  logged;
   UINT16      table[256];

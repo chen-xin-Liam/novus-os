@@ -447,6 +447,10 @@ tpd 后台启停/状态；回环 TCP 宿主机回归 35/35、make all 与 check_
 | v2.1 | 2027-01-02 | 第 701 批：WPS Office 兼容层扩展（71 个新 Win32 API，WIN32_API_COUNT 381→452；Unicode 窗口/消息/GDI、zh-CN locale、KnownFolder、OLE 回退、IMM32、uxtheme/DWM/winmm）与原生样例 wpsdemo.exe（67 checks）+ scripts/win32_wps_test.py 宿主回归；make all exit=0（0 warning）、check_svc_abi 17/17、win32_wps_test 3/3 OK、宿主机 ci_host 198 PASS/0 FAIL；本机无 QEMU 未做 wpsdemo 实机运行截图，真实完整 WPS 安装运行仍未支持。 |
 <<<<<<< integration
 | v2.2 | 2027-01-02 | 第 702 批：启动引导流程完善——引导菜单超时可配置（默认 3s，1..30s 持久化）、默认项记忆（桌面/仅命令行）、启动故障简易诊断（运行标记+阶段/失败计数，D/F1 诊断卡片，Live 不落盘）；新增 boot_cfg 模块与 boot-cfg-selftest 80 checks，make all exit=0、ci_host 199 PASS/0 FAIL；本机无 QEMU 未做实机截图。 |
+<<<<<<< integration
 =======
 | v2.2 | 2027-01-02 | 第 703 批：系统自托管服务管理——kernel/service_mgr.c/.h 管理 ftpd/smbd/novusd 启停/重启/开机自启/状态查询，持久化 services.cfg，新增 SYS_SVCMGR=90、nsh svcmgr/service 与图形服务管理器操作；service-mgr-selftest 82 checks 0 failures，make all exit=0，check_svc_abi 17/17，ci_host 199 PASS/0 FAIL；本机无 QEMU 未做实机截图。 |
 >>>>>>> pr-136
+=======
+| v2.3 | 2027-01-02 | 第 704 批：字体渲染修复与内置多套无衬线/等宽字体。`graphics/nd_ttf.c` 增加小字（≤24 px）直段网格拟合、Latin 前进四舍五入、合成粗体与加载失败回滚，并修复 scale=5 栅格倍率；`graphics/nd_font.c` 统一 16 行行盒与第 13 行 ASCII 基线，按实际字体计算前进宽度；`graphics/nd_font_builtin.S` 内嵌 OFL Noto Sans SC 子集，内置 `sans`/`sans-bold`/`mono`/`mono-compact` 四族与 `user` 投放族，支持 `/Novus/fonts/font.cfg` 开机选择。验证：`make all -j4` exit=0（NOVUS.EFI 15,962,152 B）、`display-selftest.sh` PASS（新增字体断言）、`scripts/ci_host.py` 199 PASS/0 FAIL；本机无 QEMU 未做启动截图。 |
+>>>>>>> pr-137

@@ -521,6 +521,11 @@ void nd_blit_alpha(nd_surface_t *dst, INT32 x, INT32 y,
 #define ND_GLYPH_H 7
 #define ND_FONT_ADV 6
 #define ND_FONT_LINE 9
+/* Row where the 5x7 ASCII bitmap starts inside the shared 16-row text
+ * cell. Row 13 is the cap bottom, the same baseline Unifont's 8x16 Latin
+ * uses; the old flush-bottom placement (row 15) made mixed text look
+ * like the Latin half had slipped downwards. */
+#define ND_BITMAP_ASCII_TOP 7u
 
 /* Everything outside ASCII is a 16x16 (full width) or 8x16 (half width)
  * bitmap from the generated Unicode table: one height, independent of the

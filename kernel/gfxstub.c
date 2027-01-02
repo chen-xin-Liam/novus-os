@@ -81,6 +81,17 @@ void nd_text_limit(nd_surface_t *s, INT32 x, INT32 y, const char *text,
 const UINT8 *nd_font_rows(UINT8 ch) { (void)ch; return 0; }
 int nd_font_load_from(struct novusfs_fs *fs) { (void)fs; return -1; }
 int nd_font_load_ttf(struct novusfs_fs *fs) { (void)fs; return -1; }
+void nd_font_set_builtin_face(const UINT8 *data, UINT64 size) {
+  (void)data; (void)size;
+}
+void nd_font_init_builtin(struct novusfs_fs *fs) { (void)fs; }
+UINT32 nd_font_face_count(void) { return 0u; }
+const char *nd_font_face_id(UINT32 index) { (void)index; return 0; }
+const char *nd_font_face_label(UINT32 index) { (void)index; return 0; }
+int nd_font_select(const char *id) { (void)id; return -1; }
+int nd_font_select_index(UINT32 index) { (void)index; return -1; }
+const char *nd_font_current_id(void) { return ""; }
+const char *nd_font_current_label(void) { return ""; }
 int nd_ttf_active(void) { return 0; }
 const char *nd_ttf_family(void) { return ""; }
 
