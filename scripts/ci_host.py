@@ -19,6 +19,7 @@ REQUIRED_SHELL = (
 OPTIONAL_SHELL = (
     "boot-cfg-selftest.sh",
     "hotkey-selftest.sh",
+    "inputcfg-selftest.sh",
     "notify-selftest.sh",
     "nuc-selftest.sh", "novusfs-super-selftest.sh", "novusfs-wal-recovery-selftest.sh",
     "novusfs-trim-selftest.sh",
