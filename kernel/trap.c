@@ -701,8 +701,16 @@ static void sys_fs_stat(trap_frame_t *f) {
   UINT32 ino;
   UINT64 size;
   UINT16 mode;
-  if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0 ||
-      (ino = vfs_resolve_path(path, &fs)) == 0 || fs == NULL ||
+  UINT32 rflags = 0u;
+  if (t == NULL || !session_logged_in() || user_path(t, f->rdi, path) != 0) {
+    f->rax = fs_fail(t);
+    return;
+  }
+  /* rdx bit0 asks for lstat semantics: inspect a final symlink itself rather
+   * than following it. Every other bit is reserved and refused. */
+  if ((f->rdx & ~1ULL) != 0u) { f->rax = SVC_EINVAL; return; }
+  if ((f->rdx & 1u) != 0u) rflags = VFS_RESOLVE_NOFOLLOW_FINAL;
+  if ((ino = vfs_resolve_path_flags(path, &fs, rflags)) == 0 || fs == NULL ||
       fs->stat(fs, ino, &size, &mode) != 0) { f->rax = fs_fail(t); return; }
   memset(&out, 0, sizeof(out));
   out.size = size;
@@ -830,7 +838,7 @@ static void sys_fs_unlink(trap_frame_t *f) {
     f->rax = fs_fail(t);
     return;
   }
-  ino = vfs_resolve_path(path, &fs);
+  ino = vfs_resolve_path_flags(path, &fs, VFS_RESOLVE_NOFOLLOW_FINAL);
   if (ino != 0u && sched_fs_busy(fs, ino)) {
     f->rax = (UINT64)(INT64)SVC_EBUSY;
     return;
@@ -856,7 +864,7 @@ static void sys_fs_rmdir(trap_frame_t *f) {
   if (t == NULL || !session_logged_in()) { f->rax = SVC_EACCES; return; }
   rc = user_path(t, f->rdi, path);
   if (rc != 0) { f->rax = (INT64)rc; return; }
-  ino = vfs_resolve_path(path, &fs);
+  ino = vfs_resolve_path_flags(path, &fs, VFS_RESOLVE_NOFOLLOW_FINAL);
   if (ino != 0u && sched_fs_busy(fs, ino)) { f->rax = SVC_EBUSY; return; }
   f->rax = (INT64)vfs_mount_rmdir_path(path);
 }
@@ -954,6 +962,42 @@ static void sys_fs_link(trap_frame_t *f) {
   f->rax = (UINT64)(INT64)rc;
 }
 
+static void sys_fs_symlink(trap_frame_t *f) {
+  task_t *t = sched_current();
+  char target[FS_PATH_MAX], linkpath[FS_PATH_MAX];
+  int rc;
+
+  if (t == NULL || !session_logged_in()) { f->rax = fs_fail(t); return; }
+  rc = user_path(t, f->rdi, target);
+  if (rc == 0) rc = user_path(t, f->rsi, linkpath);
+  if (rc != 0) { f->rax = (UINT64)(INT64)rc; return; }
+  f->rax = (UINT64)(INT64)vfs_mount_symlink_code(target, linkpath);
+}
+
+static void sys_fs_readlink(trap_frame_t *f) {
+  task_t *t = sched_current();
+  char path[FS_PATH_MAX];
+  char target[VFS_SYMLINK_MAX + 1u];
+  UINT64 cap = f->rdx;
+  int rc, copy_n;
+
+  if (t == NULL || !session_logged_in()) { f->rax = fs_fail(t); return; }
+  rc = user_path(t, f->rdi, path);
+  if (rc != 0) { f->rax = (UINT64)(INT64)rc; return; }
+  if (f->rsi == 0u || cap == 0u || cap > VFS_SYMLINK_MAX) {
+    f->rax = SVC_EINVAL;
+    return;
+  }
+  rc = vfs_mount_readlink_path(path, target, VFS_SYMLINK_MAX);
+  if (rc < 0) { f->rax = (UINT64)(INT64)rc; return; }
+  copy_n = (UINT64)rc > cap ? (int)cap : rc;
+  if (user_copy(t->cr3, f->rsi, target, (UINT64)copy_n, 1) != 0) {
+    f->rax = SVC_EFAULT;
+    return;
+  }
+  f->rax = (UINT64)copy_n;
+}
+
 /* Rename (move) a path. Inode numbers are only meaningful inside one back
  * end, so the two paths must resolve to the same mount; when they do not the
  * answer is FS_EXDEV rather than a flat failure, because the operation is
@@ -971,8 +1015,8 @@ static void sys_fs_rename(trap_frame_t *f) {
   }
   {
     vfs_fs_t *src_fs = NULL, *dst_fs = NULL;
-    UINT32 src = vfs_resolve_path(from, &src_fs);
-    UINT32 dst = vfs_resolve_path(to, &dst_fs);
+    UINT32 src = vfs_resolve_path_flags(from, &src_fs, VFS_RESOLVE_NOFOLLOW_FINAL);
+    UINT32 dst = vfs_resolve_path_flags(to, &dst_fs, VFS_RESOLVE_NOFOLLOW_FINAL);
     if (src_fs == dst_fs && dst != 0u && src != dst && sched_fs_busy(dst_fs, dst)) {
       f->rax = (UINT64)(INT64)SVC_EBUSY;
       return;
@@ -2445,6 +2489,8 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_UNLINK, "unlink", sys_fs_unlink},
     {SYS_RENAME, "rename", sys_fs_rename},
     {SYS_LINK, "link", sys_fs_link},
+    {SYS_SYMLINK, "symlink", sys_fs_symlink},
+    {SYS_READLINK, "readlink", sys_fs_readlink},
     {SYS_OPENAT, "openat", sys_fs_openat},
     {SYS_PREAD, "pread", sys_fs_pread},
     {SYS_PWRITE, "pwrite", sys_fs_pwrite},

@@ -56,6 +56,12 @@ pub fn good() -> u32 { pal().success }
 pub fn warn() -> u32 { pal().warn }
 pub fn danger() -> u32 { pal().danger }
 
+/// Symbolic links get their own colour so they never read as a folder or a
+/// regular file: cool violet on light, mint on the dark theme.
+pub fn link_color() -> u32 {
+    if is_dark() { 0x004FD1C5 } else { 0x007C3AED }
+}
+
 pub fn accent() -> u32 {
     let a = ACCENT.load(Ordering::Relaxed);
 

@@ -5,6 +5,7 @@ use crate::sys;
 const PATH_MAX: usize = 256;
 pub const MODE_FILE: u16 = 1;
 pub const MODE_DIR: u16 = 2;
+pub const MODE_LINK: u16 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -244,19 +245,40 @@ pub const ERR_DENIED: i64 = -2;
 /// The raw result of a stat: 0 on success, ERR_DENIED when the session gate
 /// refused the call, -1 when the path does not exist.
 pub fn stat_code(path: &str) -> i64 {
+    stat_code_flags(path, 0)
+}
+
+/// Like `stat_code`, but inspects a final symbolic link itself instead of
+/// following it (SYS_STAT rdx bit0).
+pub fn lstat_code(path: &str) -> i64 {
+    stat_code_flags(path, 1)
+}
+
+fn stat_code_flags(path: &str, flags: u64) -> i64 {
     let Some(bytes) = path_arg(path) else {
         return -1;
     };
     let mut out = Stat { size: 0, mode: 0, pad: [0; 6] };
-    let rc = sys::call(12, bytes.as_ptr() as u64, &mut out as *mut Stat as u64, 0, 0);
+    let rc = sys::call(12, bytes.as_ptr() as u64, &mut out as *mut Stat as u64, flags, 0);
     let _keep_alive = bytes;
     if rc == 0 { 0 } else { rc }
 }
 
 pub fn stat(path: &str) -> Option<Stat> {
+    stat_flags(path, 0)
+}
+
+/// Metadata of the final path component without following a symbolic link.
+/// `mode == MODE_LINK` and `size == len(target)` for a symlink; intermediate
+/// symlinks are still followed.
+pub fn lstat(path: &str) -> Option<Stat> {
+    stat_flags(path, 1)
+}
+
+fn stat_flags(path: &str, flags: u64) -> Option<Stat> {
     let bytes = path_arg(path)?;
     let mut out = Stat { size: 0, mode: 0, pad: [0; 6] };
-    let rc = sys::call(12, bytes.as_ptr() as u64, &mut out as *mut Stat as u64, 0, 0);
+    let rc = sys::call(12, bytes.as_ptr() as u64, &mut out as *mut Stat as u64, flags, 0);
     let _keep_alive = bytes;
     if rc == 0 { Some(out) } else { None }
 }
@@ -440,6 +462,26 @@ pub fn link(from: &str, to: &str) -> i64 {
     let a = match checked_path(from) { Ok(bytes) => bytes, Err(code) => return code };
     let b = match checked_path(to) { Ok(bytes) => bytes, Err(code) => return code };
     sys::call(54, a.as_ptr() as u64, b.as_ptr() as u64, 0, 0)
+}
+
+/// Create a symbolic link at `link` holding `target` verbatim (SYS_SYMLINK).
+/// `target` need not exist and may be relative to the link's parent.
+pub fn symlink(target: &str, link: &str) -> i64 {
+    let a = match checked_path(target) { Ok(bytes) => bytes, Err(code) => return code };
+    let b = match checked_path(link) { Ok(bytes) => bytes, Err(code) => return code };
+    sys::call(91, a.as_ptr() as u64, b.as_ptr() as u64, 0, 0)
+}
+
+/// Read the target bytes of a symbolic link without following it (SYS_READLINK).
+/// Returns the copied byte count, or a negative service errno (EINVAL when the
+/// path is not a symlink, ENOENT when it does not exist).
+pub fn readlink(path: &str, buf: &mut [u8]) -> i64 {
+    if buf.is_empty() {
+        return sys::SVC_EINVAL;
+    }
+    let bytes = match checked_path(path) { Ok(bytes) => bytes, Err(code) => return code };
+    let cap = buf.len().min(255);
+    sys::call(92, bytes.as_ptr() as u64, buf.as_mut_ptr() as u64, cap as u64, 0)
 }
 
 pub fn umount(path: &str) -> bool {

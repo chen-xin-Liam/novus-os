@@ -50,6 +50,9 @@ OPTIONAL_SHELL = (
     # off the image, duplicates and directory sources must be refused, and a
     # name past EXT4_NAME_MAX must be rejected instead of clamped to 255 bytes.
     "ext4-link-selftest.sh",
+    # Symbolic links on ext4: fast inline targets (<= 60 bytes in i_block)
+    # and slow extent-backed targets, readlink, lookup and duplicate refusal.
+    "ext4-symlink-selftest.sh",
     # The generated UI string table is binary-searched by UTF-8 bytes, so it
     # has to stay sorted and every row has to be reachable. One hand-added row
     # sat two places late, which made three English labels unfindable, and the
@@ -391,6 +394,10 @@ OPTIONAL_SHELL = (
     "vfs-trunc-selftest.sh",
     "vfs-space-selftest.sh",
     "vfs-append-selftest.sh",
+    # Symbolic links end-to-end through NovusFS -> VFS -> mount path layer:
+    # symlink/readlink/lstat, relative/absolute/dir/chain following,
+    # dangling/loop refusal, link-only rename/unlink and remount persistence.
+    "vfs-symlink-selftest.sh",
     "vfs-longpath-selftest.sh",
     "vfs-dotleaf-selftest.sh",
     # The path walk handed "." and ".." to the back end as ordinary names, so

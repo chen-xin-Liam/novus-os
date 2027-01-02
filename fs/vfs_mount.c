@@ -145,7 +145,8 @@ int vfs_mount_remove(const char *path) {
   return -1;
 }
 
-UINT32 vfs_resolve_path(const char *path, vfs_fs_t **out_fs) {
+static UINT32 resolve_path_impl(const char *path, vfs_fs_t **out_fs,
+                                UINT32 flags) {
   /* One frame per directory the walk has entered. ".." has to land in the
    * volume that actually holds the parent, which is not always the volume the
    * current directory is on: /disk0 is a mount point, so its ".." is back on
@@ -158,96 +159,193 @@ UINT32 vfs_resolve_path(const char *path, vfs_fs_t **out_fs) {
     UINT32    ino;
   };
   struct walk_frame stack[VFS_MAX_DEPTH];
-  UINT32     depth = 1u;
-  char       acc[VFS_PATH_MAX];
-  const char *p = path;
-  vfs_fs_t   *fs = vfs_root();
-  UINT32      cur;
-  UINTN       alen = 0;
+  char       work[VFS_PATH_MAX];
+  char       target[VFS_SYMLINK_MAX + 1u];
+  UINT32     hops = 0u;
+  UINTN      wlen = 0u;
+  int        follow_final = (flags & VFS_RESOLVE_NOFOLLOW_FINAL) == 0u;
 
-  if (fs == NULL || path == NULL) {
+  if (path == NULL) {
     return 0;
   }
-  cur = fs->root;
-  acc[0] = '\0';
-  stack[0].alen = 0u;
-  stack[0].fs = fs;
-  stack[0].ino = cur;
-  if (out_fs != NULL) {
-    *out_fs = fs;
-  }
-  while (*p != '\0') {
-    char          comp[VFS_NAME_MAX + 1u];
-    UINTN         n = 0;
-    const vfs_mount_t *m;
-
-    while (*p == '/') {
-      p++;
-    }
-    while (*p != '\0' && *p != '/') {
-      if (n >= VFS_NAME_MAX) {
-        return 0;
-      }
-      comp[n++] = *p++;
-    }
-    if (n == 0u) {
-      continue;
-    }
-    comp[n] = '\0';
-    /* "." and ".." belong to the walk, not to a back end's directory: a
-     * FAT/exFAT root holds no ".." record at all (ISO9660 spells it 0x2A), so
-     * asking the volume made the same address resolve on one file system and
-     * fail on the next. ".." at a root stays at that root - a mount point
-     * hides the directory it was mounted over. */
-    if (n == 1u && comp[0] == '.') {
-      continue;
-    }
-    if (n == 2u && comp[0] == '.' && comp[1] == '.') {
-      if (depth > 1u) {
-        depth--;
-      }
-      alen = stack[depth - 1u].alen;
-      fs = stack[depth - 1u].fs;
-      cur = stack[depth - 1u].ino;
-      acc[alen] = '\0';
-      if (out_fs != NULL) {
-        *out_fs = fs;
-      }
-      continue;
-    }
-    if (alen + 1u + n + 1u > sizeof(acc)) {
+  while (path[wlen] != '\0') {
+    if (wlen + 1u >= sizeof(work)) {
       return 0;
     }
-    acc[alen++] = '/';
-    for (UINTN k = 0; k <= n; k++) {
-      acc[alen + k] = comp[k];
-    }
-    alen += n;
+    work[wlen] = path[wlen];
+    wlen++;
+  }
+  work[wlen] = '\0';
 
-    /* A mount point replaces the directory entry: the mounted volume's
-     * root is what a path below the prefix resolves against. */
-    m = vfs_mount_find_path(acc);
-    if (m != NULL && m->fs != NULL && !m_eq(acc, "/")) {
-      fs = m->fs;
-      cur = fs->root;
-      if (out_fs != NULL) {
-        *out_fs = fs;
+  for (;;) {
+    UINT32     depth = 1u;
+    char       acc[VFS_PATH_MAX];
+    const char *p = work;
+    vfs_fs_t   *fs = vfs_root();
+    UINT32      cur;
+    UINTN       alen = 0;
+
+    if (fs == NULL) {
+      return 0;
+    }
+    cur = fs->root;
+    acc[0] = '\0';
+    stack[0].alen = 0u;
+    stack[0].fs = fs;
+    stack[0].ino = cur;
+    if (out_fs != NULL) {
+      *out_fs = fs;
+    }
+    while (*p != '\0') {
+      char          comp[VFS_NAME_MAX + 1u];
+      UINTN         n = 0;
+      UINTN         parent_len;
+      const vfs_mount_t *m;
+      const char   *q;
+      int           is_final;
+
+      while (*p == '/') {
+        p++;
       }
-    } else {
-      cur = fs->lookup(fs, cur, comp);
-      if (cur == 0u) {
+      while (*p != '\0' && *p != '/') {
+        if (n >= VFS_NAME_MAX) {
+          return 0;
+        }
+        comp[n++] = *p++;
+      }
+      if (n == 0u) {
+        continue;
+      }
+      comp[n] = '\0';
+      /* "." and ".." belong to the walk, not to a back end's directory: a
+       * FAT/exFAT root holds no ".." record at all (ISO9660 spells it 0x2A), so
+       * asking the volume made the same address resolve on one file system and
+       * fail on the next. ".." at a root stays at that root - a mount point
+       * hides the directory it was mounted over. */
+      if (n == 1u && comp[0] == '.') {
+        continue;
+      }
+      if (n == 2u && comp[0] == '.' && comp[1] == '.') {
+        if (depth > 1u) {
+          depth--;
+        }
+        alen = stack[depth - 1u].alen;
+        fs = stack[depth - 1u].fs;
+        cur = stack[depth - 1u].ino;
+        acc[alen] = '\0';
+        if (out_fs != NULL) {
+          *out_fs = fs;
+        }
+        continue;
+      }
+      parent_len = alen;
+      if (alen + 1u + n + 1u > sizeof(acc)) {
         return 0;
       }
+      acc[alen++] = '/';
+      for (UINTN k = 0; k <= n; k++) {
+        acc[alen + k] = comp[k];
+      }
+      alen += n;
+
+      /* A mount point replaces the directory entry: the mounted volume's
+       * root is what a path below the prefix resolves against. */
+      m = vfs_mount_find_path(acc);
+      if (m != NULL && m->fs != NULL && !m_eq(acc, "/")) {
+        fs = m->fs;
+        cur = fs->root;
+        if (out_fs != NULL) {
+          *out_fs = fs;
+        }
+      } else {
+        cur = fs->lookup(fs, cur, comp);
+        if (cur == 0u) {
+          return 0;
+        }
+      }
+
+      q = p;
+      while (*q == '/') {
+        q++;
+      }
+      is_final = (*q == '\0');
+      if (fs->stat != NULL && fs->readlink != NULL &&
+          (follow_final || !is_final)) {
+        UINT64 size = 0;
+        UINT16 mode = 0;
+
+        if (fs->stat(fs, cur, &size, &mode) == 0 && mode == VFS_MODE_LINK) {
+          char  next[VFS_PATH_MAX];
+          UINTN nl = 0u;
+          int   rc;
+
+          (void)size;
+          if (hops >= 8u) {
+            return 0; /* symlink loop or an unreasonable chain */
+          }
+          hops++;
+          rc = fs->readlink(fs, cur, target, VFS_SYMLINK_MAX);
+          if (rc <= 0 || rc > (int)VFS_SYMLINK_MAX) {
+            return 0;
+          }
+          target[rc] = '\0';
+          if (target[0] == '/') {
+            for (UINTN i = 0u; i < (UINTN)rc; i++) {
+              if (nl + 1u >= sizeof(next)) return 0;
+              next[nl++] = target[i];
+            }
+          } else {
+            /* A relative target is relative to the symlink's parent, whose
+             * absolute spelling is acc[0..parent_len]. */
+            for (UINTN i = 0u; i < parent_len; i++) {
+              if (nl + 1u >= sizeof(next)) return 0;
+              next[nl++] = acc[i];
+            }
+            if (nl == 0u || next[nl - 1u] != '/') {
+              if (nl + 1u >= sizeof(next)) return 0;
+              next[nl++] = '/';
+            }
+            for (UINTN i = 0u; i < (UINTN)rc; i++) {
+              if (nl + 1u >= sizeof(next)) return 0;
+              next[nl++] = target[i];
+            }
+          }
+          if (*q != '\0') {
+            if (nl == 0u || next[nl - 1u] != '/') {
+              if (nl + 1u >= sizeof(next)) return 0;
+              next[nl++] = '/';
+            }
+            while (*q != '\0') {
+              if (nl + 1u >= sizeof(next)) return 0;
+              next[nl++] = *q++;
+            }
+          }
+          next[nl] = '\0';
+          memcpy(work, next, nl + 1u);
+          goto next_hop;
+        }
+      }
+      if (depth >= VFS_MAX_DEPTH) {
+        return 0; /* deeper than any path VFS_PATH_MAX can name */
+      }
+      stack[depth].alen = alen;
+      stack[depth].fs = fs;
+      stack[depth].ino = cur;
+      depth++;
     }
-    if (depth >= VFS_MAX_DEPTH) {
-      return 0; /* deeper than any path VFS_PATH_MAX can name */
-    }
-    stack[depth].alen = alen;
-    stack[depth].fs = fs;
-    stack[depth].ino = cur;
-    depth++;
+    return cur;
+  next_hop:
+    ;
   }
-  return cur;
+}
+
+UINT32 vfs_resolve_path(const char *path, vfs_fs_t **out_fs) {
+  return resolve_path_impl(path, out_fs, 0u);
+}
+
+UINT32 vfs_resolve_path_flags(const char *path, vfs_fs_t **out_fs,
+                              UINT32 flags) {
+  return resolve_path_impl(path, out_fs, flags);
 }
 
 int vfs_space_path(const char *path, UINT64 *total_bytes, UINT64 *free_bytes,
@@ -452,11 +550,88 @@ int vfs_mount_link_path(const char *from, const char *to) {
       !mutation_path_clean(src_path) || !mutation_path_clean(dst_path) ||
       path_is_system(src_path) || path_is_system(dst_path) ||
       vfs_mount_find_path(dst_path) != NULL) return -1;
-  ino = vfs_resolve_path(src_path, &src);
+  /* POSIX link() links the entry named by `from` itself: a symlink source
+   * produces a hard link to that symlink, not to its target. */
+  ino = vfs_resolve_path_flags(src_path, &src, VFS_RESOLVE_NOFOLLOW_FINAL);
   if (ino == 0 || vfs_resolve_parent(dst_path, &dst, &parent, &leaf) != 0) return -1;
   if (src != dst) return VFS_RENAME_EXDEV;
   if (src->link == NULL || src->readonly) return VFS_RENAME_NOSYS;
   return src->link(src, ino, parent, leaf);
+}
+
+int vfs_mount_symlink_code(const char *target, const char *linkpath) {
+  char dst_path[VFS_PATH_MAX], *leaf;
+  vfs_fs_t *dst = NULL;
+  UINT32 parent;
+  UINTN tlen;
+
+  if (target == NULL || linkpath == NULL || target[0] == '\0') {
+    return SVC_EINVAL;
+  }
+  tlen = m_len(target, VFS_SYMLINK_MAX + 1u);
+  if (tlen == 0u || tlen > VFS_SYMLINK_MAX) {
+    return SVC_ENAMETOOLONG;
+  }
+  if (canon_path(dst_path, sizeof(dst_path), linkpath) != 0 ||
+      !mutation_path_clean(dst_path) || path_is_system(dst_path) ||
+      vfs_mount_find_path(dst_path) != NULL) {
+    return SVC_EINVAL;
+  }
+  if (vfs_resolve_parent(dst_path, &dst, &parent, &leaf) != 0) {
+    return SVC_ENOENT;
+  }
+  if (vfs_name_is_dot(leaf)) {
+    return SVC_EINVAL;
+  }
+  if (dst->readonly != 0u) {
+    return SVC_EROFS;
+  }
+  if (dst->symlink == NULL) {
+    return SVC_ENOTSUP;
+  }
+  if (dst->lookup(dst, parent, leaf) != 0u) {
+    return SVC_EEXIST;
+  }
+  return dst->symlink(dst, parent, leaf, target) == 0 ? 0 : SVC_EIO;
+}
+
+int vfs_mount_readlink_path(const char *path, char *buf, UINT32 cap) {
+  char copy[VFS_PATH_MAX];
+  vfs_fs_t *fs = NULL;
+  UINT32 ino;
+  UINT16 mode = 0u;
+  int n;
+
+  if (path == NULL || buf == NULL || cap == 0u) {
+    return SVC_EINVAL;
+  }
+  if (canon_path(copy, sizeof(copy), path) != 0) {
+    return SVC_EINVAL;
+  }
+  ino = vfs_resolve_path_flags(copy, &fs, VFS_RESOLVE_NOFOLLOW_FINAL);
+  if (ino == 0u || fs == NULL) {
+    return SVC_ENOENT;
+  }
+  if (fs->stat == NULL || fs->stat(fs, ino, NULL, &mode) != 0) {
+    return SVC_EIO;
+  }
+  if (mode != VFS_MODE_LINK) {
+    return SVC_EINVAL;
+  }
+  if (fs->readlink == NULL) {
+    return SVC_ENOTSUP;
+  }
+  if (cap > VFS_SYMLINK_MAX) {
+    cap = VFS_SYMLINK_MAX;
+  }
+  n = fs->readlink(fs, ino, buf, cap);
+  if (n < 0 || (UINT32)n > cap) {
+    return SVC_EIO;
+  }
+  if ((UINT32)n < cap) {
+    buf[n] = '\0';
+  }
+  return n;
 }
 
 int vfs_mount_rename_path(const char *old_path, const char *new_path) {

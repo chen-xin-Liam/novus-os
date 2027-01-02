@@ -66,8 +66,12 @@ const vfs_mount_t *vfs_mount_at(UINT32 index);
 UINT32 vfs_mount_count(void);
 const vfs_mount_t *vfs_mount_find_path(const char *path);
 
-/* Resolve a path to (inode, back end). Returns 0 when absent. */
+/* Resolve a path to (inode, back end). Returns 0 when absent. Symlinks in
+ * intermediate components are followed; the final component is followed too
+ * unless flags contains VFS_RESOLVE_NOFOLLOW_FINAL (lstat/readlink). */
 UINT32 vfs_resolve_path(const char *path, vfs_fs_t **out_fs);
+UINT32 vfs_resolve_path_flags(const char *path, vfs_fs_t **out_fs,
+                              UINT32 flags);
 
 /* Split `path` in place at the last '/', resolve its parent and return the
  * back end that owns the leaf. Refuses a mount point itself as a leaf. */
@@ -91,6 +95,13 @@ int vfs_mount_rmdir_path(const char *path);
 #define VFS_RENAME_EXDEV (-2) /* two different back ends */
 #define VFS_RENAME_NOSYS (-3) /* back end has no rename, or is read-only */
 int vfs_mount_link_path(const char *from, const char *to);
+/* Create a symbolic link at `linkpath` whose stored target is `target`
+ * verbatim (relative targets are resolved against the link's parent when the
+ * link is followed). Returns 0 or a negative SVC_* reason. */
+int vfs_mount_symlink_code(const char *target, const char *linkpath);
+/* Read the target of the symlink at `path` without following the final
+ * component. Returns the copied byte count, or a negative SVC_* reason. */
+int vfs_mount_readlink_path(const char *path, char *buf, UINT32 cap);
 int vfs_mount_rename_path(const char *old_path, const char *new_path);
 
 #endif /* NOVUS_VFS_MOUNT_H */
