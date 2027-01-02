@@ -411,36 +411,182 @@ static int mode_drawable(const EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info,
 typedef struct {
   UINT32      w;
   UINT32      h;
+  UINT32      refresh_mhz;
+  UINT32      mode_count;
+  nd_mode_t   modes[ND_MM_MAX_MODES];
   UINT8       digital;
   const char *source; /* which protocol answered, for the serial log */
 } nd_pref_t;
 
+static void pref_add_mode(nd_pref_t *p, UINT32 w, UINT32 h,
+                          UINT32 refresh_mhz) {
+  UINT32 i;
+
+  if (p == 0 || w < 320u || h < 200u || w > ND_FB_MAX_WIDTH ||
+      h > ND_FB_MAX_HEIGHT) {
+    return;
+  }
+  if (refresh_mhz != 0u &&
+      (refresh_mhz < 1000u || refresh_mhz > 1000000u)) {
+    return;
+  }
+  for (i = 0u; i < p->mode_count; i++) {
+    if (p->modes[i].width == w && p->modes[i].height == h &&
+        p->modes[i].refresh_mhz == refresh_mhz) {
+      return;
+    }
+  }
+  if (p->mode_count >= ND_MM_MAX_MODES) {
+    return;
+  }
+  p->modes[p->mode_count].width = w;
+  p->modes[p->mode_count].height = h;
+  p->modes[p->mode_count].refresh_mhz = refresh_mhz;
+  p->mode_count++;
+}
+
+/* One 18-byte detailed timing descriptor: pixel clock is in 10 kHz units,
+ * totals include blanking, so refresh_mhz = pclk*10^7 / (htotal*vtotal). */
+static int edid_parse_dtd(const UINT8 *d, UINT32 off, nd_pref_t *p,
+                          UINT32 *w_out, UINT32 *h_out, UINT32 *r_out) {
+  UINT32 pclk;
+  UINT32 hact, hblank, vact, vblank, htotal, vtotal;
+  UINT64 denom;
+  UINT64 mhz;
+
+  if (off + 18u > 128u) {
+    return 0;
+  }
+  pclk = (UINT32)d[off] | ((UINT32)d[off + 1u] << 8);
+  if (pclk == 0u) {
+    return 0; /* monitor descriptor, not a timing */
+  }
+  hact = (UINT32)d[off + 2u] | ((UINT32)(d[off + 4u] & 0xF0u) << 4);
+  hblank = (UINT32)d[off + 3u] | ((UINT32)(d[off + 4u] & 0x0Fu) << 8);
+  vact = (UINT32)d[off + 5u] | ((UINT32)(d[off + 7u] & 0xF0u) << 4);
+  vblank = (UINT32)d[off + 6u] | ((UINT32)(d[off + 7u] & 0x0Fu) << 8);
+  htotal = hact + hblank;
+  vtotal = vact + vblank;
+  if (hact < 320u || vact < 200u || hact > ND_FB_MAX_WIDTH ||
+      vact > ND_FB_MAX_HEIGHT || htotal == 0u || vtotal == 0u) {
+    return 0;
+  }
+  denom = (UINT64)htotal * (UINT64)vtotal;
+  mhz = ((UINT64)pclk * 10000000ULL + denom / 2u) / denom;
+  if (mhz < 1000ULL || mhz > 1000000ULL) {
+    return 0;
+  }
+  *w_out = hact;
+  *h_out = vact;
+  *r_out = (UINT32)mhz;
+  pref_add_mode(p, hact, vact, (UINT32)mhz);
+  return 1;
+}
+
+static void edid_parse_established(const UINT8 *d, nd_pref_t *p) {
+  /* VESA established timings bitmaps (EDID bytes 35..37). */
+  static const struct {
+    UINT8  byte;
+    UINT8  bit;
+    UINT16 w;
+    UINT16 h;
+    UINT16 hz;
+  } tab[] = {
+    {35u, 0u, 800u, 600u, 60u},   {35u, 1u, 800u, 600u, 56u},
+    {35u, 2u, 640u, 480u, 75u},   {35u, 3u, 640u, 480u, 72u},
+    {35u, 4u, 640u, 480u, 67u},   {35u, 5u, 640u, 480u, 60u},
+    {35u, 6u, 720u, 400u, 88u},   {35u, 7u, 720u, 400u, 70u},
+    {36u, 7u, 800u, 600u, 72u},   {36u, 6u, 800u, 600u, 75u},
+    {36u, 5u, 832u, 624u, 75u},   {36u, 4u, 1024u, 768u, 87u},
+    {36u, 3u, 1024u, 768u, 60u},  {36u, 2u, 1024u, 768u, 70u},
+    {36u, 1u, 1024u, 768u, 75u},  {36u, 0u, 1280u, 1024u, 75u},
+    {37u, 7u, 1152u, 870u, 75u},
+  };
+  UINT32 i;
+
+  for (i = 0u; i < (UINT32)(sizeof(tab) / sizeof(tab[0])); i++) {
+    if ((d[tab[i].byte] & (1u << tab[i].bit)) != 0u) {
+      pref_add_mode(p, tab[i].w, tab[i].h, (UINT32)tab[i].hz * 1000u);
+    }
+  }
+}
+
+static void edid_parse_standard(const UINT8 *d, nd_pref_t *p) {
+  UINT32 i;
+
+  for (i = 0u; i < 8u; i++) {
+    UINT32 b1 = d[38u + i * 2u];
+    UINT32 b2 = d[39u + i * 2u];
+    UINT32 w, h, hz, aspect;
+
+    if (b1 == 0x01u || b2 == 0x01u) {
+      continue; /* unused descriptor */
+    }
+    w = (b1 + 31u) * 8u;
+    aspect = (b2 >> 6) & 3u;
+    switch (aspect) {
+      case 0u: h = w * 10u / 16u; break; /* 16:10 */
+      case 1u: h = w * 3u / 4u; break;   /* 4:3 */
+      case 2u: h = w * 4u / 5u; break;   /* 5:4 */
+      default: h = w * 9u / 16u; break;  /* 16:9 */
+    }
+    hz = (b2 & 0x3Fu) + 60u;
+    pref_add_mode(p, w, h, hz * 1000u);
+  }
+}
+
 /* Byte 54 starts the first 18-byte descriptor. Bytes 56..61 are only a
  * resolution when that descriptor is a detailed timing: a descriptor with a
  * zero pixel clock is a monitor name/serial/range block, and reading a
- * resolution out of it invents a mode (0x0, or 52x68) that matches no GOP
- * entry. That silent mismatch is why the old exact-match loop could do
- * nothing at all on a panel whose EDID was readable. */
+ * resolution out of it invents a mode that matches no GOP entry. */
 static int edid_parse(const UINT8 *d, UINT32 size, nd_pref_t *p) {
-  UINT32 w;
-  UINT32 h;
+  UINT32 off;
+  UINT32 first = 1;
+  int    got = 0;
 
   if (d == 0 || size < 128u || d[0] != 0x00u || d[1] != 0xFFu ||
       d[18] != 0x01u) {
     return 0;
   }
-  if (d[54] == 0x00u && d[55] == 0x00u) {
-    return 0;
-  }
-  w = (UINT32)d[56] | ((UINT32)(d[58] & 0xF0u) << 4);
-  h = (UINT32)d[59] | ((UINT32)(d[61] & 0xF0u) << 4);
-  if (w < 320u || h < 200u || w > ND_FB_MAX_WIDTH || h > ND_FB_MAX_HEIGHT) {
-    return 0;
-  }
-  p->w = w;
-  p->h = h;
   /* Byte 20, bit 7: 1 = digital input (DP, eDP, HDMI), 0 = analog. */
   p->digital = (d[20] & 0x80u) ? 1u : 0u;
+  for (off = 54u; off <= 108u; off += 18u) {
+    UINT32 w = 0, h = 0, r = 0;
+
+    if (!edid_parse_dtd(d, off, p, &w, &h, &r)) {
+      continue;
+    }
+    got = 1;
+    if (first) {
+      p->w = w;
+      p->h = h;
+      p->refresh_mhz = r;
+      first = 0;
+    }
+  }
+  edid_parse_standard(d, p);
+  edid_parse_established(d, p);
+  if (!got && p->mode_count == 0u) {
+    return 0;
+  }
+  if (!got && p->mode_count != 0u) {
+    /* No DTD: use the highest-resolution advertised timing as the
+     * "preferred" hint rather than leaving selection blind. */
+    UINT32 i, best = 0u;
+    UINT64 best_area = 0u;
+
+    for (i = 0u; i < p->mode_count; i++) {
+      UINT64 area = (UINT64)p->modes[i].width * p->modes[i].height;
+
+      if (area > best_area) {
+        best_area = area;
+        best = i;
+      }
+    }
+    p->w = p->modes[best].width;
+    p->h = p->modes[best].height;
+    p->refresh_mhz = p->modes[best].refresh_mhz;
+  }
   return 1;
 }
 
@@ -713,6 +859,99 @@ static void gop_choose_mode(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
   kputs(")\n");
 }
 
+static UINT32 pref_refresh_for(const nd_pref_t *p, UINT32 w, UINT32 h) {
+  UINT32 i;
+  UINT32 best = 0u;
+
+  if (p->w == w && p->h == h && p->refresh_mhz != 0u) {
+    return p->refresh_mhz;
+  }
+  for (i = 0u; i < p->mode_count; i++) {
+    if (p->modes[i].width == w && p->modes[i].height == h &&
+        p->modes[i].refresh_mhz > best) {
+      best = p->modes[i].refresh_mhz;
+    }
+  }
+  return best;
+}
+
+static int out_has_mode_wh(const nd_output_t *o, UINT32 w, UINT32 h) {
+  UINT32 i;
+
+  for (i = 0u; i < o->mode_count; i++) {
+    if (o->modes[i].width == w && o->modes[i].height == h) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void out_add_mode(nd_output_t *o, UINT32 w, UINT32 h,
+                         UINT32 refresh_mhz) {
+  UINT32 i;
+
+  if (w < 320u || h < 200u || w > ND_FB_MAX_WIDTH || h > ND_FB_MAX_HEIGHT) {
+    return;
+  }
+  for (i = 0u; i < o->mode_count; i++) {
+    if (o->modes[i].width == w && o->modes[i].height == h &&
+        o->modes[i].refresh_mhz == refresh_mhz) {
+      return;
+    }
+  }
+  if (o->mode_count >= ND_MM_MAX_MODES) {
+    return;
+  }
+  o->modes[o->mode_count].width = w;
+  o->modes[o->mode_count].height = h;
+  o->modes[o->mode_count].refresh_mhz = refresh_mhz;
+  o->mode_count++;
+}
+
+/* Merge the GOP mode list with the EDID timing table: every hardware mode is
+ * offered at each refresh EDID gives for that resolution (or unknown when
+ * EDID has no match), then EDID-only timings that fit the scanout limits are
+ * added as logical modes. The chosen mode always comes first. */
+static void output_collect_modes(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
+                                 const nd_pref_t *pref, nd_output_t *o) {
+  UINT32 m;
+  UINT32 i;
+
+  out_add_mode(o, o->width, o->height, o->refresh_mhz);
+  if (pref == 0 || gop == 0 || gop->Mode == 0 || gop->QueryMode == 0) {
+    return;
+  }
+  for (m = 0u; m < gop->Mode->MaxMode && o->mode_count < ND_MM_MAX_MODES; m++) {
+    EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info = 0;
+    UINTN                                 size = 0;
+    UINT32                                w, h, bgr = 0, added = 0;
+
+    if (EFI_ERROR(gop->QueryMode(gop, m, &size, &info)) || info == 0 ||
+        !mode_drawable(info, &bgr)) {
+      continue;
+    }
+    w = info->HorizontalResolution;
+    h = info->VerticalResolution;
+    if (w < 320u || h < 200u || w > ND_FB_MAX_WIDTH ||
+        h > ND_FB_MAX_HEIGHT || !mode_aspect_sane(w, h)) {
+      continue;
+    }
+    for (i = 0u; i < pref->mode_count; i++) {
+      if (pref->modes[i].width == w && pref->modes[i].height == h) {
+        out_add_mode(o, w, h, pref->modes[i].refresh_mhz);
+        added = 1;
+      }
+    }
+    if (!added && !out_has_mode_wh(o, w, h)) {
+      out_add_mode(o, w, h, 0u);
+    }
+  }
+  for (i = 0u; i < pref->mode_count && o->mode_count < ND_MM_MAX_MODES; i++) {
+    out_add_mode(o, pref->modes[i].width, pref->modes[i].height,
+                 pref->modes[i].refresh_mhz);
+  }
+}
+
 int nd_capture_boot(void *system_table) {
   EFI_SYSTEM_TABLE *st = (EFI_SYSTEM_TABLE *)system_table;
   novus_timeline("nd boot capture start");
@@ -802,6 +1041,10 @@ int nd_capture_boot(void *system_table) {
       o->pitch = info->PixelsPerScanLine;
       o->pref_width = pref.w;
       o->pref_height = pref.h;
+      o->refresh_mhz = pref_refresh_for(&pref, o->width, o->height);
+      o->pref_refresh_mhz = pref.refresh_mhz;
+      o->mode_count = 0u;
+      output_collect_modes(gop, &pref, o);
       o->fb_phys = gop->Mode->FrameBufferBase;
       o->fb_size = (UINT32)size;
       count++;
@@ -855,6 +1098,15 @@ int nd_capture_boot(void *system_table) {
 /* ---- kernel stage ----------------------------------------------------- */
 
 /* The other outputs: they show the same picture as the primary one. */
+/* Bound physical surfaces for every reported output. Slot 0 is the primary
+ * g_screen; slots 1.. are mapped lazily the first time the topology enables
+ * them. A secondary scanout that never gets enabled is never touched, so the
+ * old "don't map the second HP framebuffer during boot" safety survives. */
+static nd_surface_t g_out_surf[ND_MAX_OUTPUTS];
+static UINT8        g_out_bound[ND_MAX_OUTPUTS];
+
+/* Legacy mirror counter kept for log lines; mirrors are now driven by the
+ * multi-monitor topology rather than a fixed array. */
 static nd_surface_t g_mirror[ND_MAX_OUTPUTS - 1u];
 static UINT32       g_mirror_count;
 
@@ -863,6 +1115,73 @@ static UINT32       g_mirror_count;
  * and calling that a display would be a lie. */
 static nd_output_t g_reported[ND_MAX_OUTPUTS];
 static UINT32      g_reported_count;
+
+static nd_surface_t *output_surface(UINT32 index) {
+  if (index == 0u) {
+    return g_screen_ready ? &g_screen : 0;
+  }
+  if (index >= ND_MAX_OUTPUTS || index >= g_reported_count ||
+      !g_out_bound[index]) {
+    return 0;
+  }
+  return &g_out_surf[index];
+}
+
+static int bind_output_surface(UINT32 index) {
+  nd_output_t *out;
+  nd_surface_t *s;
+  void         *fb;
+
+  if (index == 0u) {
+    return (g_screen.px != 0) ? 0 : -1;
+  }
+  if (index >= ND_MAX_OUTPUTS || index >= g_reported_count) {
+    return -1;
+  }
+  if (g_out_bound[index]) {
+    return 0;
+  }
+  out = &g_reported[index];
+  fb = nd_map_framebuffer(out->fb_phys, out->fb_size);
+  if (fb == 0) {
+    return -1;
+  }
+  s = &g_out_surf[index];
+  memset(s, 0, sizeof(*s));
+  s->px = (UINT32 *)fb;
+  s->w = (INT32)out->width;
+  s->h = (INT32)out->height;
+  s->stride = out->pitch;
+  s->fb = 1;
+  s->bgr = out->bgr;
+  s->clip = nd_rect(0, 0, s->w, s->h);
+  g_out_bound[index] = 1u;
+  return 0;
+}
+
+/* Start from the hardware truth: primary enabled, extra heads available but
+ * unbound until the user enables them, clone mode, native modes. */
+static void topology_load_defaults(void) {
+  UINT32 i;
+
+  nd_mm_reset();
+  for (i = 0u; i < g_reported_count && i < ND_MAX_OUTPUTS; i++) {
+    const nd_output_t *o = &g_reported[i];
+    int idx = nd_mm_add_output(o->width, o->height, o->digital, o->primary,
+                               o->width, o->height, o->refresh_mhz,
+                               o->pref_width, o->pref_height,
+                               o->pref_refresh_mhz);
+    UINT32 k;
+
+    if (idx < 0) {
+      continue;
+    }
+    for (k = 0u; k < o->mode_count && k < ND_MM_MAX_MODES; k++) {
+      (void)nd_mm_add_mode((UINT32)idx, o->modes[k].width,
+                           o->modes[k].height, o->modes[k].refresh_mhz);
+    }
+  }
+}
 
 int nd_init(void) {
   UINT32 i;
@@ -873,6 +1192,8 @@ int nd_init(void) {
   memset(&g_screen, 0, sizeof(g_screen));
   memset(&g_frame, 0, sizeof(g_frame));
   memset(g_mirror, 0, sizeof(g_mirror));
+  memset(g_out_surf, 0, sizeof(g_out_surf));
+  memset(g_out_bound, 0, sizeof(g_out_bound));
   g_mirror_count = 0;
   g_cursor_visible = 0;
   g_cursor_under_valid = 0;
@@ -937,12 +1258,13 @@ int nd_init(void) {
     }
     g_reported[g_reported_count++] = g_outputs[i];
   }
-  /* Mirroring a second scanout is cosmetic; the desktop must never be held
-   * hostage by a head the firmware felt like listing. On the HP this machine
-   * stopped answering while the second framebuffer was being mapped, with no
-   * log line in between, so the list is now printed and no mirror is bound
-   * unless this is turned back on after the address has been looked at. */
-#define ND_MIRRORS_ENABLE 0
+
+  /* Multi-monitor topology: every reported scanout gets its mode table, but
+   * only the primary is enabled and bound during boot. Secondary heads are
+   * mapped lazily when the user enables them from display settings, so a
+   * firmware with a flaky second framebuffer cannot hang boot. */
+  g_out_bound[0] = 1u;
+  topology_load_defaults();
   for (i = 0; i < g_reported_count; i++) {
     kputs("[ND] reported ");
     kputs_hex((UINT64)i);
@@ -954,34 +1276,13 @@ int nd_init(void) {
     kputs_hex(g_reported[i].width);
     kputs("x");
     kputs_hex(g_reported[i].height);
+    if (g_reported[i].mode_count != 0u) {
+      kputs(" modes=");
+      kputs_hex(g_reported[i].mode_count);
+    }
     kputs("\n");
   }
-#if ND_MIRRORS_ENABLE
-  for (i = 1; i < g_reported_count && i < ND_MAX_OUTPUTS; i++) {
-    nd_surface_t *m = &g_mirror[g_mirror_count];
-    void         *fb;
-
-    fb = nd_map_framebuffer(g_reported[i].fb_phys, g_reported[i].fb_size);
-    if (fb == NULL) {
-      /* A mirror whose framebuffer cannot be mapped would fault on the first
-       * blit; skip it rather than take the whole display down. */
-      kputs("[ND] mirror framebuffer unmapable, skipped\n");
-      continue;
-    }
-    m->px = (UINT32 *)fb;
-    m->w = (INT32)g_reported[i].width;
-    m->h = (INT32)g_reported[i].height;
-    m->stride = g_reported[i].pitch;
-    m->fb = 1;
-    m->bgr = g_reported[i].bgr;
-    m->clip = nd_rect(0, 0, m->w, m->h);
-    g_mirror_count++;
-  }
-#endif
-
-#if !ND_MIRRORS_ENABLE
-  kputs("[ND] mirror binding disabled\n");
-#endif
+  kputs("[ND] topology: clone, primary head enabled, secondary heads on demand\n");
 
   kputs("[ND] display state commit\n");
   g_screen_ready = 1;
@@ -1155,8 +1456,8 @@ static void nt_fence(void) { __asm__ volatile("sfence" ::: "memory"); }
  * does not. A framebuffer destination always takes the 16-byte non-temporal
  * path instead: that is the only copy in this system that lands in device
  * memory. */
-static void surface_copy(nd_surface_t *dst, const nd_surface_t *src,
-                         nd_rect_t r) {
+static void __attribute__((unused))
+surface_copy(nd_surface_t *dst, const nd_surface_t *src, nd_rect_t r) {
   INT32  y;
   UINT64 bytes = (UINT64)r.w * 4u;
   int    swap = (surface_swapped(dst) != surface_swapped(src));
@@ -1371,6 +1672,212 @@ static void fb_pixel(nd_surface_t *s, INT32 x, INT32 y, nd_color_t c) {
   s->px[(UINT32)y * s->stride + (UINT32)x] = nd_hw_pixel(s, c);
 }
 
+/* Where a rectangle of `src` lands on `dst`: 1:1 with no offset when the
+ * two agree, otherwise scaled to fit (aspect preserved) and centred, with
+ * letterbox margins. Shared by output present and pointer overlay. */
+typedef struct {
+  INT64 scale; /* 1000 = one destination pixel per source pixel */
+  INT32 off_x;
+  INT32 off_y;
+} nd_map_t;
+
+/* Copy a rectangle between two surfaces at independent origins. The primary
+ * fast path used to be surface_copy() with identical source/destination
+ * coordinates; extend mode needs the output viewport's source origin to
+ * differ from the physical scanout origin. */
+static void surface_copy_at(nd_surface_t *dst, INT32 dx, INT32 dy,
+                            const nd_surface_t *src, INT32 sx, INT32 sy,
+                            INT32 w, INT32 h) {
+  INT32 y;
+  UINT64 bytes = (UINT64)w * 4u;
+  int   swap = (surface_swapped(dst) != surface_swapped(src));
+  int   nt = (dst->fb != 0) ? 1 : 0;
+
+  if (w <= 0 || h <= 0) {
+    return;
+  }
+  for (y = 0; y < h; y++) {
+    const UINT32 *s = src->px + (UINT32)(sy + y) * src->stride + (UINT32)sx;
+    UINT32       *d = dst->px + (UINT32)(dy + y) * dst->stride + (UINT32)dx;
+
+    if (nt && !swap) {
+      UINT64 i = 0u;
+
+      for (; i + 16u <= bytes; i += 16u) {
+        nt_copy16((UINT8 *)(void *)d + i, (const UINT8 *)(const void *)s + i);
+      }
+      if (i < bytes) {
+        nt_fence();
+        memcpy((UINT8 *)(void *)d + i, (const UINT8 *)(const void *)s + i,
+               bytes - i);
+      }
+    } else if (nt && swap) {
+      UINT32 x = 0u;
+
+      for (; x + 4u <= (UINT32)w; x += 4u) {
+        UINT64 lo = SWAP_RB64(*(const UINT64 *)(const void *)(s + x));
+        UINT64 hi = SWAP_RB64(*(const UINT64 *)(const void *)(s + x + 2));
+
+        nt_copy16_swap((UINT8 *)(void *)(d + x), lo, hi);
+      }
+      nt_fence();
+      for (; x < (UINT32)w; x++) {
+        d[x] = swap_rb(s[x]);
+      }
+    } else if (!swap) {
+      memcpy(d, s, bytes);
+    } else {
+      UINT32 x = 0u;
+
+      for (; x + 4u <= (UINT32)w; x += 4u) {
+        UINT64 lo = SWAP_RB64(*(const UINT64 *)(const void *)(s + x));
+        UINT64 hi = SWAP_RB64(*(const UINT64 *)(const void *)(s + x + 2));
+
+        *(UINT64 *)(void *)(d + x) = lo;
+        *(UINT64 *)(void *)(d + x + 2) = hi;
+      }
+      for (; x < (UINT32)w; x++) {
+        d[x] = swap_rb(s[x]);
+      }
+    }
+  }
+  if (nt) {
+    nt_fence();
+  }
+}
+
+/* Map a logical output view (view_w x view_h) into a physical scanout with
+ * aspect preserved and centred. Shared by scaled present and pointer. */
+static nd_map_t view_map(UINT32 view_w, UINT32 view_h, const nd_surface_t *dst) {
+  nd_map_t m;
+
+  m.scale = 1000;
+  m.off_x = 0;
+  m.off_y = 0;
+  if (view_w == 0u || view_h == 0u) {
+    return m;
+  }
+  if (dst->w != (INT32)view_w || dst->h != (INT32)view_h) {
+    if ((INT64)dst->h * (INT64)view_w < (INT64)dst->w * (INT64)view_h) {
+      m.scale = (INT64)dst->h * 1000 / (INT64)view_h;
+    } else {
+      m.scale = (INT64)dst->w * 1000 / (INT64)view_w;
+    }
+    if (m.scale < 1) {
+      m.scale = 1;
+    }
+    m.off_x = (INT32)(((INT64)dst->w - (INT64)view_w * m.scale / 1000) / 2);
+    m.off_y = (INT32)(((INT64)dst->h - (INT64)view_h * m.scale / 1000) / 2);
+  }
+  return m;
+}
+
+static void clear_output(nd_surface_t *dst) {
+  UINT32 x, y;
+  nd_color_t bg = ND_RGB(0x10, 0x14, 0x1C);
+
+  for (y = 0u; y < (UINT32)dst->h; y++) {
+    for (x = 0u; x < (UINT32)dst->w; x++) {
+      fb_pixel(dst, (INT32)x, (INT32)y, bg);
+    }
+  }
+}
+
+/* Blit one damage rectangle (canvas coordinates) through an output viewport
+ * into that output's physical scanout. Exact-size views use the fast row
+ * copy; scaled views sample nearest-neighbour so a 1920x1080 logical desktop
+ * fills a 2560x1440 panel, or a 720p desktop fills a 4K panel, without
+ * needing a hardware mode change after ExitBootServices. */
+static void blit_view_rect(nd_surface_t *dst, const nd_surface_t *src,
+                           INT32 vx, INT32 vy, UINT32 vw, UINT32 vh,
+                           nd_rect_t r) {
+  nd_rect_t   view = nd_rect(vx, vy, (INT32)vw, (INT32)vh);
+  nd_rect_t   lr = nd_rect_intersect(r, view);
+  nd_map_t    m;
+  INT32       dx0, dx1, dy0, dy1, x, y;
+  INT64       img_x1, img_y1;
+
+  if (nd_rect_empty(lr) || dst->px == 0 || src->px == 0) {
+    return;
+  }
+  lr.x -= vx;
+  lr.y -= vy;
+  if (dst->w == (INT32)vw && dst->h == (INT32)vh) {
+    surface_copy_at(dst, lr.x, lr.y, src, lr.x + vx, lr.y + vy, lr.w, lr.h);
+    return;
+  }
+  m = view_map(vw, vh, dst);
+  img_x1 = (INT64)m.off_x + (INT64)vw * m.scale / 1000;
+  img_y1 = (INT64)m.off_y + (INT64)vh * m.scale / 1000;
+  dx0 = m.off_x + (INT32)((INT64)lr.x * m.scale / 1000);
+  dx1 = m.off_x + (INT32)(((INT64)(lr.x + lr.w) * m.scale + 999) / 1000);
+  dy0 = m.off_y + (INT32)((INT64)lr.y * m.scale / 1000);
+  dy1 = m.off_y + (INT32)(((INT64)(lr.y + lr.h) * m.scale + 999) / 1000);
+  if (dx0 < m.off_x) dx0 = m.off_x;
+  if (dy0 < m.off_y) dy0 = m.off_y;
+  if ((INT64)dx0 < 0) dx0 = 0;
+  if ((INT64)dy0 < 0) dy0 = 0;
+  if ((INT64)dx1 > dst->w) dx1 = dst->w;
+  if ((INT64)dy1 > dst->h) dy1 = dst->h;
+  if ((INT64)dx1 > img_x1) dx1 = (INT32)img_x1;
+  if ((INT64)dy1 > img_y1) dy1 = (INT32)img_y1;
+  for (y = dy0; y < dy1; y++) {
+    INT32 sy = (INT32)((INT64)(y - m.off_y) * 1000 / m.scale);
+
+    if (sy < 0) sy = 0;
+    if (sy >= (INT32)vh) sy = (INT32)vh - 1;
+    for (x = dx0; x < dx1; x++) {
+      INT32 sx = (INT32)((INT64)(x - m.off_x) * 1000 / m.scale);
+
+      if (sx < 0) sx = 0;
+      if (sx >= (INT32)vw) sx = (INT32)vw - 1;
+      fb_pixel(dst, x, y, nd_get_pixel(src, vx + sx, vy + sy));
+    }
+  }
+}
+
+static void present_outputs_rect(const nd_damage_t *vis, int clear_margins) {
+  const nd_surface_t *src = &g_frame;
+  UINT32              i;
+  UINT32              n;
+
+  if (!g_frame_ok || src->px == 0) {
+    return;
+  }
+  n = nd_mm_count();
+  if (n == 0u) {
+    surface_copy_at(&g_screen, 0, 0, src, 0, 0, src->w, src->h);
+    return;
+  }
+  for (i = 0u; i < n; i++) {
+    const nd_mm_output_t *mo = nd_mm_output(i);
+    nd_surface_t         *dst;
+    nd_map_t              m;
+    INT32                 vx, vy;
+    UINT32                vw, vh, k;
+
+    if (mo == 0 || !mo->present || !mo->enabled) {
+      continue;
+    }
+    dst = output_surface(i);
+    if (dst == 0 || dst->px == 0) {
+      continue;
+    }
+    if (nd_mm_view(i, &vx, &vy, &vw, &vh) != 0) {
+      continue;
+    }
+    m = view_map(vw, vh, dst);
+    if (clear_margins &&
+        (dst->w != (INT32)vw || dst->h != (INT32)vh ||
+         m.off_x != 0 || m.off_y != 0)) {
+      clear_output(dst);
+    }
+    for (k = 0u; k < vis->n; k++) {
+      blit_view_rect(dst, src, vx, vy, vw, vh, vis->r[k]);
+    }
+  }
+}
+
 /* Save-under for the software pointer. The old design composited the arrow
  * on the glass and asked the compositor to repaint its rectangle on every
  * move; that made a 12x20 pointer expand the WM damage union, sometimes to
@@ -1400,21 +1907,12 @@ static void cursor_restore(void) {
    * the glass that nothing ever repaints. The canvas is the authority for
    * what the screen shows, so the hole is filled from it. */
   if (g_frame_ok) {
-    for (row = 0; row < ND_CURSOR_H; row++) {
-      for (col = 0; col < ND_CURSOR_W; col++) {
-        INT32 x = g_cursor_under_x + col;
-        INT32 y = g_cursor_under_y + row;
+    nd_damage_t d;
 
-        if (x < 0 || y < 0 || x >= g_frame.w || y >= g_frame.h) {
-          continue;
-        }
-        fb_pixel(&g_screen, x, y, nd_get_pixel(&g_frame, x, y));
-      }
-    }
-    /* The mirrors carry their own copy of the arrow; refill their hole from
-     * the canvas the same way the primary does. */
-    nd_mirror_rect(nd_rect(g_cursor_under_x, g_cursor_under_y, ND_CURSOR_W,
-                           ND_CURSOR_H));
+    nd_damage_reset(&d);
+    nd_damage_add(&d, nd_rect(g_cursor_under_x, g_cursor_under_y, ND_CURSOR_W,
+                              ND_CURSOR_H));
+    present_outputs_rect(&d, 0);
   } else {
     /* No canvas: the scanout is the scene, and the snapshot is the only
      * copy of it that exists. */
@@ -1444,17 +1942,8 @@ static void cursor_save_under(void) {
   g_cursor_under_valid = 1;
 }
 
-/* Where a rectangle of `src` lands on `dst`: 1:1 with no offset when the
- * two agree, otherwise scaled to fit (aspect preserved) and centred, with
- * letterbox margins. Shared by the mirror blit and the pointer overlay so
- * the arrow sits on the same pixel the primary shows. */
-typedef struct {
-  INT64 scale; /* 1000 = one destination pixel per source pixel */
-  INT32 off_x;
-  INT32 off_y;
-} nd_map_t;
-
-static nd_map_t map_of(const nd_surface_t *src, const nd_surface_t *dst) {
+static nd_map_t __attribute__((unused))
+map_of(const nd_surface_t *src, const nd_surface_t *dst) {
   nd_map_t m;
 
   m.scale = 1000;
@@ -1507,13 +1996,38 @@ static void cursor_overlay(void) {
     cursor_save_under();
   }
   cursor_paint(&g_screen, g_cx, g_cy);
-  for (i = 0; i < g_mirror_count; i++) {
-    nd_surface_t *dst = &g_mirror[i];
-    nd_map_t      m = map_of(&g_screen, dst);
-    INT32         x = m.off_x + (INT32)((INT64)g_cx * m.scale / 1000);
-    INT32         y = m.off_y + (INT32)((INT64)g_cy * m.scale / 1000);
+  {
+    UINT32 n = nd_mm_count();
 
-    cursor_paint(dst, x, y);
+    for (i = 0; i < n; i++) {
+      const nd_mm_output_t *mo = nd_mm_output(i);
+      nd_surface_t         *dst;
+      nd_map_t              m;
+      INT32                 vx, vy, lx, ly;
+      UINT32                vw, vh;
+
+      if (mo == 0 || !mo->present || !mo->enabled) {
+        continue;
+      }
+      dst = output_surface(i);
+      if (dst == 0 || dst->px == 0) {
+        continue;
+      }
+      if (nd_mm_view(i, &vx, &vy, &vw, &vh) != 0) {
+        continue;
+      }
+      lx = g_cx - vx;
+      ly = g_cy - vy;
+      /* In extend mode the pointer is drawn only on the output whose
+       * viewport contains the hotspot; in clone mode every viewport is the
+       * whole canvas, so every enabled output gets it. */
+      if (lx < 0 || ly < 0 || (UINT32)lx >= vw || (UINT32)ly >= vh) {
+        continue;
+      }
+      m = view_map(vw, vh, dst);
+      cursor_paint(dst, m.off_x + (INT32)((INT64)lx * m.scale / 1000),
+                   m.off_y + (INT32)((INT64)ly * m.scale / 1000));
+    }
   }
 }
 
@@ -1542,18 +2056,23 @@ void nd_present_region(const nd_damage_t *d) {
   UINT64      t2;
   UINT64      cycles;
   UINT32      i;
+  INT32       cv_w, cv_h;
   int         full;
+  int         full_redraw = 0;
   int         first_full = 0;
 
   if (!g_screen_ready || g_screen.px == 0 || d == 0 || d->n == 0u) {
     return;
   }
+  cv_w = g_frame_ok ? g_frame.w : g_screen.w;
+  cv_h = g_frame_ok ? g_frame.h : g_screen.h;
   /* Clip once, up front: the copy loop is the hot path of the whole system
-   * and must not repeat work the caller already did. */
+   * and must not repeat work the caller already did. Coordinates are logical
+   * desktop coordinates, so the canvas (not the primary scanout) is the clip
+   * rectangle in extend mode and when a logical mode differs from scanout. */
   vis.n = 0u;
   for (i = 0u; i < d->n && i < ND_DAMAGE_MAX; i++) {
-    nd_rect_t r = nd_rect_intersect(d->r[i],
-                                    nd_rect(0, 0, g_screen.w, g_screen.h));
+    nd_rect_t r = nd_rect_intersect(d->r[i], nd_rect(0, 0, cv_w, cv_h));
 
     if (!nd_rect_empty(r)) {
       vis.r[vis.n] = r;
@@ -1565,7 +2084,7 @@ void nd_present_region(const nd_damage_t *d) {
    * comes - with it, the arrow still advances once per frame. */
   if (g_cursor_damage_valid) {
     nd_rect_t r = nd_rect_intersect(g_cursor_damage_rect,
-                                    nd_rect(0, 0, g_screen.w, g_screen.h));
+                                    nd_rect(0, 0, cv_w, cv_h));
 
     g_cursor_damage_valid = 0;
     if (!nd_rect_empty(r)) {
@@ -1584,7 +2103,8 @@ void nd_present_region(const nd_damage_t *d) {
     /* The canvas is authoritative and this is the first (or first after a
      * mode change) commit: do not trust any caller-supplied rectangle. */
     vis.n = 1u;
-    vis.r[0] = nd_rect(0, 0, g_screen.w, g_screen.h);
+    vis.r[0] = nd_rect(0, 0, cv_w, cv_h);
+    full_redraw = 1;
     g_present_full = 0;
     g_presented_once = 1;
   }
@@ -1603,18 +2123,16 @@ void nd_present_region(const nd_damage_t *d) {
   present_wait_blank(area);
   t1 = nd_tsc();
   if (g_frame_ok) {
-    for (i = 0u; i < vis.n; i++) {
-      surface_copy(&g_screen, &g_frame, vis.r[i]);
-    }
+    /* One logical canvas, one mapped rectangle per enabled output: clone
+     * shows the whole canvas on each head, extend slices it by the layout
+     * viewport. Scaled modes clear letterbox margins on a full frame. */
+    present_outputs_rect(&vis, full_redraw);
   }
   t2 = nd_tsc();
-  /* The mirrors are refreshed from the composed buffer, not from the
-   * primary: reading the primary back would mean reading uncached MMIO a
-   * pixel at a time, and it would copy whatever the scanout happens to
-   * hold halfway through the blit above. */
-  for (i = 0u; i < vis.n; i++) {
-    nd_mirror_rect(vis.r[i]);
-  }
+  /* Mirrors are refreshed from the composed buffer, not from the primary:
+   * reading the primary back would mean reading uncached MMIO a pixel at a
+   * time, and it would copy whatever the scanout happens to hold halfway
+   * through the blit above. */
   cursor_overlay();
   /* A write-combining framebuffer keeps stores in a buffer until a fence
    * or another serialising event. Without this the scanout can read old
@@ -1623,7 +2141,7 @@ void nd_present_region(const nd_damage_t *d) {
   __asm__ volatile("sfence" : : : "memory");
   cycles = nd_tsc() - t0;
 
-  full = (vis.n == 1u && area.w == g_screen.w && area.h == g_screen.h);
+  full = (vis.n == 1u && area.w == cv_w && area.h == cv_h);
   g_present_stats.frames++;
   g_present_stats.cycles += cycles;
   g_present_stats.pixels += nd_damage_area(&vis);
@@ -1710,6 +2228,140 @@ void nd_present(nd_rect_t r) {
   nd_present_region(&d);
 }
 
+static int canvas_resize(UINT32 w, UINT32 h) {
+  nd_surface_t ns;
+  INT32        cw, ch, y;
+
+  if (w < 320u || h < 200u || w > 16384u || h > 8192u) {
+    return -1;
+  }
+  if (!g_frame_ok) {
+    return -1;
+  }
+  if (g_frame.w == (INT32)w && g_frame.h == (INT32)h) {
+    return 0;
+  }
+  if (nd_surface_create(&ns, (INT32)w, (INT32)h) != 0) {
+    return -1;
+  }
+  nd_clear(&ns, ND_RGB(0x10, 0x14, 0x1C));
+  /* Preserve the overlapping top-left region so switching mode/layout does
+   * not flash a blank frame before the shell repaints; new area is desktop
+   * background until the compositor draws into it. */
+  cw = (g_frame.w < ns.w) ? g_frame.w : ns.w;
+  ch = (g_frame.h < ns.h) ? g_frame.h : ns.h;
+  for (y = 0; y < ch; y++) {
+    memcpy(ns.px + (UINT32)y * ns.stride,
+           g_frame.px + (UINT32)y * g_frame.stride, (UINT64)cw * 4u);
+  }
+  nd_surface_destroy(&g_frame);
+  g_frame = ns;
+  g_frame_ok = 1;
+  nd_surface_reset_clip(&g_frame);
+  return 0;
+}
+
+int nd_display_apply(void) {
+  UINT32 w = 0u, h = 0u;
+  UINT32 i, n;
+  int    rc = 0;
+
+  if (!g_screen_ready || !g_frame_ok) {
+    return -1;
+  }
+  n = nd_mm_count();
+  for (i = 0u; i < n; i++) {
+    const nd_mm_output_t *mo = nd_mm_output(i);
+
+    if (mo == 0 || !mo->present || !mo->enabled) {
+      continue;
+    }
+    if (bind_output_surface(i) != 0) {
+      kputs("[ND] output ");
+      kputs_hex((UINT64)i);
+      kputs(" framebuffer map failed\n");
+      if (i != 0u) {
+        (void)nd_mm_enable(i, 0);
+      }
+      rc = -1;
+    }
+  }
+  if (nd_mm_canvas_size(&w, &h) != 0) {
+    return -1;
+  }
+  if (canvas_resize(w, h) != 0) {
+    kputs("[ND] canvas resize failed\n");
+    return -1;
+  }
+  if (g_cx > g_frame.w - ND_CURSOR_W) {
+    g_cx = (g_frame.w > ND_CURSOR_W) ? g_frame.w - ND_CURSOR_W : 0;
+  }
+  if (g_cy > g_frame.h - ND_CURSOR_H) {
+    g_cy = (g_frame.h > ND_CURSOR_H) ? g_frame.h - ND_CURSOR_H : 0;
+  }
+  nd_present_invalidate();
+  nd_present(nd_rect(0, 0, g_frame.w, g_frame.h));
+  return rc;
+}
+
+int nd_display_set_topology(UINT32 mode) {
+  if (nd_mm_set_topology(mode) != 0) {
+    return -1;
+  }
+  return nd_display_apply();
+}
+
+int nd_display_enable_output(UINT32 index, int enabled) {
+  if (nd_mm_enable(index, enabled) != 0) {
+    return -1;
+  }
+  return nd_display_apply();
+}
+
+int nd_display_set_primary(UINT32 index) {
+  if (nd_mm_set_primary(index) != 0) {
+    return -1;
+  }
+  return nd_display_apply();
+}
+
+int nd_display_set_resolution(UINT32 index, UINT32 w, UINT32 h,
+                              UINT32 refresh_mhz) {
+  if (nd_mm_set_resolution(index, w, h, refresh_mhz) != 0) {
+    return -1;
+  }
+  return nd_display_apply();
+}
+
+int nd_display_set_position(UINT32 index, INT32 x, INT32 y) {
+  if (nd_mm_set_position(index, x, y) != 0) {
+    return -1;
+  }
+  return nd_display_apply();
+}
+
+int nd_display_place_output(UINT32 index, UINT32 rel) {
+  if (nd_mm_place_relative(index, rel) != 0) {
+    return -1;
+  }
+  return nd_display_apply();
+}
+
+int nd_display_auto_layout(void) {
+  if (nd_mm_auto_layout() != 0) {
+    return -1;
+  }
+  return nd_display_apply();
+}
+
+int nd_display_reset_topology(void) {
+  topology_load_defaults();
+  if (!g_screen_ready || !g_frame_ok) {
+    return -1;
+  }
+  return nd_display_apply();
+}
+
 const nd_output_t *nd_outputs(UINT32 *count) {
   if (count != 0) {
     *count = g_reported_count;
@@ -1740,16 +2392,8 @@ void nd_crtc_blit(UINT32 index, const UINT32 *src, UINT32 src_stride,
   if (src == 0 || w == 0u || h == 0u || src_stride < w) {
     return;
   }
-  if (index == 0u) {
-    dst = &g_screen;
-  } else {
-    UINT32 m = index - 1u;
-    if (m >= g_mirror_count) {
-      return;
-    }
-    dst = &g_mirror[m];
-  }
-  if (!g_screen_ready || dst->px == 0) {
+  dst = output_surface(index);
+  if (!g_screen_ready || dst == 0 || dst->px == 0) {
     return;
   }
   r = nd_rect_intersect(nd_rect(x, y, (INT32)w, (INT32)h),
@@ -1779,83 +2423,18 @@ void nd_crtc_blit(UINT32 index, const UINT32 *src, UINT32 src_stride,
   }
 }
 
-/* Present a rectangle of the composed frame on every other output. A
- * mirror that matches the primary is a straight row-wise clone (the same
- * memcpy path as the primary present); one that does not is scaled to fit
- * with the aspect ratio preserved, centred and letterboxed. The source is
- * always nd_canvas(): the primary's scanout is uncached memory and only
- * half-written while a present is running. */
+/* Present a rectangle of the composed canvas through the live multi-monitor
+ * topology. Kept as a public entry for callers that still refresh mirrors
+ * by rectangle; the real work is the same output-view blit nd_present uses. */
 void nd_mirror_rect(nd_rect_t r) {
-  nd_surface_t *src = nd_canvas();
-  UINT32        i;
+  nd_damage_t d;
 
-  if (src == 0 || src->px == 0 || g_mirror_count == 0u) {
+  if (!g_frame_ok || g_frame.px == 0) {
     return;
   }
-  for (i = 0; i < g_mirror_count; i++) {
-    nd_surface_t *dst = &g_mirror[i];
-    nd_map_t      m = map_of(src, dst);
-    INT32         x0, x1, y0, y1, x, y;
-
-    if (m.scale == 1000) {
-      x0 = (r.x > 0) ? r.x : 0;
-      y0 = (r.y > 0) ? r.y : 0;
-      x1 = r.x + r.w;
-      y1 = r.y + r.h;
-      if (x1 > dst->w) x1 = dst->w;
-      if (y1 > dst->h) y1 = dst->h;
-      if (x1 > src->w) x1 = src->w;
-      if (y1 > src->h) y1 = src->h;
-      surface_copy(dst, src, nd_rect(x0, y0, x1 - x0, y1 - y0));
-      continue;
-    }
-    {
-      int   full = (r.x <= 0 && r.y <= 0 && r.x + r.w >= src->w &&
-                    r.y + r.h >= src->h);
-      int   swap = (surface_swapped(src) != surface_swapped(dst));
-
-      /* On a full redraw, clear the letterbox margins so stale pixels do not
-       * linger beside the scaled picture. */
-      if (full) {
-        UINT32 yy, xx;
-        for (yy = 0; yy < (UINT32)dst->h; yy++) {
-          UINT32 *row = dst->px + (UINT32)yy * dst->stride;
-          for (xx = 0; xx < (UINT32)dst->w; xx++) {
-            row[xx] = 0xFF10141Cu;
-          }
-        }
-      }
-      y0 = m.off_y + (INT32)((INT64)r.y * m.scale / 1000);
-      y1 = m.off_y + (INT32)((INT64)(r.y + r.h) * m.scale / 1000);
-      x0 = m.off_x + (INT32)((INT64)r.x * m.scale / 1000);
-      x1 = m.off_x + (INT32)((INT64)(r.x + r.w) * m.scale / 1000);
-      if (y0 < 0) y0 = 0;
-      if (x0 < 0) x0 = 0;
-      if (y1 > dst->h) y1 = dst->h;
-      if (x1 > dst->w) x1 = dst->w;
-      for (y = y0; y < y1; y++) {
-        INT32         sy = (INT32)((INT64)(y - m.off_y) * 1000 / m.scale);
-        const UINT32 *srow;
-        UINT32       *drow;
-
-        if (sy < 0 || sy >= src->h) {
-          continue;
-        }
-        srow = src->px + (UINT32)sy * src->stride;
-        drow = dst->px + (UINT32)y * dst->stride;
-        for (x = x0; x < x1; x++) {
-          INT32  sx = (INT32)((INT64)(x - m.off_x) * 1000 / m.scale);
-          UINT32 px;
-
-          if (sx < 0 || sx >= src->w) {
-            continue;
-          }
-          px = srow[sx];
-          drow[x] = swap ? swap_rb(px) : px;
-        }
-      }
-    }
-  }
+  nd_damage_reset(&d);
+  nd_damage_add(&d, r);
+  present_outputs_rect(&d, 0);
 }
 
 /* ---- software pointer ------------------------------------------------- */
@@ -1902,20 +2481,26 @@ void nd_cursor_hide(void) {
 }
 
 void nd_cursor_set(INT32 x, INT32 y) {
+  INT32 cw, ch;
+
   if (!g_screen_ready) {
     return;
   }
+  /* Pointer coordinates live in logical desktop space, which is the canvas:
+   * in extend mode it spans every monitor, not just the primary scanout. */
+  cw = g_frame_ok ? g_frame.w : g_screen.w;
+  ch = g_frame_ok ? g_frame.h : g_screen.h;
   if (x < 0) {
     x = 0;
   }
   if (y < 0) {
     y = 0;
   }
-  if (x > g_screen.w - ND_CURSOR_W) {
-    x = g_screen.w - ND_CURSOR_W;
+  if (cw > ND_CURSOR_W && x > cw - ND_CURSOR_W) {
+    x = cw - ND_CURSOR_W;
   }
-  if (y > g_screen.h - ND_CURSOR_H) {
-    y = g_screen.h - ND_CURSOR_H;
+  if (ch > ND_CURSOR_H && y > ch - ND_CURSOR_H) {
+    y = ch - ND_CURSOR_H;
   }
   if (x == g_cx && y == g_cy) {
     return;

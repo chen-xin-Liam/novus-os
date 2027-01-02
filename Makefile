@@ -229,6 +229,7 @@ SRC := arch/x86_64/boot/main.c \
        graphics/nd_core.c \
        graphics/nd_liquid.c \
        graphics/nd_hal.c \
+       graphics/nd_multimon.c \
        graphics/nd_boot.c \
        graphics/nd_oemlogo.c \
        graphics/nd_input.c \

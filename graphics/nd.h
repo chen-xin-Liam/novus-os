@@ -24,6 +24,7 @@
 
 #include "uefi.h"
 #include "nd_input.h"
+#include "nd_multimon.h"
 
 /* ---- colours ---------------------------------------------------------- */
 
@@ -174,6 +175,10 @@ typedef struct {
   UINT32 pref_height;
   UINT64 fb_phys;
   UINT64 fb_size;
+  UINT32 refresh_mhz;      /* current timing refresh, 0 unknown (GOP has none) */
+  UINT32 pref_refresh_mhz; /* EDID preferred timing refresh */
+  UINT32 mode_count;       /* selectable timings captured at boot */
+  nd_mode_t modes[ND_MM_MAX_MODES];
 } nd_output_t;
 
 /* The outputs the firmware offered, primary first. */
@@ -183,6 +188,23 @@ const nd_output_t *nd_outputs(UINT32 *count);
  * converted when the two framebuffers use a different byte order, and the
  * copy is clipped to the smaller output. */
 void nd_mirror_rect(nd_rect_t r);
+
+/* ---- multi-monitor topology ------------------------------------------ */
+/* Query the live topology/modes with the nd_mm_* functions in
+ * nd_multimon.h. These wrappers apply a change to the HAL: they update the
+ * topology module, resize the logical desktop canvas when needed (extend
+ * mode / primary resolution change), bind secondary scanouts on first enable,
+ * and force a full present. Each returns 0 on success, -1 when the request is
+ * rejected or a framebuffer cannot be bound. */
+int nd_display_set_topology(UINT32 mode);          /* ND_MM_MODE_CLONE/EXTEND */
+int nd_display_enable_output(UINT32 index, int enabled);
+int nd_display_set_primary(UINT32 index);
+int nd_display_set_resolution(UINT32 index, UINT32 w, UINT32 h,
+                              UINT32 refresh_mhz);
+int nd_display_set_position(UINT32 index, INT32 x, INT32 y);
+int nd_display_place_output(UINT32 index, UINT32 rel); /* ND_MM_REL_* */
+int nd_display_auto_layout(void);
+int nd_display_reset_topology(void); /* primary only, clone, native modes */
 
 /* Boot stage, before ExitBootServices: read the current GOP mode and keep
  * the numbers. Returns 1 when a usable linear framebuffer was found. */

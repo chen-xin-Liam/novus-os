@@ -34,6 +34,11 @@ typedef struct {
   UINT8  pad;
   UINT32 width;
   UINT32 height;
+  UINT32 refresh_mhz; /* selected logical refresh, 0 unknown */
+  UINT32 phys_width;  /* firmware scanout pixels */
+  UINT32 phys_height;
+  INT32  x;           /* position on the extended desktop */
+  INT32  y;
   /* Full-screen exclusive lease: owner==0 means compositor owns the output. */
   UINT64 exclusive_owner;
   UINT32 exclusive_handle;

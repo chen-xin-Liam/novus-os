@@ -45,6 +45,73 @@ const nd_output_t *nd_outputs(UINT32 *count) {
   return 0;
 }
 
+/* Multi-monitor topology: a headless/server build has no outputs at all. */
+void nd_mm_reset(void) {}
+int nd_mm_add_output(UINT32 phys_w, UINT32 phys_h, int digital, int primary,
+                     UINT32 cur_w, UINT32 cur_h, UINT32 refresh_mhz,
+                     UINT32 pref_w, UINT32 pref_h, UINT32 pref_refresh_mhz) {
+  (void)phys_w; (void)phys_h; (void)digital; (void)primary; (void)cur_w;
+  (void)cur_h; (void)refresh_mhz; (void)pref_w; (void)pref_h;
+  (void)pref_refresh_mhz;
+  return -1;
+}
+int nd_mm_add_mode(UINT32 index, UINT32 w, UINT32 h, UINT32 refresh_mhz) {
+  (void)index; (void)w; (void)h; (void)refresh_mhz;
+  return -1;
+}
+UINT32 nd_mm_count(void) { return 0u; }
+UINT32 nd_mm_topology(void) { return 0u; }
+const nd_mm_output_t *nd_mm_output(UINT32 index) { (void)index; return 0; }
+int nd_mm_enabled_count(void) { return 0; }
+int nd_mm_any_enabled(void) { return 0; }
+int nd_mm_primary_index(void) { return -1; }
+int nd_mm_set_topology(UINT32 mode) { (void)mode; return -1; }
+int nd_mm_enable(UINT32 index, int enabled) { (void)index; (void)enabled; return -1; }
+int nd_mm_set_primary(UINT32 index) { (void)index; return -1; }
+int nd_mm_set_resolution(UINT32 index, UINT32 w, UINT32 h, UINT32 refresh_mhz) {
+  (void)index; (void)w; (void)h; (void)refresh_mhz;
+  return -1;
+}
+int nd_mm_set_position(UINT32 index, INT32 x, INT32 y) {
+  (void)index; (void)x; (void)y;
+  return -1;
+}
+int nd_mm_place_relative(UINT32 index, UINT32 rel) {
+  (void)index; (void)rel;
+  return -1;
+}
+int nd_mm_auto_layout(void) { return -1; }
+int nd_mm_canvas_size(UINT32 *width, UINT32 *height) {
+  (void)width; (void)height;
+  return -1;
+}
+int nd_mm_view(UINT32 index, INT32 *x, INT32 *y, UINT32 *w, UINT32 *h) {
+  (void)index; (void)x; (void)y; (void)w; (void)h;
+  return -1;
+}
+UINT32 nd_mm_frame_us(UINT32 index) { (void)index; return 0u; }
+int nd_display_set_topology(UINT32 mode) { (void)mode; return -1; }
+int nd_display_enable_output(UINT32 index, int enabled) {
+  (void)index; (void)enabled;
+  return -1;
+}
+int nd_display_set_primary(UINT32 index) { (void)index; return -1; }
+int nd_display_set_resolution(UINT32 index, UINT32 w, UINT32 h,
+                              UINT32 refresh_mhz) {
+  (void)index; (void)w; (void)h; (void)refresh_mhz;
+  return -1;
+}
+int nd_display_set_position(UINT32 index, INT32 x, INT32 y) {
+  (void)index; (void)x; (void)y;
+  return -1;
+}
+int nd_display_place_output(UINT32 index, UINT32 rel) {
+  (void)index; (void)rel;
+  return -1;
+}
+int nd_display_auto_layout(void) { return -1; }
+int nd_display_reset_topology(void) { return -1; }
+
 UINT32 nd_char_adv(UINT32 cp, UINT32 scale) { (void)cp; (void)scale; return 0u; }
 UINT32 nd_text_width(const char *text, UINT32 scale) { (void)text; (void)scale; return 0u; }
 UINT32 nd_text_width_n(const char *text, UINT32 bytes, UINT32 scale) {

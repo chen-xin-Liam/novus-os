@@ -505,6 +505,9 @@ OPTIONAL_SHELL = (
     "arm64-port-selftest.sh",
     # Built-in archive readers: ZIP, tar/tar.gz, 7z LZMA2, RAR4/RAR5.
     "archive-selftest.sh",
+    # Multi-monitor topology state: mode lists, clone/extend canvas, relative
+    # and free layout, overlap rejection, primary switching.
+    "multimon-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",
