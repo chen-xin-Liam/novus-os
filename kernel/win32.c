@@ -1083,9 +1083,22 @@ static int read_user_str(UINT64 cr3, UINT64 va, char *out, UINT32 cap) {
  * one that ever reaches the stack. */
 static int stack_arg(trap_frame_t *f, task_t *t, UINT32 n, UINT64 *out) {
   UINT64 va;
+  UINT32 v32;
 
   if (t == NULL || n < 5u) {
     return -1;
+  }
+  if (t->abi == TASK_ABI_WOW32) {
+    /* A WOW32 stdcall frame has no Win64 shadow space or 8-byte slots:
+     * argument n (1-based) sits at user ESP + 4 + (n-1)*4. Reading it as a
+     * Win64 stack slot picked up unrelated bytes for every forwarded import
+     * with more than four arguments (CreateFileW, RegCreateKeyExW, ...). */
+    va = (f->rsp & 0xFFFFFFFFULL) + 4u + (UINT64)(n - 1u) * 4u;
+    if (user_copy(t->cr3, va, &v32, 4u, 0) != 0) {
+      return -1;
+    }
+    *out = v32;
+    return 0;
   }
   va = f->rsp + 0x28u + (UINT64)(n - 5u) * 8u;
   return user_copy(t->cr3, va, out, 8u, 0);

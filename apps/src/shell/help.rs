@@ -45,7 +45,7 @@ pub(super) const TOPICS: &[(&str, &str)] = &[
         See third_party/README.md and DRIVER-LICENSE.md in the source archive.\n"),
     ("software", "WinApps store: /Program Files/WinApps\n\
         install FILE.exe copies one executable to a writable system.\n\
-        run PATH.exe starts a supported PE32 application.\n\
+        run PATH.exe starts a supported PE32 (x86) or PE32+ (x64) application.\n\
         uninstall NAME.exe removes only that file. User data is retained.\n\
         For signed system updates use Settings > Update or help update.\n"),
     ("backup", "Back up files before reinstalling or updating\n\
@@ -53,7 +53,7 @@ pub(super) const TOPICS: &[(&str, &str)] = &[
         Use cp to another disk, then cmp SOURCE COPY to compare.\n\
         Close open files and use umount PATH before disconnecting.\n\
         Live files can disappear after reboot.\n"),
-    ("install", "Usage: install [--dry-run] FILE.exe\nCopy one i386 PE32 application into /Program Files/WinApps without overwriting.\nWith --dry-run, show the destination and byte count without writing files.\n"),
+    ("install", "Usage: install [--dry-run] FILE.exe\nCopy one PE32 (x86) or PE32+ (x64) application into /Program Files/WinApps without overwriting.\nWith --dry-run, show the destination and byte count without writing files.\n"),
     ("uninstall", "Usage: uninstall NAME.exe\nRemove a single file from WinApps. Leave user data in place.\n"),
     ("top", "Usage: top [-n 1..60]\nShow 3 task snapshots by default. CPU% needs two samples of the same PID.\n"),
     ("ifconfig", "Usage: ifconfig\nDisplay the active adapter, IPv4 settings and packet counters.\n"),
