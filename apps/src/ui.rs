@@ -467,6 +467,23 @@ impl Buf {
         }
     }
 
+    /// 从头重写缓冲（软件全家桶第 21 批新增：绘制循环复用同一 Buf）。
+    pub fn clear(&mut self) -> &mut Buf {
+        self.n = 0;
+        self.w = 0;
+        self
+    }
+
+    /// 追加单个 ASCII 字节（软件全家桶第 21 批：翻牌面字符用）。
+    pub fn byte(&mut self, b: u8) -> &mut Buf {
+        if self.n < 95 {
+            self.b[self.n] = b;
+            self.n += 1;
+            self.w += char_adv(b as char);
+        }
+        self
+    }
+
     pub fn s(&mut self, s: &str) -> &mut Buf {
         self.push_str(s);
         self
