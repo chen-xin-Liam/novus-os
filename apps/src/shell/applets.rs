@@ -1858,6 +1858,394 @@ pub fn cmd_smbd(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn
     2
 }
 
+fn fw_u32(s: &[u8]) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v: u32 = 0;
+    for &b in s {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+    }
+    Some(v)
+}
+
+fn fw_proto(s: &[u8]) -> Option<u8> {
+    if s == b"any" || s == b"*" {
+        Some(sinfo::FW_PROTO_ANY)
+    } else if s == b"icmp" {
+        Some(sinfo::FW_PROTO_ICMP)
+    } else if s == b"tcp" {
+        Some(sinfo::FW_PROTO_TCP)
+    } else if s == b"udp" {
+        Some(sinfo::FW_PROTO_UDP)
+    } else {
+        None
+    }
+}
+
+fn fw_proto_name(p: u32) -> &'static str {
+    match p as u8 {
+        sinfo::FW_PROTO_TCP => "tcp",
+        sinfo::FW_PROTO_UDP => "udp",
+        sinfo::FW_PROTO_ICMP => "icmp",
+        _ => "any",
+    }
+}
+
+fn fw_dir(s: &[u8]) -> Option<u8> {
+    if s == b"in" || s == b"inbound" {
+        Some(sinfo::FW_DIR_IN)
+    } else if s == b"out" || s == b"outbound" {
+        Some(sinfo::FW_DIR_OUT)
+    } else {
+        None
+    }
+}
+
+fn fw_dir_name(d: u32) -> &'static str {
+    if d as u8 == sinfo::FW_DIR_OUT { "out" } else { "in" }
+}
+
+fn fw_action(s: &[u8]) -> Option<u8> {
+    if s == b"allow" {
+        Some(sinfo::FW_ACTION_ALLOW)
+    } else if s == b"block" || s == b"deny" {
+        Some(sinfo::FW_ACTION_BLOCK)
+    } else {
+        None
+    }
+}
+
+fn fw_action_name(a: u32) -> &'static str {
+    if a as u8 == sinfo::FW_ACTION_BLOCK { "block" } else { "allow" }
+}
+
+fn fw_err(status: u32) -> i32 {
+    match status {
+        sinfo::FW_STATUS_OK => 0,
+        sinfo::FW_STATUS_INVALID => 1,
+        sinfo::FW_STATUS_FULL => 2,
+        sinfo::FW_STATUS_NOTFOUND => 3,
+        _ => 4,
+    }
+}
+
+fn fw_print_status(out: &mut dyn Sink, r: &sinfo::FirewallRsp) {
+    puts(out, "firewall: ");
+    puts(out, if r.enabled != 0 { "enabled" } else { "disabled" });
+    puts(out, " rules=");
+    put_dec(out, r.rule_count as u64);
+    puts(out, "/16 block_in=");
+    puts(out, if r.block_all_inbound != 0 { "on" } else { "off" });
+    puts(out, " block_out=");
+    puts(out, if r.block_all_outbound != 0 { "on" } else { "off" });
+    puts(out, " block_icmp=");
+    puts(out, if r.block_icmp != 0 { "on" } else { "off" });
+    puts(out, " passed=");
+    put_dec(out, r.passed as u64);
+    puts(out, " blocked=");
+    put_dec(out, r.blocked as u64);
+    puts(out, " (in=");
+    put_dec(out, r.blocked_in as u64);
+    puts(out, " out=");
+    put_dec(out, r.blocked_out as u64);
+    puts(out, ") listening=");
+    put_dec(out, r.listen_count as u64);
+    puts(out, " state=persisted\n");
+}
+
+fn fw_set_enabled(port: u64, idx: u32, enabled: bool) -> i32 {
+    let Some(rule) = sinfo::firewall_get_rule(port, idx) else {
+        return 1;
+    };
+    if rule.status != sinfo::FW_STATUS_OK {
+        return fw_err(rule.status);
+    }
+    let Some(r) = sinfo::firewall_set_rule(
+        port,
+        rule.rule_index,
+        rule.rule_direction as u8,
+        rule.rule_proto as u8,
+        rule.rule_action as u8,
+        rule.rule_port as u16,
+        enabled,
+        rule.rule_name().as_bytes(),
+    ) else {
+        return 1;
+    };
+    fw_err(r.status)
+}
+
+fn fw_cfg_cmd(shell: &mut Shell, cmd: &Cmd, out: &mut dyn Sink, which: u8) -> i32 {
+    let port = sysinfo_port(shell);
+    let Some(cur) = sinfo::firewall_query(port) else {
+        puts(out, "firewall: sysinfo unavailable\n");
+        return 1;
+    };
+    let mut on = cur.enabled != 0;
+    let mut bin = cur.block_all_inbound != 0;
+    let mut bout = cur.block_all_outbound != 0;
+    let mut bicmp = cur.block_icmp != 0;
+    if cmd.argc == 2 {
+        match which {
+            0 => puts(out, if on { "firewall: enabled\n" } else { "firewall: disabled\n" }),
+            1 => puts(out, if bin { "firewall: block-in on\n" } else { "firewall: block-in off\n" }),
+            2 => puts(out, if bout { "firewall: block-out on\n" } else { "firewall: block-out off\n" }),
+            _ => puts(out, if bicmp { "firewall: block-icmp on\n" } else { "firewall: block-icmp off\n" }),
+        }
+        return 0;
+    }
+    if cmd.argc != 3 {
+        puts(out, "firewall: missing on|off\n");
+        return 2;
+    }
+    let onoff = if cmd.argv[2] == b"on" || cmd.argv[2] == b"1" {
+        true
+    } else if cmd.argv[2] == b"off" || cmd.argv[2] == b"0" {
+        false
+    } else {
+        puts(out, "firewall: expected on or off\n");
+        return 2;
+    };
+    match which {
+        0 => on = onoff,
+        1 => bin = onoff,
+        2 => bout = onoff,
+        _ => bicmp = onoff,
+    }
+    let Some(r) = sinfo::firewall_set_config(port, on, bin, bout, bicmp) else {
+        puts(out, "firewall: sysinfo unavailable\n");
+        return 1;
+    };
+    if r.status != sinfo::FW_STATUS_OK {
+        puts(out, "firewall: invalid configuration\n");
+        return 1;
+    }
+    fw_print_status(out, &r);
+    0
+}
+
+pub fn cmd_firewall(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc == 2 && (cmd.argv[1] == b"--help" || cmd.argv[1] == b"-h") {
+        super::cmds::help_print_topic(b"firewall", out);
+        return 0;
+    }
+    let port = sysinfo_port(shell);
+    let sub: &[u8] = if cmd.argc >= 2 { cmd.argv[1] } else { b"status" };
+    if sub == b"status" {
+        if cmd.argc != 2 {
+            puts(out, "usage: firewall status\n");
+            return 2;
+        }
+        let Some(r) = sinfo::firewall_query(port) else {
+            puts(out, "firewall: sysinfo unavailable\n");
+            return 1;
+        };
+        fw_print_status(out, &r);
+        return 0;
+    }
+    if sub == b"on" || sub == b"off" {
+        if cmd.argc != 2 {
+            puts(out, "usage: firewall on|off\n");
+            return 2;
+        }
+        let want = sub == b"on";
+        let Some(cur) = sinfo::firewall_query(port) else {
+            puts(out, "firewall: sysinfo unavailable\n");
+            return 1;
+        };
+        let Some(r) = sinfo::firewall_set_config(
+            port,
+            want,
+            cur.block_all_inbound != 0,
+            cur.block_all_outbound != 0,
+            cur.block_icmp != 0,
+        ) else {
+            puts(out, "firewall: sysinfo unavailable\n");
+            return 1;
+        };
+        fw_print_status(out, &r);
+        return 0;
+    }
+    if sub == b"block-in" {
+        return fw_cfg_cmd(shell, cmd, out, 1);
+    }
+    if sub == b"block-out" {
+        return fw_cfg_cmd(shell, cmd, out, 2);
+    }
+    if sub == b"block-icmp" {
+        return fw_cfg_cmd(shell, cmd, out, 3);
+    }
+    if sub == b"list" {
+        let Some(r) = sinfo::firewall_query(port) else {
+            puts(out, "firewall: sysinfo unavailable\n");
+            return 1;
+        };
+        for i in 0..r.rule_count.min(16) {
+            let Some(q) = sinfo::firewall_get_rule(port, i) else { break };
+            if q.status != sinfo::FW_STATUS_OK {
+                break;
+            }
+            puts(out, "#");
+            put_dec(out, q.rule_index as u64);
+            puts(out, " ");
+            puts(out, fw_dir_name(q.rule_direction));
+            puts(out, " ");
+            puts(out, fw_proto_name(q.rule_proto));
+            puts(out, " ");
+            if q.rule_port == 0 {
+                puts(out, "*");
+            } else {
+                put_dec(out, q.rule_port as u64);
+            }
+            puts(out, " ");
+            puts(out, fw_action_name(q.rule_action));
+            puts(out, " ");
+            puts(out, if q.rule_enabled != 0 { "on" } else { "off" });
+            puts(out, " ");
+            puts(out, q.rule_name());
+            putc(out, b'\n');
+        }
+        return 0;
+    }
+    if sub == b"listen" {
+        let Some(r) = sinfo::firewall_query(port) else {
+            puts(out, "firewall: sysinfo unavailable\n");
+            return 1;
+        };
+        for i in 0..r.listen_count {
+            let Some(q) = sinfo::firewall_listen(port, i) else { break };
+            if q.status != sinfo::FW_STATUS_OK {
+                break;
+            }
+            puts(out, fw_proto_name(q.listen_proto));
+            putc(out, b' ');
+            put_dec(out, q.listen_port as u64);
+            puts(out, " ");
+            puts(out, if q.listen_blocked != 0 { "blocked" } else { "allowed" });
+            puts(out, " ");
+            puts(out, q.listen_name());
+            putc(out, b'\n');
+        }
+        return 0;
+    }
+    if sub == b"add" && (cmd.argc == 6 || cmd.argc == 7) {
+        let Some(dir) = fw_dir(cmd.argv[2]) else {
+            puts(out, "firewall: direction must be in|out\n");
+            return 2;
+        };
+        let Some(proto) = fw_proto(cmd.argv[3]) else {
+            puts(out, "firewall: protocol must be tcp|udp|icmp|any\n");
+            return 2;
+        };
+        let Some(port_num) = np_u16(cmd.argv[4]) else {
+            puts(out, "firewall: invalid port\n");
+            return 2;
+        };
+        let Some(action) = fw_action(cmd.argv[5]) else {
+            puts(out, "firewall: action must be allow|block\n");
+            return 2;
+        };
+        if proto != sinfo::FW_PROTO_TCP && proto != sinfo::FW_PROTO_UDP && port_num != 0 {
+            puts(out, "firewall: port must be 0 for icmp/any\n");
+            return 2;
+        }
+        let name: &[u8] = if cmd.argc == 7 { cmd.argv[6] } else { b"" };
+        let Some(r) = sinfo::firewall_add_rule(port, dir, proto, action, port_num, true, name)
+        else {
+            puts(out, "firewall: sysinfo unavailable\n");
+            return 1;
+        };
+        if r.status != sinfo::FW_STATUS_OK {
+            puts(out, if r.status == sinfo::FW_STATUS_FULL {
+                "firewall: rule table full (16)\n"
+            } else {
+                "firewall: invalid rule\n"
+            });
+            return 1;
+        }
+        puts(out, "firewall: added #");
+        put_dec(out, r.rule_index as u64);
+        puts(out, " ");
+        puts(out, r.rule_name());
+        putc(out, b'\n');
+        return 0;
+    }
+    if sub == b"del" && cmd.argc == 3 {
+        let Some(idx) = fw_u32(cmd.argv[2]) else {
+            puts(out, "firewall: invalid index\n");
+            return 2;
+        };
+        let Some(r) = sinfo::firewall_del_rule(port, idx) else {
+            puts(out, "firewall: sysinfo unavailable\n");
+            return 1;
+        };
+        if r.status != sinfo::FW_STATUS_OK {
+            puts(out, if r.status == sinfo::FW_STATUS_NOTFOUND {
+                "firewall: no such rule\n"
+            } else {
+                "firewall: delete failed\n"
+            });
+            return 1;
+        }
+        puts(out, "firewall: deleted #");
+        put_dec(out, idx as u64);
+        putc(out, b'\n');
+        return 0;
+    }
+    if (sub == b"toggle" || sub == b"enable" || sub == b"disable") && cmd.argc == 3 {
+        let Some(idx) = fw_u32(cmd.argv[2]) else {
+            puts(out, "firewall: invalid index\n");
+            return 2;
+        };
+        let rc = if sub == b"toggle" {
+            match sinfo::firewall_toggle_rule(port, idx) {
+                Some(r) => fw_err(r.status),
+                None => 1,
+            }
+        } else {
+            fw_set_enabled(port, idx, sub == b"enable")
+        };
+        if rc != 0 {
+            puts(out, "firewall: rule update failed\n");
+            return 1;
+        }
+        puts(out, "firewall: rule updated\n");
+        return 0;
+    }
+    if sub == b"clear" && cmd.argc == 2 {
+        let Some(r) = sinfo::firewall_clear_rules(port) else {
+            puts(out, "firewall: sysinfo unavailable\n");
+            return 1;
+        };
+        if r.status != sinfo::FW_STATUS_OK {
+            puts(out, "firewall: clear failed\n");
+            return 1;
+        }
+        puts(out, "firewall: all rules cleared\n");
+        return 0;
+    }
+    if sub == b"reset" && cmd.argc == 2 {
+        let Some(r) = sinfo::firewall_reset(port) else {
+            puts(out, "firewall: sysinfo unavailable\n");
+            return 1;
+        };
+        if r.status != sinfo::FW_STATUS_OK {
+            puts(out, "firewall: reset failed\n");
+            return 1;
+        }
+        puts(out, "firewall: policy restored to defaults\n");
+        return 0;
+    }
+    puts(out, "usage: firewall [status|on|off|block-in|block-out|block-icmp [on|off]|\n");
+    puts(out, "               list|listen|add DIR PROTO PORT ACTION [NAME]|\n");
+    puts(out, "               del IDX|toggle IDX|enable IDX|disable IDX|clear|reset]\n");
+    2
+}
+
 fn svc_count() -> u32 {
     let n = sys::svcmgr_count();
     if n <= 0 || n > 64 { 0 } else { n as u32 }

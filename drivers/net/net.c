@@ -8,6 +8,7 @@
 #include "pci.h"
 #include "net.h"
 #include "net_http3.h"
+#include "net_firewall.h"
 
 #if CONFIG_NOVUS_NET
 
@@ -423,9 +424,17 @@ int net_send_ip(UINT32 dst, UINT8 proto, const UINT8 *payload, UINT32 len) {
   UINT8  dstmac[6];
   UINT32 total = 20u + len;
   UINT32 hop;
+  UINT16 fw_port = 0u;
 
   if (g_active == 0 || len > 1400u) {
     return -1;
+  }
+  if ((proto == IP_TCP || proto == IP_UDP) && len >= 4u) {
+    fw_port = (UINT16)(((UINT16)payload[2] << 8) | payload[3]);
+  }
+  /* -3: dropped by the kernel firewall before ARP/transmission. */
+  if (!net_firewall_filter(0, proto, fw_port)) {
+    return -3;
   }
   hop = (dst == 0xFFFFFFFFu) ? dst : ip_next_hop(dst);
   if (dst == 0xFFFFFFFFu) {
@@ -535,6 +544,13 @@ void net_frag_tick(void) {
 
 static void net_dispatch_ip(UINT8 proto, const UINT8 *payload, UINT32 plen,
                             UINT32 src) {
+  UINT16 fw_port = 0u;
+  if ((proto == IP_TCP || proto == IP_UDP) && plen >= 4u) {
+    fw_port = (UINT16)(((UINT16)payload[2] << 8) | payload[3]);
+  }
+  if (!net_firewall_filter(1, proto, fw_port)) {
+    return;
+  }
   switch (proto) {
   case IP_ICMP:
     net_icmp_input(payload, plen, src);

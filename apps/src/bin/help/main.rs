@@ -14,11 +14,12 @@ const CW: i16 = 460;
 const CH: i16 = 380;
 
 /* (启动名, 中文名, 英文名) */
-const APPS: [(&str, &str, &str); 44] = [
+const APPS: [(&str, &str, &str); 45] = [
     ("fileman", "文件管理器", "Files"),
     ("taskman", "任务管理器", "Task Manager"),
     ("settings", "设置", "Settings"),
     ("netman", "网络管理", "Network"),
+    ("firewall", "防火墙", "Firewall"),
     ("session", "会话管理器", "Session"),
     ("setup", "安装向导", "Setup"),
     ("nsh", "终端", "Shell"),

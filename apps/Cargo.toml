@@ -84,6 +84,9 @@ path = "src/bin/diskmgmt/main.rs"
 name = "cleandisk"
 path = "src/bin/cleandisk/main.rs"
 [[bin]]
+name = "firewall"
+path = "src/bin/firewall/main.rs"
+[[bin]]
 name = "cmd"
 path = "src/bin/cmd/main.rs"
 [[bin]]
