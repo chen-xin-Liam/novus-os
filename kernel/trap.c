@@ -56,6 +56,7 @@
 #include "panic.h"
 #include "hwcap.h"
 #include "ncgl_kernel.h"
+#include "nvgpu_kernel.h"
 #include "klog.h"
 #include "klog_store.h"
 #include "clock.h"
@@ -2123,6 +2124,7 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_GFX3D_QUERY, "gfx3d_query", gfx3d_sys_query},
 #endif
     {SYS_NCGL, "ncgl", ncgl_sys_call},
+    {SYS_NVGPU, "nvgpu", nvgpu_sys_call},
     {SYS_DMESG, "dmesg", sys_dmesg},
     {SYS_LSEEK, "lseek", sys_fs_lseek},
     {SYS_PS, "ps", sys_ps},
