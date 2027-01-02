@@ -7,6 +7,10 @@ use novus_apps::{ipc, sinfo, sys, ui, wm};
 
 const MAX_ROWS: usize = 64;
 const GRAPH_SAMPLES: usize = 60;
+const CHART_POINTS: usize = 12;
+const CORE_CHART_POINTS: usize = 6;
+const MAX_CORES: usize = 4;
+const SAMPLE_LOOPS: u32 = 100;
 const NAME_MAX: usize = 10;
 const CMD_MAX: usize = 16;
 const COLLAPSED_MAX: usize = 12;
@@ -134,27 +138,292 @@ fn header_sort(x: i32) -> u8 {
     }
 }
 
-/* CPU usage from per-task tick deltas between snapshots, matched by PID. */
-fn sample_cpu(rows: &[Row], n: usize, previous: &[Row], elapsed: u64) -> u32 {
-    if elapsed == 0 {
+/* One process's share of the interval between two snapshots. */
+fn per_row_cpu(row: &Row, previous: &[Row], elapsed: u64) -> u32 {
+    if elapsed == 0 || row.name() == "idle" {
         return 0;
     }
-    let mut active_delta = 0u64;
-    for i in 0..n {
-        let mut old_ticks = None;
-        for old in previous {
-            if old.pid == rows[i].pid {
-                old_ticks = Some(old.cpu_ticks);
+    let Some(old_ticks) = previous
+        .iter()
+        .find(|old| old.pid == row.pid)
+        .map(|old| old.cpu_ticks)
+    else {
+        return 0;
+    };
+    let delta = row.cpu_ticks.wrapping_sub(old_ticks) as u64;
+    ((delta.saturating_mul(100) / elapsed).min(100)) as u32
+}
+
+/* Cumulative byte delta -> KiB/s, using the scheduler tick delta as the
+ * elapsed clock (100 ticks per second). */
+fn bytes_to_kibs(delta: u64, tick_delta: u64) -> u32 {
+    if tick_delta == 0 {
+        return 0;
+    }
+    let kib = delta
+        .saturating_mul(100)
+        .saturating_div(tick_delta.saturating_mul(1024));
+    kib.min(u32::MAX as u64) as u32
+}
+
+fn cstr(bytes: &[u8]) -> &str {
+    let mut n = 0;
+    while n < bytes.len() && bytes[n] != 0 {
+        n += 1;
+    }
+    core::str::from_utf8(&bytes[..n]).unwrap_or("")
+}
+
+/* Live performance monitor state: device labels, latest readouts and 60 s
+ * of history for the line graphs. */
+struct PerfState {
+    cpu_hist: [u8; GRAPH_SAMPLES],
+    mem_hist: [u8; GRAPH_SAMPLES],
+    core_hist: [[u8; GRAPH_SAMPLES]; MAX_CORES],
+    disk_r_hist: [u32; GRAPH_SAMPLES],
+    disk_w_hist: [u32; GRAPH_SAMPLES],
+    net_rx_hist: [u32; GRAPH_SAMPLES],
+    net_tx_hist: [u32; GRAPH_SAMPLES],
+    count: usize,
+    head: usize,
+    cpu: u32,
+    core: [u32; MAX_CORES],
+    mem_used_kb: u64,
+    mem_total_kb: u64,
+    disk_r_kbs: u32,
+    disk_w_kbs: u32,
+    net_rx_kbs: u32,
+    net_tx_kbs: u32,
+    cpu_count: u32,
+    prev: Option<sinfo::Monitor>,
+    gpu: [u8; 24],
+    cpu_brand: [u8; 32],
+    net_model: [u8; 32],
+    net_speed_mbps: u32,
+    net_link: u8,
+    net_state: u8,
+    disp_w: u32,
+    disp_h: u32,
+}
+
+impl PerfState {
+    fn new() -> PerfState {
+        PerfState {
+            cpu_hist: [0; GRAPH_SAMPLES],
+            mem_hist: [0; GRAPH_SAMPLES],
+            core_hist: [[0; GRAPH_SAMPLES]; MAX_CORES],
+            disk_r_hist: [0; GRAPH_SAMPLES],
+            disk_w_hist: [0; GRAPH_SAMPLES],
+            net_rx_hist: [0; GRAPH_SAMPLES],
+            net_tx_hist: [0; GRAPH_SAMPLES],
+            count: 0,
+            head: 0,
+            cpu: 0,
+            core: [0; MAX_CORES],
+            mem_used_kb: 0,
+            mem_total_kb: 0,
+            disk_r_kbs: 0,
+            disk_w_kbs: 0,
+            net_rx_kbs: 0,
+            net_tx_kbs: 0,
+            cpu_count: 1,
+            prev: None,
+            gpu: [0; 24],
+            cpu_brand: [0; 32],
+            net_model: [0; 32],
+            net_speed_mbps: 0,
+            net_link: 0,
+            net_state: 0,
+            disp_w: 0,
+            disp_h: 0,
+        }
+    }
+
+    fn load_devices(&mut self, port: u64) {
+        if let Some(d) = sinfo::display(port) {
+            self.gpu = d.gpu;
+            let mut picked = None;
+            for i in 0..d.count.min(4) as usize {
+                if d.out[i].primary() {
+                    picked = Some(d.out[i]);
+                    break;
+                }
+            }
+            if picked.is_none() && d.count > 0 {
+                picked = Some(d.out[0]);
+            }
+            if let Some(o) = picked {
+                self.disp_w = if o.width != 0 { o.width } else { o.pref_width };
+                self.disp_h = if o.height != 0 { o.height } else { o.pref_height };
+            }
+        }
+        if let Some(n) = sinfo::net(port) {
+            self.net_model = n.model;
+            self.net_speed_mbps = n.speed_mbps as u32;
+            self.net_link = n.link;
+            self.net_state = n.state;
+        }
+        /* The device tree carries the CPUID brand string on its Processor
+         * node; walk the paged list once at startup. */
+        let mut idx = 0u16;
+        while idx < 64 {
+            let Some(page) = sinfo::devices(port, idx) else {
+                break;
+            };
+            let mut found = false;
+            for i in 0..page.h.n.min(sinfo::DEV_RECS as u8) as usize {
+                if page.rec[i].kind == 6 {
+                    self.cpu_brand = page.rec[i].name;
+                    found = true;
+                    break;
+                }
+            }
+            let n = page.h.n as u16;
+            if found || n == 0 {
+                break;
+            }
+            idx = idx.saturating_add(n);
+            if idx >= page.h.total {
                 break;
             }
         }
-        let Some(old_ticks) = old_ticks else { continue };
-        let delta = rows[i].cpu_ticks.wrapping_sub(old_ticks) as u64;
-        if rows[i].name() != "idle" {
-            active_delta += delta;
+    }
+
+    fn baseline(&mut self, m: sinfo::Monitor) {
+        self.mem_total_kb = m.mem_total_kb;
+        self.mem_used_kb = m.mem_total_kb.saturating_sub(m.mem_free_kb);
+        self.cpu_count = m.cpu_count.max(1);
+        self.net_speed_mbps = if m.net_speed_mbps != 0 {
+            m.net_speed_mbps
+        } else {
+            self.net_speed_mbps
+        };
+        self.net_link = m.net_link;
+        self.net_state = m.net_state;
+        self.prev = Some(m);
+    }
+
+    fn push_sample(&mut self, mem_pct: u8) {
+        let idx = self.head;
+        self.cpu_hist[idx] = self.cpu.min(100) as u8;
+        self.mem_hist[idx] = mem_pct.min(100);
+        for i in 0..MAX_CORES {
+            self.core_hist[i][idx] = self.core[i].min(100) as u8;
+        }
+        self.disk_r_hist[idx] = self.disk_r_kbs;
+        self.disk_w_hist[idx] = self.disk_w_kbs;
+        self.net_rx_hist[idx] = self.net_rx_kbs;
+        self.net_tx_hist[idx] = self.net_tx_kbs;
+        self.head = (idx + 1) % GRAPH_SAMPLES;
+        if self.count < GRAPH_SAMPLES {
+            self.count += 1;
         }
     }
-    ((active_delta.saturating_mul(100) / elapsed).min(100)) as u32
+
+    fn sample(&mut self, m: sinfo::Monitor) {
+        let Some(prev) = self.prev else {
+            self.baseline(m);
+            return;
+        };
+        let dt = m.uptime.saturating_sub(prev.uptime);
+        self.mem_total_kb = m.mem_total_kb;
+        self.cpu_count = m.cpu_count.max(1);
+        if m.net_speed_mbps != 0 {
+            self.net_speed_mbps = m.net_speed_mbps;
+        }
+        self.net_link = m.net_link;
+        self.net_state = m.net_state;
+        self.mem_used_kb = m.mem_total_kb.saturating_sub(m.mem_free_kb);
+        if dt == 0 {
+            self.prev = Some(m);
+            return;
+        }
+        let busy_delta = m.cpu_busy_ticks.saturating_sub(prev.cpu_busy_ticks);
+        self.cpu = (busy_delta.saturating_mul(100) / dt).min(100) as u32;
+        for i in 0..MAX_CORES {
+            if (i as u32) < m.cpu_count.max(1) {
+                let d = m.core_busy[i].saturating_sub(prev.core_busy[i]);
+                self.core[i] = (d.saturating_mul(100) / dt).min(100) as u32;
+            } else {
+                self.core[i] = 0;
+            }
+        }
+        self.disk_r_kbs = bytes_to_kibs(
+            m.disk_read_bytes.saturating_sub(prev.disk_read_bytes),
+            dt,
+        );
+        self.disk_w_kbs = bytes_to_kibs(
+            m.disk_write_bytes.saturating_sub(prev.disk_write_bytes),
+            dt,
+        );
+        self.net_rx_kbs = bytes_to_kibs(
+            m.net_rx_bytes.saturating_sub(prev.net_rx_bytes),
+            dt,
+        );
+        self.net_tx_kbs = bytes_to_kibs(
+            m.net_tx_bytes.saturating_sub(prev.net_tx_bytes),
+            dt,
+        );
+        let mem_pct = if m.mem_total_kb > 0 {
+            (self.mem_used_kb.min(m.mem_total_kb).saturating_mul(100)
+                / m.mem_total_kb) as u8
+        } else {
+            0
+        };
+        self.prev = Some(m);
+        self.push_sample(mem_pct);
+    }
+}
+
+fn hist_u8(hist: &[u8; GRAPH_SAMPLES], head: usize, count: usize,
+           slot: usize, total: usize) -> u8 {
+    if count == 0 || total == 0 || slot >= total {
+        return 0;
+    }
+    let span = count.min(GRAPH_SAMPLES);
+    let start = (head + GRAPH_SAMPLES - span) % GRAPH_SAMPLES;
+    let off = if total <= 1 {
+        0
+    } else {
+        slot * (span - 1) / (total - 1)
+    };
+    hist[(start + off) % GRAPH_SAMPLES]
+}
+
+fn hist_u32(hist: &[u32; GRAPH_SAMPLES], head: usize, count: usize,
+            slot: usize, total: usize) -> u32 {
+    if count == 0 || total == 0 || slot >= total {
+        return 0;
+    }
+    let span = count.min(GRAPH_SAMPLES);
+    let start = (head + GRAPH_SAMPLES - span) % GRAPH_SAMPLES;
+    let off = if total <= 1 {
+        0
+    } else {
+        slot * (span - 1) / (total - 1)
+    };
+    hist[(start + off) % GRAPH_SAMPLES]
+}
+
+/* Plot one polyline into a box using OP_LINE. `vals[0..points]` are already
+ * in draw order (oldest to newest), 0..=maxv. One shape per segment. */
+fn draw_series(w: &mut wm::Win, x: i16, y: i16, cw: i16, ch: i16,
+               vals: &[i32], points: usize, maxv: i32, color: u32) {
+    let n = points.min(vals.len());
+    if n < 2 || cw <= 1 || ch <= 1 || maxv <= 0 {
+        return;
+    }
+    let denom = maxv.max(1);
+    let mut px = x;
+    let mut py = y + ch - 1 - (vals[0].clamp(0, denom) * (ch as i32 - 1) / denom) as i16;
+    for i in 1..n {
+        let nx = x + (i as i32 * (cw as i32 - 1) / (n as i32 - 1)) as i16;
+        let ny = y + ch - 1
+            - (vals[i].clamp(0, denom) * (ch as i32 - 1) / denom) as i16;
+        w.shape(wm::OP_LINE, px, py, nx - px, ny - py, color);
+        px = nx;
+        py = ny;
+    }
 }
 
 /* ---- process tree -------------------------------------------------------- */
@@ -457,107 +726,201 @@ fn draw_processes(w: &mut wm::Win, list: &List, accent: u32) {
     }
 }
 
-fn draw_performance(
-    w: &mut wm::Win,
-    history: &[u8; GRAPH_SAMPLES],
-    count: usize,
-    head: usize,
-    cpu: u32,
-    mem_used_kb: u32,
-    mem_total_kb: u32,
-    disk_kb: u32,
-    net_kb: u32,
-    accent: u32,
-) {
-    let x0 = ui::px(128);
-    let panel_w = ui::cw() - ui::px(154);
+fn draw_performance(w: &mut wm::Win, p: &PerfState, accent: u32) {
+    let x0 = ui::px(122);
+    let top = ui::px(36);
+    let gap = ui::px(8);
+    let total_w = (ui::cw() - x0 - ui::px(10)).max(ui::px(120));
+    let col_w = (total_w - gap) / 2;
+    let row_h = ((ui::ch() - top - gap - ui::px(8)) / 2).max(ui::px(120));
 
-    /* CPU 主图面板。 */
-    w.text(x0, ui::px(16), ui::text(), "CPU 使用率");
     let mut cb = ui::Buf::new();
-    cb.num(cpu).s("%");
-    w.text(x0 + panel_w - ui::px(60), ui::px(16), ui::dim(), cb.str());
-    let py = ui::px(40);
-    let ph = ui::px(264);
-    w.fill(x0, py, panel_w, ph, ui::row_bg());
-    for i in 0..=4 {
-        let gy = py + (ph - 1) * i / 4;
-        w.shape(wm::OP_HLINE, x0, gy, panel_w, 1, ui::line());
+    cb.s("CPU: ");
+    if cstr(&p.cpu_brand).is_empty() {
+        cb.s("未识别");
+    } else {
+        cb.s(cstr(&p.cpu_brand));
     }
-    let visible = count.min(GRAPH_SAMPLES);
-    for i in 0..visible {
-        let sample_offset = if visible <= 1 { 0 } else {
-            i * count.min(GRAPH_SAMPLES).saturating_sub(1) / (visible - 1)
-        };
-        let index = (head + GRAPH_SAMPLES - count.min(GRAPH_SAMPLES) + sample_offset) % GRAPH_SAMPLES;
-        let value = history[index] as i16;
-        let bar_h = (ph - ui::px(10)) * value / 100;
-        let bx = x0 + ui::px(4) + i as i16 * (panel_w - ui::px(8)) / visible.max(1) as i16;
-        w.fill(bx, py + ph - ui::px(5) - bar_h, ui::px(4), bar_h.max(1), accent);
+    cb.s(" · ").num(p.cpu_count.max(1)).s(" 核");
+    w.text(x0, ui::px(6), ui::text(), ui::fit(cb.str(), total_w));
+
+    let mut hb = ui::Buf::new();
+    hb.s("GPU: ");
+    if cstr(&p.gpu).is_empty() {
+        hb.s("未检测到");
+    } else {
+        hb.s(cstr(&p.gpu));
     }
+    hb.s(" · 显示 ");
+    if p.disp_w > 0 && p.disp_h > 0 {
+        hb.num(p.disp_w).s("x").num(p.disp_h);
+    } else {
+        hb.s("未知");
+    }
+    hb.s(" · 网卡: ");
+    if cstr(&p.net_model).is_empty() {
+        hb.s("未检测到");
+    } else {
+        hb.s(cstr(&p.net_model));
+    }
+    if p.net_speed_mbps > 0 {
+        hb.s(" ").num(p.net_speed_mbps).s("M");
+    }
+    w.text(x0, ui::px(20), ui::dim(), ui::fit(hb.str(), total_w));
 
-    /* 资源三卡：内存 / 磁盘 / 网络。 */
-    let gap = ui::px(10);
-    let card_w = (panel_w - 2 * gap) / 3;
-    let card_y = ui::px(312);
-    let card_h = ui::px(102);
-    let card_x = [x0, x0 + card_w + gap, x0 + 2 * (card_w + gap)];
+    let mx = x0 + col_w + gap;
+    let by = top + row_h + gap;
 
-    let mem_pct = if mem_total_kb > 0 {
-        mem_used_kb.min(mem_total_kb) * 100 / mem_total_kb
+    draw_cpu_panel(w, x0, top, col_w, row_h, p, accent);
+    draw_mem_panel(w, mx, top, col_w, row_h, p, accent);
+    draw_disk_panel(w, x0, by, col_w, row_h, p, accent);
+    draw_net_panel(w, mx, by, col_w, row_h, p, accent);
+}
+
+fn panel_box(w: &mut wm::Win, x: i16, y: i16, cw: i16, ch: i16) {
+    w.round_fill(x, y, cw, ch, 8, ui::card_bg());
+    w.round_frame(x, y, cw, ch, 8, ui::line());
+}
+
+fn draw_cpu_panel(w: &mut wm::Win, x: i16, y: i16, cw: i16, ch: i16,
+                  p: &PerfState, accent: u32) {
+    panel_box(w, x, y, cw, ch);
+    w.text(x + ui::px(12), y + ui::px(10), ui::text(), "CPU 使用率");
+    let mut b = ui::Buf::new();
+    b.num(p.cpu).s("%");
+    w.text(x + cw - ui::px(50), y + ui::px(10), accent, b.str());
+
+    let mut sb = ui::Buf::new();
+    sb.num(p.cpu_count.max(1)).s(" 核");
+    if p.cpu_count > MAX_CORES as u32 {
+        sb.s(" · 显示前 4 核");
+    }
+    sb.s(" · 最近 60 秒");
+    w.text(x + ui::px(12), y + ui::px(28), ui::dim(), ui::fit(sb.str(), cw - ui::px(24)));
+
+    let gx = x + ui::px(12);
+    let gw = cw - ui::px(24);
+    let gy = y + ui::px(46);
+    let gh = ui::px(72);
+    w.shape(wm::OP_HLINE, gx, gy + gh / 2, gw, 1, ui::line());
+    w.shape(wm::OP_HLINE, gx, gy + gh - 1, gw, 1, ui::line());
+    let mut vals = [0i32; CHART_POINTS];
+    let points = p.count.min(CHART_POINTS);
+    for i in 0..points {
+        vals[i] = hist_u8(&p.cpu_hist, p.head, p.count, i, points) as i32;
+    }
+    draw_series(w, gx, gy, gw, gh, &vals, points, 100, accent);
+
+    let ncores = (p.cpu_count.max(1) as usize).min(MAX_CORES);
+    let core_colors = [accent, ui::good(), ui::warn(), ui::danger()];
+    let cgap = ui::px(6);
+    let mw = ((gw - cgap * (ncores as i16 - 1)) / ncores as i16).max(ui::px(16));
+    let my = y + ui::px(140);
+    let mh = ui::px(38);
+    let cpoints = p.count.min(CORE_CHART_POINTS);
+    for i in 0..ncores {
+        let cx = gx + i as i16 * (mw + cgap);
+        let mut cb = ui::Buf::new();
+        cb.s("C").num(i as u32).s(" ").num(p.core[i]).s("%");
+        w.text(cx, y + ui::px(122), core_colors[i], ui::fit(cb.str(), mw));
+        w.shape(wm::OP_HLINE, cx, my + mh - 1, mw, 1, ui::line());
+        let mut cv = [0i32; CORE_CHART_POINTS];
+        for k in 0..cpoints {
+            cv[k] = hist_u8(&p.core_hist[i], p.head, p.count, k, cpoints) as i32;
+        }
+        draw_series(w, cx, my, mw, mh, &cv, cpoints, 100, core_colors[i]);
+    }
+}
+
+fn draw_mem_panel(w: &mut wm::Win, x: i16, y: i16, cw: i16, ch: i16,
+                  p: &PerfState, accent: u32) {
+    panel_box(w, x, y, cw, ch);
+    w.text(x + ui::px(12), y + ui::px(10), ui::text(), "内存");
+    let used_mb = p.mem_used_kb / 1024;
+    let total_mb = p.mem_total_kb / 1024;
+    let pct = if p.mem_total_kb > 0 {
+        (p.mem_used_kb.min(p.mem_total_kb).saturating_mul(100) / p.mem_total_kb) as u32
     } else {
         0
     };
-    let disk_pct = (disk_kb / 65536).min(100);
-    let net_pct = (net_kb / 65536).min(100);
+    let mut pb = ui::Buf::new();
+    pb.num(pct).s("%");
+    w.text(x + cw - ui::px(50), y + ui::px(10), accent, pb.str());
 
-    /* 卡 1：内存。 */
-    perf_card(w, card_x[0], card_y, card_w, card_h, "内存",
-              mem_used_kb / 1024, mem_total_kb / 1024, mem_pct, accent);
-    /* 卡 2：磁盘（累计读写）。 */
-    perf_card_kb(w, card_x[1], card_y, card_w, card_h, "磁盘", disk_kb, disk_pct, accent);
-    /* 卡 3：网络（累计收发，内核暂记 0）。 */
-    perf_card_kb(w, card_x[2], card_y, card_w, card_h, "网络", net_kb, net_pct, accent);
+    let mut b = ui::Buf::new();
+    b.s("已用 ").num(used_mb.min(u32::MAX as u64) as u32)
+        .s(" MB / ").num(total_mb.min(u32::MAX as u64) as u32).s(" MB");
+    w.text(x + ui::px(12), y + ui::px(28), ui::text(), ui::fit(b.str(), cw - ui::px(24)));
+    let free_mb = total_mb.saturating_sub(used_mb);
+    let mut b2 = ui::Buf::new();
+    b2.s("空闲 ").num(free_mb.min(u32::MAX as u64) as u32).s(" MB");
+    w.text(x + ui::px(12), y + ui::px(44), ui::dim(), ui::fit(b2.str(), cw - ui::px(24)));
+
+    let gx = x + ui::px(12);
+    let gw = cw - ui::px(24);
+    let gy = y + ui::px(66);
+    let gh = ch - ui::px(66) - ui::px(14);
+    w.shape(wm::OP_HLINE, gx, gy + gh / 2, gw, 1, ui::line());
+    w.shape(wm::OP_HLINE, gx, gy + gh - 1, gw, 1, ui::line());
+    let mut vals = [0i32; CHART_POINTS];
+    let points = p.count.min(CHART_POINTS);
+    for i in 0..points {
+        vals[i] = hist_u8(&p.mem_hist, p.head, p.count, i, points) as i32;
+    }
+    draw_series(w, gx, gy, gw, gh, &vals, points, 100, accent);
 }
 
-/* A resource card with a used/total readout and a progress track. */
-fn perf_card(
-    w: &mut wm::Win,
-    x: i16, y: i16, cw: i16, ch: i16,
-    title: &str, used_mb: u32, total_mb: u32, pct: u32, accent: u32,
-) {
-    w.round_fill(x, y, cw, ch, 8, ui::card_bg());
-    w.round_frame(x, y, cw, ch, 8, ui::line());
-    w.text(x + ui::px(12), y + ui::px(10), ui::dim(), title);
-    let mut b = ui::Buf::new();
-    b.num(used_mb).s("/").num(total_mb).s(" MB");
-    w.text(x + ui::px(12), y + ui::px(30), ui::text(), b.str());
-    let track_y = y + ch - ui::px(16);
-    w.fill(x + ui::px(12), track_y, cw - ui::px(24), ui::px(6), ui::subtle());
-    let fill_w = (cw - ui::px(24)) * pct.min(100) as i16 / 100;
-    if fill_w > 0 {
-        w.fill(x + ui::px(12), track_y, fill_w, ui::px(6), accent);
+fn draw_rate_panel(w: &mut wm::Win, x: i16, y: i16, cw: i16, ch: i16,
+                   title: &str, left_label: &str, left_kbs: u32, left_hist: &[u32; GRAPH_SAMPLES],
+                   right_label: &str, right_kbs: u32, right_hist: &[u32; GRAPH_SAMPLES],
+                   p: &PerfState, accent: u32, secondary: u32) {
+    panel_box(w, x, y, cw, ch);
+    w.text(x + ui::px(12), y + ui::px(10), ui::text(), title);
+
+    let half = (cw - ui::px(24)) / 2;
+    let mut lb = ui::Buf::new();
+    lb.s(left_label).s(" ").num(left_kbs).s(" KB/s");
+    w.text(x + ui::px(12), y + ui::px(28), accent, ui::fit(lb.str(), half));
+    let mut rb = ui::Buf::new();
+    rb.s(right_label).s(" ").num(right_kbs).s(" KB/s");
+    w.text(x + ui::px(16) + half, y + ui::px(28), secondary, ui::fit(rb.str(), half));
+
+    let points = p.count.min(CHART_POINTS);
+    let mut lv = [0i32; CHART_POINTS];
+    let mut rv = [0i32; CHART_POINTS];
+    let mut peak = 0u32;
+    for i in 0..points {
+        let l = hist_u32(left_hist, p.head, p.count, i, points);
+        let r = hist_u32(right_hist, p.head, p.count, i, points);
+        lv[i] = l.min(i32::MAX as u32) as i32;
+        rv[i] = r.min(i32::MAX as u32) as i32;
+        peak = peak.max(l).max(r);
     }
+    let mut pb = ui::Buf::new();
+    pb.s("峰值 ").num(peak).s(" KB/s · 最近 60 秒");
+    w.text(x + ui::px(12), y + ui::px(44), ui::dim(), ui::fit(pb.str(), cw - ui::px(24)));
+
+    let gx = x + ui::px(12);
+    let gw = cw - ui::px(24);
+    let gy = y + ui::px(66);
+    let gh = ch - ui::px(66) - ui::px(14);
+    w.shape(wm::OP_HLINE, gx, gy + gh / 2, gw, 1, ui::line());
+    w.shape(wm::OP_HLINE, gx, gy + gh - 1, gw, 1, ui::line());
+    let scale = peak.max(1).min(i32::MAX as u32) as i32;
+    draw_series(w, gx, gy, gw, gh, &lv, points, scale, accent);
+    draw_series(w, gx, gy, gw, gh, &rv, points, scale, secondary);
 }
 
-/* A resource card showing a cumulative KB counter with a progress track. */
-fn perf_card_kb(
-    w: &mut wm::Win,
-    x: i16, y: i16, cw: i16, ch: i16,
-    title: &str, kb: u32, pct: u32, accent: u32,
-) {
-    w.round_fill(x, y, cw, ch, 8, ui::card_bg());
-    w.round_frame(x, y, cw, ch, 8, ui::line());
-    w.text(x + ui::px(12), y + ui::px(10), ui::dim(), title);
-    let mut b = ui::Buf::new();
-    b.num(kb / 1024).s(" MB");
-    w.text(x + ui::px(12), y + ui::px(30), ui::text(), b.str());
-    let track_y = y + ch - ui::px(16);
-    w.fill(x + ui::px(12), track_y, cw - ui::px(24), ui::px(6), ui::subtle());
-    let fill_w = (cw - ui::px(24)) * pct.min(100) as i16 / 100;
-    if fill_w > 0 {
-        w.fill(x + ui::px(12), track_y, fill_w, ui::px(6), accent);
-    }
+fn draw_disk_panel(w: &mut wm::Win, x: i16, y: i16, cw: i16, ch: i16,
+                   p: &PerfState, accent: u32) {
+    draw_rate_panel(w, x, y, cw, ch, "磁盘吞吐", "读", p.disk_r_kbs, &p.disk_r_hist,
+                    "写", p.disk_w_kbs, &p.disk_w_hist, p, accent, ui::warn());
+}
+
+fn draw_net_panel(w: &mut wm::Win, x: i16, y: i16, cw: i16, ch: i16,
+                  p: &PerfState, accent: u32) {
+    draw_rate_panel(w, x, y, cw, ch, "网络吞吐", "↓", p.net_rx_kbs, &p.net_rx_hist,
+                    "↑", p.net_tx_kbs, &p.net_tx_hist, p, accent, ui::warn());
 }
 
 /* ---- run-new-task dialog -------------------------------------------------- */
@@ -591,19 +954,11 @@ fn draw_dialog(w: &mut wm::Win, cmd: &[u8], cmd_len: usize) {
     ui::button(w, dx + dw - ui::px(64), dy + dh - ui::px(38), ui::px(46), ui::px(26), "确定", ui::accent());
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render(
     win: &mut wm::Win,
     list: &List,
     tab: u8,
-    history: &[u8; GRAPH_SAMPLES],
-    history_count: usize,
-    history_head: usize,
-    cpu: u32,
-    mem_used_kb: u32,
-    mem_total_kb: u32,
-    disk_kb: u32,
-    net_kb: u32,
+    perf: &PerfState,
     dlg_open: bool,
     cmd: &[u8],
     cmd_len: usize,
@@ -619,8 +974,7 @@ fn render(
     if tab == 0 {
         draw_processes(win, list, accent);
     } else {
-        draw_performance(win, history, history_count, history_head, cpu,
-                         mem_used_kb, mem_total_kb, disk_kb, net_kb, accent);
+        draw_performance(win, perf, accent);
     }
     if dlg_open {
         draw_dialog(win, cmd, cmd_len);
@@ -711,15 +1065,11 @@ pub extern "C" fn _start() -> ! {
     let mut list = List::new();
     list.reload(sys_port);
     let mut previous = list.rows;
-    let mut previous_uptime = sinfo::stats(sys_port).map(|s| s.uptime).unwrap_or(0);
-    let mut cpu = 0u32;
-    let mut mem_used_kb = 0u32;
-    let mut mem_total_kb = 0u32;
-    let mut disk_kb = 0u32;
-    let mut net_kb = 0u32;
-    let mut history = [0u8; GRAPH_SAMPLES];
-    let mut history_count = 0usize;
-    let mut history_head = 0usize;
+    let mut perf = PerfState::new();
+    perf.load_devices(sys_port);
+    if let Some(m) = sinfo::monitor(sys_port) {
+        perf.baseline(m);
+    }
     let mut tab = 0u8;
     let mut menu = ui::Menu::new();
 
@@ -732,9 +1082,7 @@ pub extern "C" fn _start() -> ! {
     let mut redraw = false;
 
     render(
-        &mut win, &list, tab,
-        &history, history_count, history_head, cpu, mem_used_kb, mem_total_kb,
-        disk_kb, net_kb, dlg_open, &cmd, cmd_len, &mut menu, accent,
+        &mut win, &list, tab, &perf, dlg_open, &cmd, cmd_len, &mut menu, accent,
     );
 
     loop {
@@ -926,32 +1274,22 @@ pub extern "C" fn _start() -> ! {
         }
 
         idle += 1;
-        if idle >= 40 {
+        if idle >= SAMPLE_LOOPS {
             idle = 0;
             let old = previous;
-            let stats = sinfo::stats(sys_port);
-            let uptime = stats.as_ref().map(|s| s.uptime).unwrap_or(previous_uptime);
-            mem_total_kb = stats.as_ref().map(|s| s.total_kb as u32).unwrap_or(0);
-            mem_used_kb = stats
-                .as_ref()
-                .map(|s| s.total_kb.saturating_sub(s.free_kb) as u32)
-                .unwrap_or(0);
             list.reload(sys_port);
-            cpu = sample_cpu(&list.rows, list.n, &old, uptime.wrapping_sub(previous_uptime));
-            previous_uptime = uptime;
-            let mut dk = 0u64;
-            let mut nk = 0u64;
+            let now = sinfo::monitor(sys_port);
+            let dt = match (perf.prev, now) {
+                (Some(prev), Some(cur)) => cur.uptime.saturating_sub(prev.uptime),
+                _ => 0,
+            };
             for i in 0..list.n {
-                list.rows[i].cpu_pct = cpu;
-                dk += list.rows[i].disk_kb as u64;
-                nk += (list.rows[i].net_rx_kb + list.rows[i].net_tx_kb) as u64;
+                list.rows[i].cpu_pct = per_row_cpu(&list.rows[i], &old, dt);
             }
-            disk_kb = dk.min(u32::MAX as u64) as u32;
-            net_kb = nk.min(u32::MAX as u64) as u32;
+            if let Some(m) = now {
+                perf.sample(m);
+            }
             previous = list.rows;
-            history[history_head] = cpu.min(100) as u8;
-            history_head = (history_head + 1) % GRAPH_SAMPLES;
-            history_count = (history_count + 1).min(GRAPH_SAMPLES);
             redraw = true;
         }
         if ui::poll(sys_port) {
@@ -959,9 +1297,7 @@ pub extern "C" fn _start() -> ! {
         }
         if redraw {
             render(
-                &mut win, &list, tab,
-                &history, history_count, history_head, cpu, mem_used_kb, mem_total_kb,
-                disk_kb, net_kb, dlg_open, &cmd, cmd_len, &mut menu, accent,
+                &mut win, &list, tab, &perf, dlg_open, &cmd, cmd_len, &mut menu, accent,
             );
             redraw = false;
         }

@@ -29,6 +29,23 @@ static int probe_flush(void *ctx) {
   return probe->rc;
 }
 
+static int probe_read(void *ctx, UINT64 sector, UINTN count, void *buf) {
+  (void)ctx;
+  (void)sector;
+  (void)count;
+  (void)buf;
+  return 0;
+}
+
+static int probe_write(void *ctx, UINT64 sector, UINTN count,
+                       const void *buf) {
+  (void)ctx;
+  (void)sector;
+  (void)count;
+  (void)buf;
+  return 0;
+}
+
 int main(void) {
   static flush_probe_t probe;
   static blkdev_t disk = {
@@ -42,7 +59,13 @@ int main(void) {
   static blkdev_t memory = {
     .name = "testmem", .sector_count = 128u, .block_size = 512u,
   };
-  blkdev_t *part, *nested, *ro_part, *mem_part;
+  static blkdev_t stats = {
+    .name = "teststats", .sector_count = 128u, .block_size = 512u,
+    .read = probe_read, .write = probe_write,
+  };
+  blkdev_t *part, *nested, *ro_part, *mem_part, *stats_part;
+  UINT64 rb, wb, rb0, wb0;
+  unsigned char io_buf[3u * BLKDEV_SECTOR_SIZE];
 
   CHECK(blkdev_register(&disk) >= 0);
   part = blkdev_partition_init("part", &disk, 8u, 64u);
@@ -73,6 +96,24 @@ int main(void) {
   CHECK(mem_part != NULL);
   CHECK(blkdev_flush(mem_part) == 0);
   CHECK(probe.calls == 4u);
+
+  /* Whole-disk I/O accounting: a transfer through a partition view must
+   * count exactly once (at the parent disk), and failed transfers must
+   * not count at all. */
+  CHECK(blkdev_register(&stats) >= 0);
+  stats_part = blkdev_partition_init("statspart", &stats, 1u, 64u);
+  CHECK(stats_part != NULL);
+  blkdev_io_stats(&rb0, &wb0);
+  CHECK(blkdev_read(stats_part, 0u, 3u, io_buf) == 0);
+  CHECK(blkdev_write(stats_part, 4u, 2u, io_buf) == 0);
+  blkdev_io_stats(&rb, &wb);
+  CHECK(rb == rb0 + 3u * BLKDEV_SECTOR_SIZE);
+  CHECK(wb == wb0 + 2u * BLKDEV_SECTOR_SIZE);
+  CHECK(blkdev_read(stats_part, 64u, 1u, io_buf) == -1);
+  CHECK(blkdev_write(ro_part, 0u, 1u, io_buf) == -1);
+  blkdev_io_stats(&rb, &wb);
+  CHECK(rb == rb0 + 3u * BLKDEV_SECTOR_SIZE);
+  CHECK(wb == wb0 + 2u * BLKDEV_SECTOR_SIZE);
   printf("[BLK-TEST] %u checks passed\n", checks);
   return 0;
 }
