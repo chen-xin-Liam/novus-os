@@ -42,6 +42,8 @@ pub const REQ_HOTKEYS: u16 = 0x032B;
 pub const RSP_HOTKEYS: u16 = 0x032C;
 pub const REQ_MONITOR: u16 = 0x0325;
 pub const RSP_MONITOR: u16 = 0x0326;
+pub const REQ_NOTIFY: u16 = 0x032D;
+pub const RSP_NOTIFY: u16 = 0x032E;
 
 pub const MONITOR_CPUS: usize = 4;
 
@@ -1049,4 +1051,313 @@ fn tune_req(port: u64, pid: u64, id: u8, set: u8, value: u16) -> Option<TuneRsp>
     p[9] = set;
     p[10..12].copy_from_slice(&value.to_le_bytes());
     query(port, REQ_TUNE, &p, RSP_TUNE)?.read::<TuneRsp>()
+}
+
+/* ---- notification center ---------------------------------------------- */
+
+pub const NOTIFY_APP_MAX: usize = 10;
+pub const NOTIFY_OP_POST: u8 = 0;
+pub const NOTIFY_OP_HISTORY: u8 = 1;
+pub const NOTIFY_OP_APPS: u8 = 2;
+pub const NOTIFY_OP_SET_PERM: u8 = 3;
+pub const NOTIFY_OP_MARK_READ: u8 = 4;
+pub const NOTIFY_OP_MARK_ALL: u8 = 5;
+pub const NOTIFY_OP_CLEAR: u8 = 6;
+pub const NOTIFY_OP_RESET_PERMS: u8 = 7;
+pub const NOTIFY_OP_STATUS: u8 = 8;
+pub const NOTIFY_KIND_STATUS: u8 = 0;
+pub const NOTIFY_KIND_HIST: u8 = 1;
+pub const NOTIFY_KIND_APPS: u8 = 2;
+pub const NOTIFY_PERM_ALLOW: u8 = 0;
+pub const NOTIFY_PERM_SILENT: u8 = 1;
+pub const NOTIFY_PERM_DENY: u8 = 2;
+
+pub const NOTIFY_APP_SYSTEM: u8 = 0;
+pub const NOTIFY_APP_FILEMAN: u8 = 1;
+pub const NOTIFY_APP_TASKMAN: u8 = 2;
+pub const NOTIFY_APP_SETTINGS: u8 = 3;
+pub const NOTIFY_APP_NETMAN: u8 = 4;
+pub const NOTIFY_APP_NSH: u8 = 5;
+pub const NOTIFY_APP_DEVGMNT: u8 = 6;
+pub const NOTIFY_APP_BROWSER: u8 = 7;
+pub const NOTIFY_APP_INSTALL: u8 = 8;
+pub const NOTIFY_APP_SECURITY: u8 = 9;
+
+/// One app's notification permission (sysinfo_notify_perm_t, 56 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NotifyPerm {
+    pub app: u8,
+    pub mode: u8,
+    pub unread: u16,
+    pub key: [u8; 12],
+    pub zh: [u8; 20],
+    pub en: [u8; 20],
+}
+
+impl NotifyPerm {
+    pub const EMPTY: NotifyPerm = NotifyPerm {
+        app: 0,
+        mode: 0,
+        unread: 0,
+        key: [0; 12],
+        zh: [0; 20],
+        en: [0; 20],
+    };
+
+    pub fn key(&self) -> &str {
+        named(&self.key)
+    }
+
+    pub fn zh(&self) -> &str {
+        named(&self.zh)
+    }
+
+    pub fn en(&self) -> &str {
+        named(&self.en)
+    }
+
+    pub fn label(&self, zh: bool) -> &str {
+        if zh {
+            named(&self.zh)
+        } else {
+            named(&self.en)
+        }
+    }
+}
+
+/// One history record (sysinfo_notify_rec_t, 116 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NotifyRec {
+    pub id: u16,
+    pub app: u8,
+    pub flags: u8,
+    pub time_hm: u16,
+    pub pad: u16,
+    pub title: [u8; 44],
+    pub body: [u8; 64],
+}
+
+impl NotifyRec {
+    pub fn empty() -> NotifyRec {
+        NotifyRec {
+            id: 0,
+            app: 0,
+            flags: 0,
+            time_hm: 0xFFFF,
+            pad: 0,
+            title: [0; 44],
+            body: [0; 64],
+        }
+    }
+
+    pub fn read(&self) -> bool {
+        (self.flags & 1) != 0
+    }
+
+    pub fn title(&self) -> &str {
+        named(&self.title)
+    }
+
+    pub fn body(&self) -> &str {
+        named(&self.body)
+    }
+}
+
+#[repr(C)]
+struct NotifyReq {
+    op: u8,
+    app: u8,
+    mode: u8,
+    pad: u8,
+    index: u16,
+    id: u16,
+    time_hm: u16,
+    pad2: u16,
+    title: [u8; 40],
+    body: [u8; 60],
+}
+
+const _: () = assert!(core::mem::size_of::<NotifyReq>() == 112);
+
+/// Reply to one notification request (128 bytes). `data` holds one
+/// NotifyRec when kind == HIST, or up to two packed permission records when
+/// kind == APPS.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NotifyRsp {
+    pub kind: u8,
+    pub status: u8,
+    pub total: u8,
+    pub n: u8,
+    pub version: u32,
+    pub unread: u32,
+    pub data: [u8; 116],
+}
+
+const _: () = assert!(core::mem::size_of::<NotifyRsp>() == 128);
+
+impl NotifyRsp {
+    pub fn rec(&self) -> Option<NotifyRec> {
+        if self.kind != NOTIFY_KIND_HIST || self.n == 0 {
+            return None;
+        }
+        let d = &self.data;
+
+        Some(NotifyRec {
+            id: u16::from_le_bytes([d[0], d[1]]),
+            app: d[2],
+            flags: d[3],
+            time_hm: u16::from_le_bytes([d[4], d[5]]),
+            pad: 0,
+            title: copy_arr::<44>(d, 8),
+            body: copy_arr::<64>(d, 52),
+        })
+    }
+
+    pub fn perm(&self, i: usize) -> Option<NotifyPerm> {
+        if self.kind != NOTIFY_KIND_APPS || i >= self.n as usize || i >= 2 {
+            return None;
+        }
+        let off = i * 56;
+        if off + 56 > self.data.len() {
+            return None;
+        }
+        let d = &self.data[off..off + 56];
+
+        Some(NotifyPerm {
+            app: d[0],
+            mode: d[1],
+            unread: u16::from_le_bytes([d[2], d[3]]),
+            key: copy_arr::<12>(d, 4),
+            zh: copy_arr::<20>(d, 16),
+            en: copy_arr::<20>(d, 36),
+        })
+    }
+}
+
+fn copy_arr<const N: usize>(src: &[u8], off: usize) -> [u8; N] {
+    let mut out = [0u8; N];
+
+    if off < src.len() {
+        let n = core::cmp::min(N, src.len() - off);
+
+        out[..n].copy_from_slice(&src[off..off + n]);
+    }
+    out
+}
+
+fn put_text(dst: &mut [u8], src: &str) {
+    let mut n = 0usize;
+
+    for i in 0..dst.len() {
+        dst[i] = 0;
+    }
+    if dst.is_empty() {
+        return;
+    }
+    for ch in src.chars() {
+        let l = ch.len_utf8();
+
+        if n + l >= dst.len() {
+            break;
+        }
+        let mut b = [0u8; 4];
+
+        ch.encode_utf8(&mut b);
+        dst[n..n + l].copy_from_slice(&b[..l]);
+        n += l;
+    }
+}
+
+fn notify_req(port: u64, req: &NotifyReq) -> Option<NotifyRsp> {
+    query(port, REQ_NOTIFY, ipc::bytes_of(req), RSP_NOTIFY)?.read::<NotifyRsp>()
+}
+
+fn notify_empty_req(op: u8) -> NotifyReq {
+    NotifyReq {
+        op,
+        app: 0,
+        mode: 0,
+        pad: 0,
+        index: 0,
+        id: 0,
+        time_hm: 0xFFFF,
+        pad2: 0,
+        title: [0; 40],
+        body: [0; 60],
+    }
+}
+
+/// Post a notification to the center. `time_hm` is hours * 60 + minutes
+/// (0xFFFF when no RTC is available). `status` mirrors ND_NOTIFY_*:
+/// 0 popup+history, 1 silent history, 2 denied, 3 invalid.
+pub fn notify_post(
+    port: u64,
+    app: u8,
+    title: &str,
+    body: &str,
+    time_hm: u16,
+) -> Option<NotifyRsp> {
+    let mut req = notify_empty_req(NOTIFY_OP_POST);
+
+    req.app = app;
+    req.time_hm = time_hm;
+    put_text(&mut req.title, title);
+    put_text(&mut req.body, body);
+    notify_req(port, &req)
+}
+
+pub fn notify_history(port: u64, index: u16) -> Option<NotifyRsp> {
+    let mut req = notify_empty_req(NOTIFY_OP_HISTORY);
+
+    req.index = index;
+    notify_req(port, &req)
+}
+
+pub fn notify_apps(port: u64, index: u16) -> Option<NotifyRsp> {
+    let mut req = notify_empty_req(NOTIFY_OP_APPS);
+
+    req.index = index;
+    notify_req(port, &req)
+}
+
+pub fn notify_set_perm(port: u64, app: u8, mode: u8) -> Option<NotifyRsp> {
+    let mut req = notify_empty_req(NOTIFY_OP_SET_PERM);
+
+    req.app = app;
+    req.mode = mode;
+    notify_req(port, &req)
+}
+
+pub fn notify_mark_read(port: u64, id: u16) -> Option<NotifyRsp> {
+    let mut req = notify_empty_req(NOTIFY_OP_MARK_READ);
+
+    req.id = id;
+    notify_req(port, &req)
+}
+
+pub fn notify_mark_all_read(port: u64) -> Option<NotifyRsp> {
+    let req = notify_empty_req(NOTIFY_OP_MARK_ALL);
+
+    notify_req(port, &req)
+}
+
+pub fn notify_clear_history(port: u64) -> Option<NotifyRsp> {
+    let req = notify_empty_req(NOTIFY_OP_CLEAR);
+
+    notify_req(port, &req)
+}
+
+pub fn notify_reset_perms(port: u64) -> Option<NotifyRsp> {
+    let req = notify_empty_req(NOTIFY_OP_RESET_PERMS);
+
+    notify_req(port, &req)
+}
+
+pub fn notify_status(port: u64) -> Option<NotifyRsp> {
+    let req = notify_empty_req(NOTIFY_OP_STATUS);
+
+    notify_req(port, &req)
 }

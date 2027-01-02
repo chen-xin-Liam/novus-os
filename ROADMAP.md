@@ -450,6 +450,7 @@ tpd 后台启停/状态；回环 TCP 宿主机回归 35/35、make all 与 check_
 <<<<<<< integration
 <<<<<<< integration
 <<<<<<< integration
+<<<<<<< integration
 =======
 | v2.2 | 2027-01-02 | 第 703 批：系统自托管服务管理——kernel/service_mgr.c/.h 管理 ftpd/smbd/novusd 启停/重启/开机自启/状态查询，持久化 services.cfg，新增 SYS_SVCMGR=90、nsh svcmgr/service 与图形服务管理器操作；service-mgr-selftest 82 checks 0 failures，make all exit=0，check_svc_abi 17/17，ci_host 199 PASS/0 FAIL；本机无 QEMU 未做实机截图。 |
 >>>>>>> pr-136
@@ -462,3 +463,6 @@ tpd 后台启停/状态；回环 TCP 宿主机回归 35/35、make all 与 check_
 =======
 | v2.5 | 2027-01-02 | 第 706 批：全局快捷键框架——7 个可配置动作（默认 Alt+Space/Alt+F4/Alt+Tab/Alt+Shift+Tab/Ctrl+Alt+D/Ctrl+Alt+K/Ctrl+Space）、自定义录制、精确修饰键匹配与冲突检测、单/全部重置、快捷键预览浮层卡、settings 快捷键页与关于页动态绑定、hotkeys.cfg 512B 持久化；sysinfo 0x032B/0x032C；hotkey-selftest 152 checks、make all exit=0、check_svc_abi 17/17、ci_host 200 PASS/0 FAIL；无 QEMU 实机/UI 截图验证。 |
 >>>>>>> pr-139
+=======
+| v2.6 | 2027-01-02 | 第 707 批：通知中心——新增 nd_notify 核心（10 应用、32 条历史、4 弹窗、5s 过期、允许/静默/拒绝三档权限）、notify.cfg 20B 持久化（缺失/损坏回退全允许、Live 不落盘）、sysinfo 0x032D/0x032E 协议与 Rust sinfo 客户端、桌面铃铛未读角标/toast/通知中心 overlay（分页、已读、清空、右键菜单）与设置应用「通知」页；notify-selftest 192 checks、display-selftest PASS、make all exit=0、check_svc_abi 17/17、ci_host 200 PASS/0 FAIL；本机无 QEMU 未做实机 UI 截图。 |
+>>>>>>> pr-140

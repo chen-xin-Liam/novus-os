@@ -132,7 +132,8 @@ typedef enum {
   NG_ICON_DISK,
   NG_ICON_DEVICES,
   NG_ICON_VOLUME,
-  NG_ICON_WIFI
+  NG_ICON_WIFI,
+  NG_ICON_NOTIFY
 } ng_icon_kind_t;
 
 struct nd_icon_s;

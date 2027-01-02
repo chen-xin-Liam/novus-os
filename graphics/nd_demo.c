@@ -35,6 +35,7 @@
 #include "install.h"
 #include "nd_icon.h"
 #include "net.h"
+#include "nd_notify.h"
 
 #if CONFIG_NOVUS_GUI
 
@@ -636,6 +637,10 @@ static int          g_reopen_quick;  /* keep quick card open across dock rebuild
 static char         g_clock[8] = "00:00";
 static char         g_date[12] = "----/--/--";
 static char         g_search[48];
+static ng_widget_t *g_notify_btn;
+static int          g_notify_open;
+static UINT32       g_notify_scroll;
+static UINT32       g_notify_seen;
 
 /* Taskbar running indicators follow the scheduler, not a private list:
  * an app started from the start menu lights its dot, one that exits
@@ -691,6 +696,7 @@ typedef struct {
   INT32 clock_x;
   INT32 clock_w;
   INT32 clock_h;
+  INT32 notify_x;      /* bell button, right of the clock */
 } nd_dock_geom_t;
 
 /* Scale one design-space length by the interface scale and then by the
@@ -725,6 +731,7 @@ static void dock_geom(nd_dock_geom_t *g, INT32 screen_w, INT32 screen_h) {
   g->search_x = -1;
   g->tray_icon_x = -1;
   g->clock_x = -1;
+  g->notify_x = -1;
 
   x = dock_s(8, k);
   g->start_x = x;
@@ -757,6 +764,11 @@ static void dock_geom(nd_dock_geom_t *g, INT32 screen_w, INT32 screen_h) {
     g->tray_x = x;
     x += dock_s(8, k);
   }
+  /* The notification bell follows the clock (Windows 11 order) and stays
+   * visible even when the tray/clock components are switched off: without
+   * it there would be no way to open the notification center again. */
+  g->notify_x = x;
+  x += g->tray_icon + dock_s(8, k);
   g->w = x + dock_s(12, k);
   if (cfg->align == ND_DOCK_ALIGN_LEFT) {
     g->x = dock_s(12, k);
@@ -1160,6 +1172,537 @@ static void status_refresh(void) {
   status_text_refresh(g_net_icon_name, g_vol_icon_name);
 }
 
+/* ---- notification center overlay --------------------------------------- */
+
+#define ND_NOTIFY_PANEL_W  360
+#define ND_NOTIFY_PANEL_H  456
+#define ND_NOTIFY_TOAST_W  356
+#define ND_NOTIFY_TOAST_H  92
+#define ND_NOTIFY_ROW_H    72
+#define ND_NOTIFY_ROW_PITCH 76
+
+static UINT32 notify_append_u32(char *buf, UINT32 n, UINT32 cap, UINT32 v) {
+  char tmp[12];
+  UINT32 k = 0;
+
+  do {
+    tmp[k++] = (char)('0' + (v % 10u));
+    v /= 10u;
+  } while (v != 0u && k < sizeof(tmp));
+  while (k > 0u && n + 1u < cap) {
+    buf[n++] = tmp[--k];
+  }
+  if (n < cap) {
+    buf[n] = 0;
+  }
+  return n;
+}
+
+static UINT32 notify_append_text(char *buf, UINT32 n, UINT32 cap,
+                                 const char *text) {
+  while (text != 0 && *text != 0 && n + 1u < cap) {
+    buf[n++] = *text++;
+  }
+  if (n < cap) {
+    buf[n] = 0;
+  }
+  return n;
+}
+
+static nd_surface_t *notify_surface(void) {
+  ng_ctx_t *ctx = ng_ctx_get();
+
+  if (ctx != 0 && ctx->surf != 0) {
+    return ctx->surf;
+  }
+  return nd_canvas() != 0 ? nd_canvas() : nd_screen();
+}
+
+static nd_rect_t notify_panel_rect(nd_surface_t *s) {
+  INT32 w = ND_NOTIFY_PANEL_W;
+  INT32 h = ND_NOTIFY_PANEL_H;
+  INT32 x;
+  INT32 y;
+
+  if (w > s->w - 16) {
+    w = s->w - 16;
+  }
+  if (w < 240) {
+    w = s->w - 8;
+  }
+  if (h > s->h - 72) {
+    h = s->h - 72;
+  }
+  if (h < 300) {
+    h = s->h - 16;
+  }
+  x = s->w - w - 12;
+  if (x < 6) {
+    x = 6;
+  }
+  y = 56;
+  if (y + h > s->h - 12) {
+    y = s->h - h - 12;
+  }
+  if (y < 8) {
+    y = 8;
+  }
+  return nd_rect(x, y, w, h);
+}
+
+static nd_rect_t notify_toast_rect(nd_surface_t *s) {
+  INT32 w = ND_NOTIFY_TOAST_W;
+  INT32 x;
+
+  if (w > s->w - 24) {
+    w = s->w - 24;
+  }
+  x = s->w - w - 12;
+  if (x < 6) {
+    x = 6;
+  }
+  return nd_rect(x, 56, w, ND_NOTIFY_TOAST_H);
+}
+
+static UINT32 notify_visible_rows(nd_rect_t r) {
+  INT32 rows = (r.h - 96 - 52) / ND_NOTIFY_ROW_PITCH;
+
+  if (rows > 4) {
+    rows = 4;
+  }
+  if (rows < 1) {
+    rows = 1;
+  }
+  return (UINT32)rows;
+}
+
+static nd_rect_t notify_close_rect(nd_rect_t r) {
+  return nd_rect(r.x + r.w - 42, r.y + 12, 30, 24);
+}
+
+static nd_rect_t notify_readall_rect(nd_rect_t r) {
+  return nd_rect(r.x + 14, r.y + 56, 96, 26);
+}
+
+static nd_rect_t notify_clear_rect(nd_rect_t r) {
+  return nd_rect(r.x + 116, r.y + 56, 96, 26);
+}
+
+static nd_rect_t notify_prev_rect(nd_rect_t r) {
+  return nd_rect(r.x + 14, r.y + r.h - 38, 72, 24);
+}
+
+static nd_rect_t notify_next_rect(nd_rect_t r) {
+  return nd_rect(r.x + r.w - 86, r.y + r.h - 38, 72, 24);
+}
+
+static nd_rect_t notify_row_rect(nd_rect_t r, UINT32 i) {
+  return nd_rect(r.x + 10, r.y + 96 + (INT32)i * ND_NOTIFY_ROW_PITCH,
+                 r.w - 20, ND_NOTIFY_ROW_H);
+}
+
+static nd_rect_t notify_toast_close_rect(nd_rect_t r) {
+  return nd_rect(r.x + r.w - 30, r.y + 8, 22, 22);
+}
+
+static void notify_damage_all(void) {
+  nd_surface_t *s = notify_surface();
+
+  if (s == 0) {
+    return;
+  }
+  {
+    nd_rect_t r = notify_panel_rect(s);
+
+    ng_damage(nd_rect(r.x - 8, r.y - 8, r.w + 16, r.h + 16));
+  }
+  {
+    nd_rect_t t = notify_toast_rect(s);
+
+    ng_damage(nd_rect(t.x - 8, t.y - 8, t.w + 16, t.h + 16));
+  }
+}
+
+static void notify_set_open(int open) {
+  if (open != 0) {
+    open = 1;
+  }
+  if (g_notify_open == open) {
+    return;
+  }
+  g_notify_open = open;
+  if (open != 0) {
+    g_notify_scroll = 0u;
+  }
+  notify_damage_all();
+}
+
+static void on_notify(ng_ctx_t *ctx, ng_widget_t *w) {
+  (void)ctx;
+  (void)w;
+  if (g_start_menu != 0) {
+    ng_show(g_start_menu, 0);
+  }
+  if (g_quick != 0) {
+    ng_show(g_quick, 0);
+  }
+  notify_set_open(g_notify_open == 0);
+}
+
+static void notify_draw_button(nd_surface_t *s, nd_rect_t r, const char *text,
+                               int accent, int enabled,
+                               const ng_theme_t *t) {
+  nd_color_t bg = accent ? t->accent : t->ctrl_bg;
+  nd_color_t fg = accent ? t->accent_text : t->text;
+  UINT32 tw;
+  UINT32 th;
+
+  if (!enabled) {
+    fg = t->text_dim;
+  }
+  nd_round_rect(s, r, 6, bg);
+  nd_round_frame(s, r, 6, 1, t->ctrl_border);
+  tw = nd_text_width(text, 1u);
+  th = nd_text_height(text, 1u);
+  nd_text_limit(s, r.x + (INT32)(r.w - (INT32)tw) / 2,
+                r.y + (INT32)(r.h - (INT32)th) / 2, text,
+                (UINT32)(r.w > 8 ? r.w - 8 : 1), fg, 1u);
+}
+
+static void notify_draw_bell_badge(nd_surface_t *s, const ng_theme_t *t) {
+  UINT32 unread;
+  INT32 bx;
+  INT32 by;
+  char text[4];
+  UINT32 tw;
+
+  if (g_notify_btn == 0 || (g_notify_btn->flags & NG_WF_VISIBLE) == 0u) {
+    return;
+  }
+  unread = nd_notify_unread();
+  if (unread == 0u) {
+    return;
+  }
+  bx = g_notify_btn->abs.x + g_notify_btn->abs.w - 10;
+  by = g_notify_btn->abs.y + 9;
+  nd_fill_circle(s, bx, by, 8, t->accent);
+  if (unread > 9u) {
+    text[0] = '9';
+    text[1] = '+';
+    text[2] = 0;
+  } else {
+    text[0] = (char)('0' + unread);
+    text[1] = 0;
+  }
+  tw = nd_text_width(text, 1u);
+  nd_text(s, bx - (INT32)tw / 2, by - 4, text, t->accent_text, 1u);
+}
+
+static void notify_draw_toast(nd_surface_t *s, const ng_theme_t *t,
+                              nd_rect_t clip) {
+  const nd_notify_popup_t *p = nd_notify_popup_at(0);
+  nd_rect_t r;
+  char tbuf[8];
+  const char *app;
+  UINT32 popups;
+
+  if (p == 0 || g_notify_open) {
+    return;
+  }
+  r = notify_toast_rect(s);
+  if (!nd_rect_intersect(r, clip).w) {
+    return;
+  }
+  nd_shadow_fluent(s, r, 3);
+  nd_round_rect(s, r, 10, t->win_bg);
+  nd_round_frame(s, r, 10, 1, t->win_border);
+  nd_round_rim(s, r, 10, 150u, 40u);
+  nd_round_rect(s, nd_rect(r.x + 1, r.y + 10, 4, r.h - 20), 2, t->accent);
+
+  app = ND_L(nd_notify_app_zh(p->app), nd_notify_app_en(p->app));
+  nd_notify_format_time(p->time_hm, tbuf);
+  nd_text_limit(s, r.x + 16, r.y + 10, app, (UINT32)(r.w - 92), t->accent, 1u);
+  nd_text(s, r.x + r.w - 78, r.y + 10, tbuf, t->text_dim, 1u);
+  notify_draw_button(s, notify_toast_close_rect(r), "X", 0, 1, t);
+  nd_text_limit(s, r.x + 16, r.y + 28, p->title, (UINT32)(r.w - 32),
+                t->text, 1u);
+  nd_text_limit(s, r.x + 16, r.y + 48, p->body, (UINT32)(r.w - 32),
+                t->text_dim, 1u);
+  popups = nd_notify_popup_count();
+  if (popups > 1u) {
+    char more[24];
+    UINT32 n = 0;
+
+    n = notify_append_text(more, n, sizeof(more), ND_L("还有 ", "+"));
+    n = notify_append_u32(more, n, sizeof(more), popups - 1u);
+    (void)notify_append_text(more, n, sizeof(more), ND_L(" 条通知", " more"));
+    nd_text(s, r.x + r.w - 112, r.y + 68, more, t->text_dim, 1u);
+  }
+}
+
+static void notify_draw_panel(nd_surface_t *s, const ng_theme_t *t,
+                              nd_rect_t clip) {
+  nd_rect_t r;
+  UINT32 rows;
+  UINT32 count;
+  UINT32 unread;
+  UINT32 total_pages;
+  UINT32 page;
+  char line[64];
+  UINT32 n;
+  UINT32 i;
+  int have = 0;
+
+  if (!g_notify_open) {
+    return;
+  }
+  r = notify_panel_rect(s);
+  if (!nd_rect_intersect(r, clip).w) {
+    return;
+  }
+  nd_shadow_fluent(s, r, 4);
+  nd_round_rect(s, r, 12, t->win_bg);
+  nd_round_frame(s, r, 12, 1, t->win_border);
+  nd_round_rim(s, r, 12, 170u, 50u);
+
+  nd_text_limit(s, r.x + 16, r.y + 14, ND_L("通知中心", "Notification center"),
+                (UINT32)(r.w - 64), t->text, 1u);
+  notify_draw_button(s, notify_close_rect(r), "X", 0, 1, t);
+
+  count = nd_notify_history_count();
+  unread = nd_notify_unread();
+  rows = notify_visible_rows(r);
+  total_pages = (count + rows - 1u) / rows;
+  if (total_pages == 0u) {
+    total_pages = 1u;
+  }
+  if (g_notify_scroll >= count) {
+    g_notify_scroll = count > 0u ? ((count - 1u) / rows) * rows : 0u;
+  }
+  page = g_notify_scroll / rows + 1u;
+
+  n = 0;
+  n = notify_append_text(line, n, sizeof(line), ND_L("未读 ", "Unread "));
+  n = notify_append_u32(line, n, sizeof(line), unread);
+  n = notify_append_text(line, n, sizeof(line), ND_L(" 条 · 历史 ", " · history "));
+  n = notify_append_u32(line, n, sizeof(line), count);
+  n = notify_append_text(line, n, sizeof(line), ND_L(" / 32", " / 32"));
+  nd_text_limit(s, r.x + 16, r.y + 36, line, (UINT32)(r.w - 32),
+                t->text_dim, 1u);
+
+  notify_draw_button(s, notify_readall_rect(r), ND_L("全部已读", "Read all"),
+                     unread > 0u, unread > 0u, t);
+  notify_draw_button(s, notify_clear_rect(r), ND_L("清空历史", "Clear"),
+                     count > 0u, count > 0u, t);
+
+  for (i = 0u; i < rows; i++) {
+    UINT32 idx = g_notify_scroll + i;
+    const nd_notify_t *item = nd_notify_history_get(idx);
+    nd_rect_t rr;
+    char tbuf[8];
+    const char *app;
+
+    if (item == 0) {
+      break;
+    }
+    have = 1;
+    rr = notify_row_rect(r, i);
+    nd_round_rect(s, rr, 8, item->read != 0u ? t->ctrl_bg : t->ctrl_hover);
+    if (item->read == 0u) {
+      nd_round_rect(s, nd_rect(rr.x + 6, rr.y + 10, 3, rr.h - 20), 2,
+                    t->accent);
+    }
+    app = ND_L(nd_notify_app_zh(item->app), nd_notify_app_en(item->app));
+    nd_notify_format_time(item->time_hm, tbuf);
+    nd_text_limit(s, rr.x + 16, rr.y + 8, app, (UINT32)(rr.w - 86),
+                  item->read != 0u ? t->text_dim : t->accent, 1u);
+    nd_text(s, rr.x + rr.w - 64, rr.y + 8, tbuf, t->text_dim, 1u);
+    nd_text_limit(s, rr.x + 16, rr.y + 27, item->title,
+                  (UINT32)(rr.w - 28), item->read != 0u ? t->text_dim : t->text,
+                  1u);
+    nd_text_limit(s, rr.x + 16, rr.y + 46, item->body,
+                  (UINT32)(rr.w - 28), t->text_dim, 1u);
+  }
+  if (!have) {
+    nd_text_limit(s, r.x + 16, r.y + 174, ND_L("暂无通知", "No notifications"),
+                  (UINT32)(r.w - 32), t->text_dim, 1u);
+    nd_text_limit(s, r.x + 16, r.y + 198,
+                  ND_L("应用发送的通知会记录在这里",
+                       "Notifications from apps appear here"),
+                  (UINT32)(r.w - 32), t->text_dim, 1u);
+    nd_text_limit(s, r.x + 16, r.y + 222,
+                  ND_L("权限可在 设置 → 通知 中单独管控",
+                       "Manage per-app permissions in Settings > Notifications"),
+                  (UINT32)(r.w - 32), t->text_dim, 1u);
+  }
+
+  notify_draw_button(s, notify_prev_rect(r), ND_L("上页", "Prev"), 0,
+                     g_notify_scroll > 0u, t);
+  notify_draw_button(s, notify_next_rect(r), ND_L("下页", "Next"), 0,
+                     g_notify_scroll + rows < count, t);
+  {
+    char pbuf[24];
+    UINT32 pn = 0;
+
+    pn = notify_append_u32(pbuf, pn, sizeof(pbuf), page);
+    pn = notify_append_text(pbuf, pn, sizeof(pbuf), " / ");
+    (void)notify_append_u32(pbuf, pn, sizeof(pbuf), total_pages);
+    nd_text(s, r.x + (r.w - (INT32)nd_text_width(pbuf, 1u)) / 2,
+            r.y + r.h - 34, pbuf, t->text_dim, 1u);
+  }
+}
+
+void nd_demo_paint_overlay(nd_rect_t clip) {
+  ng_ctx_t *ctx;
+  nd_surface_t *s;
+  nd_rect_t c;
+
+  if (!g_demo_ready) {
+    return;
+  }
+  ctx = ng_ctx_get();
+  if (ctx == 0 || ctx->surf == 0) {
+    return;
+  }
+  s = ctx->surf;
+  c = nd_rect_intersect(clip, nd_rect(0, 0, s->w, s->h));
+  if (c.w <= 0 || c.h <= 0) {
+    return;
+  }
+  nd_surface_set_clip(s, c);
+  notify_draw_bell_badge(s, &ctx->theme);
+  if (g_notify_open) {
+    notify_draw_panel(s, &ctx->theme, c);
+  } else {
+    notify_draw_toast(s, &ctx->theme, c);
+  }
+  nd_surface_reset_clip(s);
+}
+
+int nd_demo_overlay_hit(INT32 x, INT32 y) {
+  nd_surface_t *s;
+
+  if (!g_demo_ready) {
+    return 0;
+  }
+  if (g_notify_btn != 0 && (g_notify_btn->flags & NG_WF_VISIBLE) != 0u &&
+      nd_rect_contains(g_notify_btn->abs, x, y)) {
+    return 1;
+  }
+  s = notify_surface();
+  if (s == 0) {
+    return 0;
+  }
+  if (g_notify_open) {
+    return nd_rect_contains(notify_panel_rect(s), x, y);
+  }
+  if (nd_notify_popup_count() > 0u) {
+    return nd_rect_contains(notify_toast_rect(s), x, y);
+  }
+  return 0;
+}
+
+/* Handle mouse events over the custom overlay. Returns 1 when consumed. */
+static int notify_handle_mouse(const nd_event_t *ev) {
+  nd_surface_t *s = notify_surface();
+
+  if (!g_demo_ready || s == 0) {
+    return 0;
+  }
+  if (ev->type != ND_EV_MOUSE_MOVE && ev->type != ND_EV_MOUSE_DOWN &&
+      ev->type != ND_EV_MOUSE_UP) {
+    return 0;
+  }
+  if (g_notify_open) {
+    nd_rect_t r = notify_panel_rect(s);
+
+    if (!nd_rect_contains(r, ev->x, ev->y)) {
+      return 0;
+    }
+    if (ev->type == ND_EV_MOUSE_DOWN) {
+      if (nd_rect_contains(notify_close_rect(r), ev->x, ev->y)) {
+        notify_set_open(0);
+        return 1;
+      }
+      if (nd_rect_contains(notify_readall_rect(r), ev->x, ev->y)) {
+        (void)nd_notify_mark_all_read();
+        notify_damage_all();
+        return 1;
+      }
+      if (nd_rect_contains(notify_clear_rect(r), ev->x, ev->y)) {
+        nd_notify_clear_history();
+        g_notify_scroll = 0u;
+        notify_damage_all();
+        return 1;
+      }
+      if (nd_rect_contains(notify_prev_rect(r), ev->x, ev->y)) {
+        UINT32 rows = notify_visible_rows(r);
+
+        if (g_notify_scroll >= rows) {
+          g_notify_scroll -= rows;
+        } else {
+          g_notify_scroll = 0u;
+        }
+        notify_damage_all();
+        return 1;
+      }
+      if (nd_rect_contains(notify_next_rect(r), ev->x, ev->y)) {
+        UINT32 rows = notify_visible_rows(r);
+        UINT32 count = nd_notify_history_count();
+
+        if (g_notify_scroll + rows < count) {
+          g_notify_scroll += rows;
+          notify_damage_all();
+        }
+        return 1;
+      }
+      {
+        UINT32 rows = notify_visible_rows(r);
+        UINT32 i;
+
+        for (i = 0u; i < rows; i++) {
+          if (nd_rect_contains(notify_row_rect(r, i), ev->x, ev->y)) {
+            const nd_notify_t *item =
+                nd_notify_history_get(g_notify_scroll + i);
+
+            if (item != 0) {
+              (void)nd_notify_mark_read(item->id);
+              notify_damage_all();
+            }
+            return 1;
+          }
+        }
+      }
+    }
+    return 1;
+  }
+  if (nd_notify_popup_count() > 0u) {
+    nd_rect_t t = notify_toast_rect(s);
+
+    if (!nd_rect_contains(t, ev->x, ev->y)) {
+      return 0;
+    }
+    if (ev->type == ND_EV_MOUSE_DOWN) {
+      const nd_notify_popup_t *p = nd_notify_popup_at(0);
+
+      if (nd_rect_contains(notify_toast_close_rect(t), ev->x, ev->y)) {
+        nd_notify_popup_dismiss();
+        notify_damage_all();
+        return 1;
+      }
+      if (p != 0) {
+        (void)nd_notify_mark_read(p->id);
+      }
+      nd_notify_popup_dismiss();
+      notify_set_open(1);
+      notify_damage_all();
+      return 1;
+    }
+    return 1;
+  }
+  return 0;
+}
+
 /* Auto-hide: when enabled, the pill slides down by its own height and
  * leaves only its top lip at the bottom edge. Moving the pointer into the
  * bottom trigger band or having the start menu / quick settings open brings
@@ -1191,8 +1734,12 @@ static void dock_autohide_tick(void) {
   target = dg.h;
   if ((g_start_menu != 0 && (g_start_menu->flags & NG_WF_VISIBLE) != 0u) ||
       (g_quick != 0 && (g_quick->flags & NG_WF_VISIBLE) != 0u) ||
+<<<<<<< integration
       (g_hotkey_card != 0 &&
        (g_hotkey_card->flags & NG_WF_VISIBLE) != 0u) ||
+=======
+      g_notify_open ||
+>>>>>>> pr-140
       /* The cursor is clamped to h - cursor_height, so an 8 px band at the
        * very bottom is unreachable; use a finger-friendly edge zone. */
       py >= s->h - ng_ui_px(40) ||
@@ -1226,6 +1773,11 @@ void nd_demo_idle(void) {
   clock_refresh();
   running_refresh();
   status_refresh();
+  nd_notify_tick((UINT32)sched_ticks());
+  if (nd_notify_version() != g_notify_seen) {
+    g_notify_seen = nd_notify_version();
+    notify_damage_all();
+  }
   /* Auto mode flips at 19:00 and 07:00; a manual change bumps the version
    * from the settings panel or the quick-settings card. Either way the
    * static widget tree is rebuilt once, not repainted colour by colour. */
@@ -1317,10 +1869,14 @@ static void overlays_close(void) {
   if (g_quick != 0) {
     ng_show(g_quick, 0);
   }
+<<<<<<< integration
   g_hotkey_open = 0;
   if (g_hotkey_card != 0) {
     ng_show(g_hotkey_card, 0);
   }
+=======
+  notify_set_open(0);
+>>>>>>> pr-140
 }
 
 static void on_start(ng_ctx_t *ctx, ng_widget_t *w) {
@@ -1329,10 +1885,14 @@ static void on_start(ng_ctx_t *ctx, ng_widget_t *w) {
   if (g_quick != 0) {
     ng_show(g_quick, 0);
   }
+<<<<<<< integration
   g_hotkey_open = 0;
   if (g_hotkey_card != 0) {
     ng_show(g_hotkey_card, 0);
   }
+=======
+  notify_set_open(0);
+>>>>>>> pr-140
   if (g_start_menu != 0) {
     ng_show(g_start_menu, (g_start_menu->flags & NG_WF_VISIBLE) == 0u);
   }
@@ -1344,10 +1904,14 @@ static void on_quick(ng_ctx_t *ctx, ng_widget_t *w) {
   if (g_start_menu != 0) {
     ng_show(g_start_menu, 0);
   }
+<<<<<<< integration
   g_hotkey_open = 0;
   if (g_hotkey_card != 0) {
     ng_show(g_hotkey_card, 0);
   }
+=======
+  notify_set_open(0);
+>>>>>>> pr-140
   if (g_quick != 0) {
     ng_show(g_quick, (g_quick->flags & NG_WF_VISIBLE) == 0u);
   }
@@ -1618,7 +2182,10 @@ enum {
   CM_WIDGETS,
   CM_CLOCK,
   CM_CALENDAR,
-  CM_CMD
+  CM_CMD,
+  CM_NOTIFY_OPEN,
+  CM_NOTIFY_READ_ALL,
+  CM_NOTIFY_CLEAR
 };
 
 static void on_menu_select(ng_ctx_t *c, ng_widget_t *w, INT32 value) {
@@ -1678,6 +2245,19 @@ static void on_menu_select(ng_ctx_t *c, ng_widget_t *w, INT32 value) {
   case CM_CLOCK: launch("clock"); break;
   case CM_CALENDAR: launch("calendar"); break;
   case CM_CMD: launch("cmd"); break;
+  case CM_NOTIFY_OPEN:
+    overlays_close();
+    notify_set_open(1);
+    break;
+  case CM_NOTIFY_READ_ALL:
+    (void)nd_notify_mark_all_read();
+    notify_damage_all();
+    break;
+  case CM_NOTIFY_CLEAR:
+    nd_notify_clear_history();
+    g_notify_scroll = 0u;
+    notify_damage_all();
+    break;
   default: break;
   }
 }
@@ -1817,6 +2397,11 @@ static void on_menu_context(ng_ctx_t *c, ng_widget_t *w) {
   static const INT32 tray_clock_ids[] = {CM_QUICK, CM_CLOCK, CM_CALENDAR,
                                          CM_ABOUT};
   static const UINT8 tray_clock_flags[] = {0, 0, 0, 0};
+  static const char *tray_notify_text[] = {"打开通知中心", "全部标为已读",
+                                           "清空通知历史"};
+  static const INT32 tray_notify_ids[] = {CM_NOTIFY_OPEN, CM_NOTIFY_READ_ALL,
+                                          CM_NOTIFY_CLEAR};
+  static const UINT8 tray_notify_flags[] = {0, 0, NG_MENU_DANGER};
   const char *labels[NG_MENU_MAX];
   INT32 ids[NG_MENU_MAX];
   UINT8 flags[NG_MENU_MAX];
@@ -1882,12 +2467,15 @@ static void on_menu_context(ng_ctx_t *c, ng_widget_t *w) {
       } else if (lx >= dg.search_x && lx < dg.search_x + dg.icon) {
         app = 10;
       } else if (lx >= dg.tray_x) {
-        if (lx >= dg.tray_icon_x && lx < dg.tray_icon_x + dg.tray_icon) {
+        if (dg.notify_x >= 0 && lx >= dg.notify_x) {
+          app = 14;
+        } else if (lx >= dg.tray_icon_x && lx < dg.tray_icon_x + dg.tray_icon) {
           app = 11;
         } else if (lx >= dg.tray_icon_x + ng_ui_px(40) &&
                    lx < dg.tray_icon_x + ng_ui_px(40) + dg.tray_icon) {
           app = 12;
-        } else if (lx >= dg.clock_x) {
+        } else if (dg.clock_x >= 0 && lx >= dg.clock_x &&
+                   lx < dg.clock_x + dg.clock_w) {
           app = 13;
         } else {
           texts = tray_text; values = tray_ids; bits = tray_flags;
@@ -1916,6 +2504,7 @@ static void on_menu_context(ng_ctx_t *c, ng_widget_t *w) {
     case 11: texts = tray_net_text; values = tray_net_ids; bits = tray_net_flags; count = 3u; break;
     case 12: texts = tray_vol_text; values = tray_vol_ids; bits = tray_vol_flags; count = 3u; break;
     case 13: texts = tray_clock_text; values = tray_clock_ids; bits = tray_clock_flags; count = 4u; break;
+    case 14: texts = tray_notify_text; values = tray_notify_ids; bits = tray_notify_flags; count = 3u; break;
     default: break;
     }
   }
@@ -1971,6 +2560,7 @@ void nd_shell_menu_close(void) {
   if (g_menu != 0) {
     ng_menu_close(g_menu);
   }
+  notify_set_open(0);
 }
 
 static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
@@ -2034,6 +2624,7 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
    * query is re-applied to the new widgets on the next idle. */
   g_dock_n = 0;
   memset(g_dock, 0, sizeof(g_dock));
+  g_notify_btn = 0;
   g_desktop_n = 0;
   memset(g_desktop_tiles, 0, sizeof(g_desktop_tiles));
   g_start_tile_n = 0;
@@ -2498,6 +3089,13 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
       dock_add(g_clock_label);
       dock_add(g_date_label);
     }
+    /* Notification bell sits to the right of the clock and opens the
+     * center. It stays available even when the tray/clock are disabled. */
+    g_notify_btn = ng_icon(
+        ng_create(ctx->root, NG_ICON, tx + dg.notify_x, tray_y,
+                  dg.tray_icon, dg.tray_icon),
+        NG_ICON_NOTIFY, small, on_notify);
+    dock_add(g_notify_btn);
   }
 
   /* Global shortcut preview card (Ctrl+Alt+K by default). Built hidden with
@@ -2621,10 +3219,14 @@ void nd_shell_close_overlays(void) {
   if (g_quick != 0) {
     ng_show(g_quick, 0);
   }
+<<<<<<< integration
   g_hotkey_open = 0;
   if (g_hotkey_card != 0) {
     ng_show(g_hotkey_card, 0);
   }
+=======
+  notify_set_open(0);
+>>>>>>> pr-140
   /* The shutdown owns the screen from here: a context menu left open
    * would be composited above the fade, and a hovered or pressed tray
    * widget (network, volume) would carry its highlight into the first
@@ -2809,7 +3411,11 @@ void nd_demo_init(void) {
   g_theme_seen = nd_theme_version();
   g_lang_seen = nd_lang_version();
   g_dock_seen = nd_dock_version();
+<<<<<<< integration
   g_hotkey_seen = nd_hotkey_version();
+=======
+  g_notify_seen = nd_notify_version();
+>>>>>>> pr-140
   g_autohide_y = 0;
 
   /* The boot animation's last authored step: the rail reaches 100% and the
@@ -2956,7 +3562,11 @@ void nd_demo_theme_sync(void) {
   g_theme_seen = nd_theme_version();
   g_lang_seen = nd_lang_version();
   g_dock_seen = nd_dock_version();
+<<<<<<< integration
   g_hotkey_seen = nd_hotkey_version();
+=======
+  g_notify_seen = nd_notify_version();
+>>>>>>> pr-140
   g_autohide_y = 0;
   kputs("[ND] theme applied: ");
   kputs(nd_theme_is_dark() ? "dark\n" : "light\n");
@@ -2980,6 +3590,9 @@ static int shell_toggle_press(const nd_event_t *ev) {
   if (g_vol_icon_w != 0 && nd_rect_contains(g_vol_icon_w->abs, ev->x, ev->y)) {
     return 1;
   }
+  if (g_notify_btn != 0 && nd_rect_contains(g_notify_btn->abs, ev->x, ev->y)) {
+    return 1;
+  }
   return 0;
 }
 
@@ -2999,6 +3612,11 @@ void nd_demo_dispatch(const nd_event_t *ev) {
     kputs_hex((UINT64)ev->button);
     kputs("\n");
   }
+  /* The notification center and its toast are custom overlay surfaces: a
+   * press inside either is consumed here before widgets underneath see it. */
+  if (notify_handle_mouse(ev)) {
+    return;
+  }
   /* A press anywhere outside an open card closes it, the way it does on
    * Windows - including a press on a window the card was covering. */
   if (ev->type == ND_EV_MOUSE_DOWN && !shell_toggle_press(ev)) {
@@ -3011,11 +3629,20 @@ void nd_demo_dispatch(const nd_event_t *ev) {
         !nd_rect_contains(g_quick->abs, ev->x, ev->y)) {
       ng_show(g_quick, 0);
     }
+<<<<<<< integration
     if (g_hotkey_card != 0 &&
         (g_hotkey_card->flags & NG_WF_VISIBLE) != 0u &&
         !nd_rect_contains(g_hotkey_card->abs, ev->x, ev->y)) {
       g_hotkey_open = 0;
       ng_show(g_hotkey_card, 0);
+=======
+    if (g_notify_open) {
+      nd_surface_t *s = notify_surface();
+
+      if (s != 0 && !nd_rect_contains(notify_panel_rect(s), ev->x, ev->y)) {
+        notify_set_open(0);
+      }
+>>>>>>> pr-140
     }
   }
   if (g_demo_ready) {
@@ -3065,6 +3692,9 @@ int nd_demo_escape(void) {
    * other desktop uses to leave it. Without this the only way out of a menu
    * opened by a stray right click was to click somewhere harmless. */
   if (g_menu != 0 && (g_menu->flags & NG_WF_VISIBLE) != 0u) {
+    open = 1;
+  }
+  if (g_notify_open) {
     open = 1;
   }
   if (open != 0) {
@@ -3190,6 +3820,9 @@ void nd_demo_paint(nd_rect_t clip) {
       kputs("\n");
     }
     ng_render(clip);
+#if !CONFIG_NOVUS_WM
+    nd_demo_paint_overlay(clip);
+#endif
   }
 }
 
@@ -3304,5 +3937,9 @@ int nd_demo_take_damage(nd_rect_t *out) {
 }
 
 void nd_demo_paint(nd_rect_t clip) { (void)clip; }
+
+void nd_demo_paint_overlay(nd_rect_t clip) { (void)clip; }
+
+int nd_demo_overlay_hit(INT32 x, INT32 y) { (void)x; (void)y; return 0; }
 
 #endif /* CONFIG_NOVUS_GUI */

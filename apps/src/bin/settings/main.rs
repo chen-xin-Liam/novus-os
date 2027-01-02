@@ -78,7 +78,11 @@ enum Page {
     Time,
     Look,
     Apps,
+<<<<<<< integration
     Hotkeys,
+=======
+    Notify,
+>>>>>>> pr-140
     Update,
     About,
 }
@@ -88,17 +92,29 @@ const PAGES: [Page; 7] = [
     Page::Time,
     Page::Look,
     Page::Apps,
+<<<<<<< integration
     Page::Hotkeys,
     Page::Update,
     Page::About,
 ];
 const PAGE_NAMES: [&str; 7] = ["系统", "时间", "个性化", "应用", "快捷键", "更新", "关于"];
+=======
+    Page::Notify,
+    Page::Update,
+    Page::About,
+];
+const PAGE_NAMES: [&str; 7] = ["系统", "时间", "个性化", "应用", "通知", "更新", "关于"];
+>>>>>>> pr-140
 const PAGE_SUB: [&str; 7] = [
     "设备信息与实时资源",
     "时钟、日期与时区",
     "颜色与应用外观",
     "内置应用的运行状态",
+<<<<<<< integration
     "自定义全局快捷键与冲突检测",
+=======
+    "应用弹窗、历史记录与权限",
+>>>>>>> pr-140
     "系统与应用更新",
     "版本与实现说明",
 ];
@@ -113,7 +129,11 @@ fn page_index(p: Page) -> usize {
         Page::Time => 1,
         Page::Look => 2,
         Page::Apps => 3,
+<<<<<<< integration
         Page::Hotkeys => 4,
+=======
+        Page::Notify => 4,
+>>>>>>> pr-140
         Page::Update => 5,
         Page::About => 6,
     }
@@ -152,8 +172,16 @@ struct State {
     updates: [sys::UpdateInfo; MAX_ROWS],
     n_updates: usize,
     pending_update: Option<UpdateAction>,
+<<<<<<< integration
     hk: Option<sinfo::Hotkeys>,
     hk_capture: Option<u8>,
+=======
+    notify_perm: [sinfo::NotifyPerm; sinfo::NOTIFY_APP_MAX],
+    n_notify: usize,
+    notify_unread: u32,
+    notify_total: u32,
+    notify_version: u32,
+>>>>>>> pr-140
 }
 
 fn state_name(s: u8) -> &'static str {
@@ -247,6 +275,7 @@ fn nav_glyph(w: &mut wm::Win, x: i16, y: i16, page: Page, c: u32) {
             w.fill(x, y + s, t, t, c);
             w.fill(x + s, y + s, t, t, c);
         }
+<<<<<<< integration
         Page::Hotkeys => {
             /* Keyboard: body outline, two keys and a space bar. */
             let k = g / 6;
@@ -255,6 +284,15 @@ fn nav_glyph(w: &mut wm::Win, x: i16, y: i16, page: Page, c: u32) {
             w.fill(x + g / 5, y + g / 4, k, k, c);
             w.fill(x + g / 2, y + g / 4, k, k, c);
             w.fill(x + g / 5, at(5), g * 2 / 5, k, c);
+=======
+        Page::Notify => {
+            /* Bell: dome, flared base and clapper. */
+            let r = g * 3 / 10;
+
+            w.shape(wm::OP_CIRCLE, cx, cy - 1, r, 1, c);
+            w.fill(cx - r - 1, at(7), g * 8 / 10 + 2, 1, c);
+            w.fill(cx - 1, at(8), 2, 2, c);
+>>>>>>> pr-140
         }
         Page::Update => {
             /* Download arrow: a stem over a head that narrows to the point. */
@@ -736,6 +774,144 @@ fn page_apps(w: &mut wm::Win, s: &State) {
     }
 }
 
+/* ---- 通知页 ------------------------------------------------------------ */
+
+fn notify_test_rect() -> (i16, i16, i16, i16) {
+    (ui::content_x() + ui::px(14), ui::px(166), ui::px(120), ui::px(26))
+}
+
+fn notify_readall_rect() -> (i16, i16, i16, i16) {
+    let (x, y, _, h) = notify_test_rect();
+    (x + ui::px(126), y, ui::px(92), h)
+}
+
+fn notify_clear_rect() -> (i16, i16, i16, i16) {
+    let (x, y, _, h) = notify_readall_rect();
+    (x + ui::px(98), y, ui::px(92), h)
+}
+
+fn notify_reset_rect() -> (i16, i16, i16, i16) {
+    let (x, y, _, h) = notify_clear_rect();
+    (x + ui::px(98), y, ui::px(92), h)
+}
+
+fn notify_row_y(i: usize) -> i16 {
+    ui::px(280) + i as i16 * ui::px(26)
+}
+
+fn notify_mode_rect(i: usize, m: usize) -> (i16, i16, i16, i16) {
+    let bw = ui::px(54);
+    let gap = ui::px(4);
+    let start = ui::content_x() + ui::content_w() - ui::px(14)
+        - (3 * bw + 2 * gap);
+
+    (start + m as i16 * (bw + gap), notify_row_y(i) + ui::px(1), bw, ui::px(22))
+}
+
+fn load_notify(sys_port: u64, s: &mut State) {
+    if let Some(st) = sinfo::notify_status(sys_port) {
+        s.notify_version = st.version;
+        s.notify_unread = st.unread;
+        s.notify_total = st.total as u32;
+    }
+    let mut n = 0usize;
+    let mut index = 0u16;
+
+    while n < sinfo::NOTIFY_APP_MAX {
+        let Some(page) = sinfo::notify_apps(sys_port, index) else {
+            break;
+        };
+        if page.n == 0 {
+            break;
+        }
+        for i in 0..page.n as usize {
+            if let Some(p) = page.perm(i) {
+                if n < sinfo::NOTIFY_APP_MAX {
+                    s.notify_perm[n] = p;
+                    n += 1;
+                }
+            }
+        }
+        index += page.n as u16;
+        if index >= page.total as u16 {
+            break;
+        }
+    }
+    if n > 0 {
+        s.n_notify = n;
+    }
+}
+
+fn page_notify(w: &mut wm::Win, s: &State) {
+    let cx = ui::content_x();
+    let cw = ui::content_w();
+    let zh = lang::get() != lang::EN;
+
+    card(w, cx, ui::px(80), cw, ui::px(138),
+         ui::l("通知中心", "Notification center"));
+    let mut summary = ui::Buf::new();
+    summary.s(ui::l("未读 ", "Unread ")).num(s.notify_unread)
+        .s(ui::l(" 条 · 历史 ", " · history ")).num(s.notify_total)
+        .s(ui::l(" 条（最多 32）", " (max 32)"));
+    w.text(cx + ui::px(14), ui::px(116), ui::text(), summary.str());
+    w.text(cx + ui::px(14), ui::px(140), ui::dim(),
+           ui::l("新消息会在桌面右上角弹出，并记录到通知中心历史。",
+                 "New messages pop up at the top right and stay in history."));
+
+    let (tx, ty, tw, th) = notify_test_rect();
+    button(w, tx, ty, tw, th, ui::l("发送测试通知", "Send test"),
+           s.accent, false, false);
+    let (rx, ry, rw, rh) = notify_readall_rect();
+    button(w, rx, ry, rw, rh, ui::l("全部已读", "Read all"),
+           s.accent, s.notify_unread == 0, false);
+    let (kx, ky, kw, kh) = notify_clear_rect();
+    button(w, kx, ky, kw, kh, ui::l("清空历史", "Clear"),
+           s.accent, s.notify_total == 0, false);
+    let (zx, zy, zw, zh_h) = notify_reset_rect();
+    button(w, zx, zy, zw, zh_h, ui::l("恢复默认", "Reset"), s.accent,
+           false, false);
+
+    card(w, cx, ui::px(232), cw, ui::px(318),
+         ui::l("应用通知权限", "Per-app notification permissions"));
+    w.text(cx + ui::px(14), ui::px(256), ui::dim(),
+           ui::l("允许：弹窗+历史    静默：仅记录历史    拒绝：不接收",
+                 "Allow: popup+history   Silent: history only   Deny: drop"));
+
+    let modes = [ui::l("允许", "Allow"), ui::l("静默", "Silent"),
+                 ui::l("拒绝", "Deny")];
+    for i in 0..s.n_notify.min(sinfo::NOTIFY_APP_MAX) {
+        let p = s.notify_perm[i];
+        let y = notify_row_y(i);
+        let mut label = ui::Buf::new();
+
+        label.s(p.label(zh));
+        if p.unread > 0 {
+            label.s(" (").num(p.unread as u32).s(")");
+        }
+        w.text(cx + ui::px(14), y + ui::px(4),
+               if p.mode == sinfo::NOTIFY_PERM_DENY { ui::dim() } else { ui::text() },
+               label.str());
+        for m in 0..3usize {
+            let (bx, by, bw, bh) = notify_mode_rect(i, m);
+            let sel = p.mode == m as u8;
+            let lbl = modes[m];
+            let tw = ui::width(lbl);
+
+            if sel {
+                w.round_fill(bx, by, bw, bh, ui::px(5) as u8, s.accent);
+                w.text(bx + (bw - tw) / 2, by + (bh - 14) / 2, ui::on_accent(), lbl);
+            } else {
+                w.round_fill(bx, by, bw, bh, ui::px(5) as u8, ui::card_bg());
+                w.round_frame(bx, by, bw, bh, ui::px(5) as u8, ui::line());
+                w.text(bx + (bw - tw) / 2, by + (bh - 14) / 2, ui::text(), lbl);
+            }
+        }
+    }
+    w.text(cx + ui::px(14), ui::px(536), ui::dim(),
+           ui::l("权限会保存到 /Novus/kernel/core/notify.cfg（Live 仅本次生效）。",
+                 "Saved to /Novus/kernel/core/notify.cfg (RAM only on Live)."));
+}
+
 fn svc_name(st: i64) -> &'static str {
     match st {
         0 => "空闲",
@@ -1155,7 +1331,11 @@ fn draw(w: &mut wm::Win, s: &State, menu: &ui::Menu) {
         Page::Time => page_time(w, s),
         Page::Look => page_look(w, s),
         Page::Apps => page_apps(w, s),
+<<<<<<< integration
         Page::Hotkeys => page_hotkeys(w, s),
+=======
+        Page::Notify => page_notify(w, s),
+>>>>>>> pr-140
         Page::Update => page_update(w, s),
         Page::About => page_about(w, s),
     }
@@ -1216,7 +1396,11 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("时间", "Time"), 12, 0),
             ui::MenuItem::new(ui::l("个性化", "Personalization"), 13, 0),
             ui::MenuItem::new(ui::l("应用", "Apps"), 14, 0),
+<<<<<<< integration
             ui::MenuItem::new(ui::l("快捷键", "Shortcuts"), 15, 0),
+=======
+            ui::MenuItem::new(ui::l("通知", "Notifications"), 15, 0),
+>>>>>>> pr-140
             ui::MenuItem::new(ui::l("更新", "Update"), 16, 0),
             ui::MenuItem::new(ui::l("关于", "About"), 17, 0),
         ]);
@@ -1229,7 +1413,11 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("时间", "Time"), 12, 0),
             ui::MenuItem::new(ui::l("个性化", "Personalization"), 13, 0),
             ui::MenuItem::new(ui::l("应用", "Apps"), 14, 0),
+<<<<<<< integration
             ui::MenuItem::new(ui::l("快捷键", "Shortcuts"), 15, 0),
+=======
+            ui::MenuItem::new(ui::l("通知", "Notifications"), 15, 0),
+>>>>>>> pr-140
             ui::MenuItem::new(ui::l("更新", "Update"), 16, 0),
         ]);
     } else {
@@ -1240,7 +1428,11 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("时间", "Time"), 12, 0),
             ui::MenuItem::new(ui::l("个性化", "Personalization"), 13, 0),
             ui::MenuItem::new(ui::l("应用", "Apps"), 14, 0),
+<<<<<<< integration
             ui::MenuItem::new(ui::l("快捷键", "Shortcuts"), 15, 0),
+=======
+            ui::MenuItem::new(ui::l("通知", "Notifications"), 15, 0),
+>>>>>>> pr-140
             ui::MenuItem::new(ui::l("更新", "Update"), 16, 0),
         ]);
     }
@@ -1393,8 +1585,16 @@ pub extern "C" fn _start() -> ! {
         updates: [sys::UpdateInfo::zeroed(); MAX_ROWS],
         n_updates: 0,
         pending_update: None,
+<<<<<<< integration
         hk: None,
         hk_capture: None,
+=======
+        notify_perm: [sinfo::NotifyPerm::EMPTY; sinfo::NOTIFY_APP_MAX],
+        n_notify: 0,
+        notify_unread: 0,
+        notify_total: 0,
+        notify_version: 0,
+>>>>>>> pr-140
     };
 
     ui::set_layout(cw, ch, DESIGN_W, DESIGN_H);
@@ -1409,7 +1609,11 @@ pub extern "C" fn _start() -> ! {
     s.install_ok = sinfo::install_available(sys_port);
     load_stats(sys_port, &mut s.st);
     s.n_tasks = load_tasks(sys_port, &mut s.tasks);
+<<<<<<< integration
     s.hk = sinfo::hotkeys(sys_port);
+=======
+    load_notify(sys_port, &mut s);
+>>>>>>> pr-140
     draw(&mut win, &s, &menu);
 
     let mut idle = 0u32;
@@ -1564,6 +1768,17 @@ pub extern "C" fn _start() -> ! {
             } else if s.page == Page::Update && s.pending_update.is_none() {
                 refresh_updates(&mut s);
                 draw(&mut win, &s, &menu);
+            } else if s.page == Page::Notify {
+                let old_ver = s.notify_version;
+                let old_unread = s.notify_unread;
+                let old_total = s.notify_total;
+
+                load_notify(sys_port, &mut s);
+                if s.notify_version != old_ver || s.notify_unread != old_unread
+                    || s.notify_total != old_total
+                {
+                    draw(&mut win, &s, &menu);
+                }
             }
         }
         /* B-36: one tick per iteration, so the `idle >= 40` refresh above
@@ -1598,6 +1813,9 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                 }
                 if *p == Page::Update {
                     refresh_updates(s);
+                }
+                if *p == Page::Notify {
+                    load_notify(sys_port, s);
                 }
                 return;
             }
@@ -1809,6 +2027,7 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                 }
             }
         }
+<<<<<<< integration
         Page::Hotkeys => {
             for i in 0..sinfo::HOTKEY_ACTIONS {
                 let row_y = hotkey_row_y(i);
@@ -1865,6 +2084,71 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                                 _ => "重置快捷键失败",
                             };
                         }
+=======
+        Page::Notify => {
+            if in_rect(x, y, notify_test_rect()) {
+                let time_hm = match sys::localtime() {
+                    Some(t) => (t.hour as u16) * 60 + t.minute as u16,
+                    None => 0xFFFF,
+                };
+                s.note = match sinfo::notify_post(
+                    sys_port,
+                    sinfo::NOTIFY_APP_SETTINGS,
+                    "测试通知",
+                    "这是一条来自设置应用的测试通知",
+                    time_hm,
+                ) {
+                    Some(r) => match r.status {
+                        0 => ui::l("测试通知已发送（将弹出）", "Test notification sent (will pop up)"),
+                        1 => ui::l("设置应用为静默权限：仅记录历史", "Settings is silent: history only"),
+                        2 => ui::l("设置应用通知已被拒绝：未发送", "Settings notifications are denied"),
+                        _ => ui::l("通知参数无效", "Invalid notification"),
+                    },
+                    None => ui::l("发送通知失败", "Failed to send notification"),
+                };
+                load_notify(sys_port, s);
+                return;
+            }
+            if in_rect(x, y, notify_readall_rect()) {
+                if sinfo::notify_mark_all_read(sys_port).is_some() {
+                    s.note = ui::l("已将全部通知标为已读", "All notifications marked read");
+                }
+                load_notify(sys_port, s);
+                return;
+            }
+            if in_rect(x, y, notify_clear_rect()) {
+                if sinfo::notify_clear_history(sys_port).is_some() {
+                    s.note = ui::l("已清空通知历史", "Notification history cleared");
+                }
+                load_notify(sys_port, s);
+                return;
+            }
+            if in_rect(x, y, notify_reset_rect()) {
+                if sinfo::notify_reset_perms(sys_port).is_some() {
+                    s.note = ui::l("已恢复默认通知权限（全部允许）", "Notification permissions reset to allow");
+                }
+                load_notify(sys_port, s);
+                return;
+            }
+            for i in 0..s.n_notify.min(sinfo::NOTIFY_APP_MAX) {
+                for m in 0..3usize {
+                    if in_rect(x, y, notify_mode_rect(i, m)) {
+                        let p = s.notify_perm[i];
+                        if let Some(r) = sinfo::notify_set_perm(sys_port, p.app, m as u8) {
+                            s.note = if r.status == 0 {
+                                match m {
+                                    0 => ui::l("已允许该应用弹出通知", "Popup notifications allowed"),
+                                    1 => ui::l("已设为静默：仅记录历史", "Silent: history only"),
+                                    _ => ui::l("已拒绝该应用通知", "Notifications denied"),
+                                }
+                            } else {
+                                ui::l("通知权限未改变", "Permission unchanged")
+                            };
+                        } else {
+                            s.note = ui::l("无法修改通知权限", "Could not change permission");
+                        }
+                        load_notify(sys_port, s);
+>>>>>>> pr-140
                         return;
                     }
                 }
