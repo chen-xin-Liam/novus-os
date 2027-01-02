@@ -88,3 +88,57 @@ pub extern "C" fn novus_rs_ed25519_verify(
         0
     }
 }
+/// Ed25519 public key derivation: writes the 32-byte public key for
+/// `seed` to `out`. Returns 1 on success, 0 on null pointers.
+#[no_mangle]
+pub extern "C" fn novus_rs_ed25519_public_key(out: *mut u8, seed: *const u8) -> u32 {
+    if out.is_null() || seed.is_null() {
+        return 0;
+    }
+    let seed_ref: &[u8; 32] = unsafe { &*(seed as *const [u8; 32]) };
+    let pk = ed25519::ed25519_public_key(seed_ref);
+    unsafe {
+        let dst = slice::from_raw_parts_mut(out, 32);
+        let mut i = 0usize;
+        while i < 32 {
+            dst[i] = pk[i];
+            i += 1;
+        }
+    }
+    1
+}
+
+/// Ed25519 signing: writes a 64-byte signature over `msg` under `seed`
+/// to `sig`. Returns 1 on success, 0 on null pointers. The seed is the
+/// 32-byte private key seed used by the SSH host key path; callers keep
+/// it in key storage and never expose it on the wire.
+#[no_mangle]
+pub extern "C" fn novus_rs_ed25519_sign(
+    sig: *mut u8,
+    msg: *const u8,
+    msg_len: usize,
+    seed: *const u8,
+) -> u32 {
+    if sig.is_null() || seed.is_null() {
+        return 0;
+    }
+    let seed_ref: &[u8; 32] = unsafe { &*(seed as *const [u8; 32]) };
+    let msg_ref: &[u8] = if msg_len == 0 {
+        &[]
+    } else if msg.is_null() {
+        return 0;
+    } else {
+        unsafe { slice::from_raw_parts(msg, msg_len) }
+    };
+    let mut s = [0u8; 64];
+    ed25519::ed25519_sign(&mut s, msg_ref, seed_ref);
+    unsafe {
+        let dst = slice::from_raw_parts_mut(sig, 64);
+        let mut i = 0usize;
+        while i < 64 {
+            dst[i] = s[i];
+            i += 1;
+        }
+    }
+    1
+}
