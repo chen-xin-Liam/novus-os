@@ -425,6 +425,7 @@ OPTIONAL_SHELL = (
     "browser-url-oracle-selftest.sh",
     "shell-glob-selftest.sh",
     "tz-selftest.sh",
+    "pkgdep-selftest.sh",
     "net-tcp-selftest.sh",
     "dns-selftest.sh",
     # The DHCP client: BROADCAST flag while unconfigured, pad-only option

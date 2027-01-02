@@ -17,7 +17,7 @@ const DEV_UPDATE_PUBKEY: [u8; 32] = [
     0x90, 0x1f, 0x85, 0x3a, 0xe6, 0x95, 0xbe, 0xd7, 0xe0, 0xe3, 0x91, 0x0b, 0xad, 0x04, 0x96, 0x64,
 ];
 
-fn update_pubkey() -> Option<[u8; 32]> {
+pub(super) fn update_pubkey() -> Option<[u8; 32]> {
     let hex = env!("NOVU_RELEASE_PUBKEY").as_bytes();
     if hex.is_empty() { return Some(DEV_UPDATE_PUBKEY); }
     if hex.len() != 64 { return None; }
