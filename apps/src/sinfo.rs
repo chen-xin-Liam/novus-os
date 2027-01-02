@@ -33,6 +33,8 @@ pub const REQ_TERMS: u16 = 0x0321;
 pub const RSP_TERMS: u16 = 0x0322;
 pub const REQ_COMPONENT: u16 = 0x0323;
 pub const RSP_COMPONENT: u16 = 0x0324;
+pub const REQ_DOCK: u16 = 0x0327;
+pub const RSP_DOCK: u16 = 0x0328;
 pub const REQ_MONITOR: u16 = 0x0325;
 pub const RSP_MONITOR: u16 = 0x0326;
 
@@ -342,6 +344,70 @@ pub struct Theme {
 pub const THEME_ACCENT: u8 = 0;
 pub const THEME_WALLPAPER: u8 = 1;
 pub const THEME_MODE: u8 = 2;
+
+/// Dock shell configuration (sysinfo_dock_rsp_t).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DockConfig {
+    pub version: u32,
+    pub align: u8,
+    pub size: u8,
+    pub opacity: u8,
+    pub auto_hide: u8,
+    pub show_search: u8,
+    pub show_tray: u8,
+    pub show_clock: u8,
+    pub show_dots: u8,
+    pub pad: [u8; 4],
+}
+
+pub const DOCK_ALIGN_CENTER: u8 = 0;
+pub const DOCK_ALIGN_LEFT: u8 = 1;
+pub const DOCK_ALIGN_RIGHT: u8 = 2;
+pub const DOCK_SIZE_SMALL: u8 = 0;
+pub const DOCK_SIZE_MEDIUM: u8 = 1;
+pub const DOCK_SIZE_LARGE: u8 = 2;
+pub const DOCK_GLASS: u8 = 0;
+pub const DOCK_FROSTED: u8 = 1;
+pub const DOCK_SOLID: u8 = 2;
+pub const DOCK_SET_ALIGN: u8 = 0;
+pub const DOCK_SET_SIZE: u8 = 1;
+pub const DOCK_SET_OPACITY: u8 = 2;
+pub const DOCK_SET_AUTO_HIDE: u8 = 3;
+pub const DOCK_SET_SHOW_SEARCH: u8 = 4;
+pub const DOCK_SET_SHOW_TRAY: u8 = 5;
+pub const DOCK_SET_SHOW_CLOCK: u8 = 6;
+pub const DOCK_SET_SHOW_DOTS: u8 = 7;
+pub const DOCK_SET_RESET: u8 = 8;
+
+#[repr(C)]
+struct DockReq {
+    id: u8,
+    pad: [u8; 3],
+    value: u32,
+}
+
+/// Current dock shell configuration.
+pub fn dock(port: u64) -> Option<DockConfig> {
+    let req = DockReq {
+        id: 0,
+        pad: [0; 3],
+        value: 0,
+    };
+
+    query(port, REQ_DOCK, ipc::bytes_of(&req), RSP_DOCK)?.read()
+}
+
+/// Apply one dock setting: DOCK_SET_* with the new value.
+pub fn set_dock(port: u64, id: u8, value: u32) -> Option<DockConfig> {
+    let req = DockReq {
+        id,
+        pad: [0; 3],
+        value,
+    };
+
+    query(port, REQ_DOCK, ipc::bytes_of(&req), RSP_DOCK)?.read()
+}
 
 pub const MODE_LIGHT: u32 = 0;
 pub const MODE_DARK: u32 = 1;
