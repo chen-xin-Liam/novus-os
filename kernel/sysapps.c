@@ -33,6 +33,13 @@
 /* A single system app is never this large; the bound keeps a corrupt size
  * from turning a load into an arbitrary-size allocation. */
 #define SYSAPP_IMG_MAX (8u * 1024u * 1024u)
+/* The desktop image's system volume is a fixed 8 MiB and also carries the
+ * ~3.5 MiB Unicode font. Seeding every built-in app there used to fill the
+ * volume to the last block, so the first-run wizard could not save terms or
+ * the account (finishing with -35 / ENOSPC). Keep 2 MiB of headroom for the
+ * wizard and user data; apps that do not fit stay on the embedded blob and
+ * the launcher already falls back to it. */
+#define SYSAPP_RESERVE_BLOCKS 512u
 static UINT8 g_img[SYSAPP_CAP] __attribute__((section(".data")));
 static UINT8 g_check[4096] __attribute__((section(".data")));
 
@@ -124,6 +131,7 @@ int sysapps_seed(void) {
     UINT8      *img;
     void       *block = 0;
     int         rc = 0;
+    int         created = 0;
 
     if (name == 0) {
       continue;
@@ -154,6 +162,7 @@ int sysapps_seed(void) {
       kfree_ptr(&block);
       continue;
     }
+    sysapps_leaf(leaf, name);
     ino = novusfs_lookup_path(fs, fs->sb.root_inode, path);
     if (ino != 0u) {
       UINT64 have = 0u;
@@ -185,17 +194,34 @@ int sysapps_seed(void) {
           continue;
         }
       }
+    }
+    {
+      UINT64 data_blocks = ((UINT64)len + NOVUSFS_BLOCK_SIZE - 1u) /
+                           NOVUSFS_BLOCK_SIZE;
+      UINT64 map_blocks = 1u + (data_blocks + 510u) / 511u +
+                          (data_blocks + (512u * 512u) - 1u) / (512u * 512u);
+      UINT64 need = data_blocks + map_blocks;
+      UINT64 free_blocks = novusfs_balloc_free_count(fs);
+
+      if (free_blocks < need + (UINT64)SYSAPP_RESERVE_BLOCKS) {
+        kputs("[SYSAPP] leaving ");
+        kputs(path);
+        kputs(" in the image: space reserved for user data\n");
+        kfree_ptr(&block);
+        continue;
+      }
+    }
+    if (ino != 0u) {
       /* A different image of the same program. The launcher runs the file,
        * so a new build has to replace it rather than leave the old code
        * behind; unlink first so a shorter image cannot keep a stale tail. */
-      sysapps_leaf(leaf, name);
       (void)novusfs_unlink(fs, dir, leaf);
       ino = 0u;
-    } else {
-      sysapps_leaf(leaf, name);
+      created = 1;
     }
     if (ino == 0u) {
       ino = novusfs_creat(fs, dir, leaf);
+      created = ino != 0u;
     }
     /* Straight-through, like the font injection: these images are several
      * times larger than the 256 KiB redo ring, and a one-shot factory write
@@ -209,6 +235,12 @@ int sysapps_seed(void) {
     }
     kfree_ptr(&block);
     if (rc != 0) {
+      /* A failed direct write leaves the freshly created inode behind as a
+       * zero-length file; remove it so a later launch does not spend a stat
+       * on a stub and so the directory stops filling with unusable entries. */
+      if (created) {
+        (void)novusfs_unlink(fs, dir, leaf);
+      }
       kputs("[SYSAPP] cannot write ");
       kputs(path);
       kputs("\n");

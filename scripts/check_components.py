@@ -114,8 +114,8 @@ def run_checks() -> tuple[bool, str]:
     build_rs = text_of("apps/build.rs")
     sinfo_rs = text_of("apps/src/sinfo.rs")
     install_rs = text_of("apps/src/install.rs")
-    oobe_rs = text_of("apps/src/bin/oobe.rs")
-    setup_rs = text_of("apps/src/bin/setup.rs")
+    oobe_rs = text_of("apps/src/bin/oobe/main.rs")
+    setup_rs = text_of("apps/src/bin/setup/main.rs")
     check("rust-modules",
           "pub mod components;" in lib_rs and "pub mod terms_text;" in lib_rs,
           "apps/src/lib.rs exposes generated modules")

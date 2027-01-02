@@ -67,6 +67,12 @@ VOID novus_rs_sha512(const UINT8 *data, UINT64 len, UINT8 *out);
 UINT32 novus_rs_ed25519_verify(const UINT8 *sig, const UINT8 *msg,
                                UINT64 msg_len, const UINT8 *pubkey);
 
+/* Ed25519 public key derivation and signing for the built-in SSH host
+ * key path. `out` is 32 bytes; `sig` is 64 bytes; `seed` is the 32-byte
+ * private key seed. Both return 1 on success, 0 on null input. */
+UINT32 novus_rs_ed25519_public_key(UINT8 *out, const UINT8 *seed);
+UINT32 novus_rs_ed25519_sign(UINT8 *sig, const UINT8 *msg, UINT64 msg_len,
+                             const UINT8 *seed);
 /* Rust panic landing pad, provided by the C side (kernel/pmm.c): print
  * the raw message bytes and halt. Must never return. */
 VOID novus_rs_panic_hook(const UINT8 *msg, UINT64 len) __attribute__((noreturn));
