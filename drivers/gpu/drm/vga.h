@@ -23,6 +23,7 @@ int  vga_log_off(void);
 void vga_boot_status(const char *init, const char *load); /* bottom-right hint */
 void vga_con_out(const UINT8 *buf, UINT32 len);
 UINT32 vga_con_read(UINT8 *buf, UINT32 len);
+void vga_con_feed_key(UINT32 key, UINT8 mods);
 
 /* B-19: the measured cost of one CRTC port access, and whether the hardware
  * cursor was given up because that cost is pathological. */
