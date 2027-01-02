@@ -7,6 +7,7 @@
 #include "serial.h"
 #include "klog.h"
 #include "vga_font.h"
+#include "nd_input.h"
 
 #define VGA_WIDTH  80
 #define VGA_HEIGHT 25
@@ -639,5 +640,71 @@ void vga_boot_status(const char *init, const char *load) {
   for (UINTN i = 0u; i < n; i++) {
     VGA_MEM[(VGA_HEIGHT - 1u) * VGA_WIDTH + col + i] =
       vga_entry(line[i], 0x0Au); /* bright green status */
+  }
+}
+
+/* Feed a key event from the USB HID boot keyboard into the text console
+ * queue (graphics/nd_input.c is not compiled in the text-only editions,
+ * so gfxstub.c routes nd_input_feed_key() here). */
+void vga_con_feed_key(UINT32 key, UINT8 mods) {
+  if (key == ND_KEY_ENTER || key == (UINT32)'\n' || key == (UINT32)'\r') {
+    kbd_push(0x0du);
+    return;
+  }
+  if (key == ND_KEY_TAB) {
+    kbd_push(0x09u);
+    return;
+  }
+  if (key == ND_KEY_BACK) {
+    kbd_push(0x08u);
+    return;
+  }
+  if (key == ND_KEY_ESC) {
+    kbd_push(0x1Bu);
+    return;
+  }
+  if (key == ND_KEY_DELETE) {
+    kbd_push(0x1Bu); kbd_push('['); kbd_push('3'); kbd_push('~');
+    return;
+  }
+  if (key == ND_KEY_LEFT || key == ND_KEY_RIGHT ||
+      key == ND_KEY_UP || key == ND_KEY_DOWN ||
+      key == ND_KEY_HOME || key == ND_KEY_END) {
+    char c = (key == ND_KEY_LEFT) ? 'D' : (key == ND_KEY_RIGHT) ? 'C'
+           : (key == ND_KEY_UP) ? 'A' : (key == ND_KEY_DOWN) ? 'B'
+           : (key == ND_KEY_HOME) ? 'H' : 'F';
+    kbd_push(0x1Bu); kbd_push('['); kbd_push((UINT8)c);
+    return;
+  }
+  if (key >= ND_KEY_BASE) {
+    return;
+  }
+  if ((mods & ND_MOD_CTRL) != 0u) {
+    UINT32 c = key;
+    if (c >= 'a' && c <= 'z') {
+      kbd_push((UINT8)(c - 'a' + 1u));
+    } else if (c >= 'A' && c <= 'Z') {
+      kbd_push((UINT8)(c - 'A' + 1u));
+    }
+    return;
+  }
+  if (key < 0x20u) {
+    return;
+  }
+  /* UTF-8 encode so CJK / non-ASCII input survives the console queue. */
+  if (key < 0x80u) {
+    kbd_push((UINT8)key);
+  } else if (key < 0x800u) {
+    kbd_push((UINT8)(0xC0u | (key >> 6u)));
+    kbd_push((UINT8)(0x80u | (key & 0x3Fu)));
+  } else if (key < 0x10000u) {
+    kbd_push((UINT8)(0xE0u | (key >> 12u)));
+    kbd_push((UINT8)(0x80u | ((key >> 6u) & 0x3Fu)));
+    kbd_push((UINT8)(0x80u | (key & 0x3Fu)));
+  } else {
+    kbd_push((UINT8)(0xF0u | (key >> 18u)));
+    kbd_push((UINT8)(0x80u | ((key >> 12u) & 0x3Fu)));
+    kbd_push((UINT8)(0x80u | ((key >> 6u) & 0x3Fu)));
+    kbd_push((UINT8)(0x80u | (key & 0x3Fu)));
   }
 }
