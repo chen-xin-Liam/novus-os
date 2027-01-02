@@ -10,6 +10,7 @@
 #define NOVUS_USB_H
 
 #include "uefi.h"
+#include "novus/usb_class.h"
 
 /* Probe PCI for an xHCI controller, enumerate mass-storage devices and
  * register them in the block layer. Never fatal: a failure leaves the
@@ -59,10 +60,28 @@ void usb_hid_stats(UINT32 *mice, UINT32 *reports);
 #define USB_INFO_STORAGE  1u
 #define USB_INFO_KEYBOARD 2u
 #define USB_INFO_MOUSE    3u
+#define USB_INFO_HUB      4u
+#define USB_INFO_SERIAL   5u
+#define USB_INFO_HID      6u   /* generic HID: tablet/gamepad/consumer/other */
+#define USB_INFO_AUDIO    7u
+#define USB_INFO_VIDEO    8u
+#define USB_INFO_PRINTER  9u
+#define USB_INFO_NETWORK  10u
+#define USB_INFO_WIRELESS 11u
+#define USB_INFO_IMAGE    12u
+#define USB_INFO_COMPOSITE 13u
+#define USB_INFO_VENDOR   14u
+#define USB_INFO_OTHER    15u
 
-/* HID interface protocols from the HID class spec. */
+/* HID interface protocols from the HID class spec, plus the generic
+ * subtypes recognised from the report descriptor's application usage. */
 #define USB_HID_KEYBOARD 1u
 #define USB_HID_MOUSE    2u
+#define USB_HID_OTHER    3u
+#define USB_HID_TOUCH    4u
+#define USB_HID_GAMEPAD  5u
+#define USB_HID_CONSUMER 6u
+#define USB_HID_TABLET   7u
 
 typedef struct {
   UINT8  kind;       /* USB_INFO_*, 0 when the device is not one of them */
@@ -70,6 +89,19 @@ typedef struct {
   UINT8  port;       /* xHCI root port the device is behind */
   UINT8  controller; /* index into the controller table */
   UINT64 sectors;    /* storage only */
+  /* Classification details (append-only; older fields keep their layout). */
+  UINT8  category;      /* USB_CAT_* */
+  UINT8  dev_class;     /* bDeviceClass from the device descriptor */
+  UINT8  dev_subclass;
+  UINT8  dev_protocol;
+  UINT8  iface_class;   /* matched interface class/subclass/protocol */
+  UINT8  iface_subclass;
+  UINT8  iface_protocol;
+  UINT8  hid_kind;      /* USB_HID_* when kind is KEYBOARD/MOUSE/HID */
+  UINT8  serial_kind;   /* USB_SERIAL_* when kind is SERIAL */
+  UINT8  pad;
+  UINT16 vendor;
+  UINT16 product;
 } usb_info_t;
 
 /* Read-only: the number of attached devices and one snapshot of a device.

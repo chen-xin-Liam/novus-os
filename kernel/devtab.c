@@ -493,14 +493,69 @@ static void add_usb(void) {
       scpy(name, sizeof(name), "USB Input Device (Keyboard)");
     } else if (info.kind == USB_INFO_MOUSE) {
       scpy(name, sizeof(name), "USB Input Device (Mouse)");
+    } else if (info.kind == USB_INFO_HID) {
+      if (info.hid_kind == USB_HID_GAMEPAD) {
+        scpy(name, sizeof(name), "USB Input Device (Gamepad)");
+      } else if (info.hid_kind == USB_HID_CONSUMER) {
+        scpy(name, sizeof(name), "USB Input Device (Consumer Control)");
+      } else if (info.hid_kind == USB_HID_TABLET) {
+        scpy(name, sizeof(name), "USB Input Device (Tablet)");
+      } else if (info.hid_kind == USB_HID_TOUCH) {
+        scpy(name, sizeof(name), "USB Input Device (Touch)");
+      } else {
+        scpy(name, sizeof(name), "USB Input Device");
+      }
+    } else if (info.kind == USB_INFO_SERIAL) {
+      if (info.serial_kind == USB_SERIAL_CDC_ACM) {
+        scpy(name, sizeof(name), "USB Serial Device (CDC ACM)");
+      } else if (info.serial_kind == USB_SERIAL_FTDI) {
+        scpy(name, sizeof(name), "USB Serial Device (FTDI)");
+      } else if (info.serial_kind == USB_SERIAL_CP210X) {
+        scpy(name, sizeof(name), "USB Serial Device (CP210x)");
+      } else if (info.serial_kind == USB_SERIAL_CH340) {
+        scpy(name, sizeof(name), "USB Serial Device (CH340)");
+      } else if (info.serial_kind == USB_SERIAL_PL2303) {
+        scpy(name, sizeof(name), "USB Serial Device (PL2303)");
+      } else {
+        scpy(name, sizeof(name), "USB Serial Device");
+      }
+    } else if (info.kind == USB_INFO_HUB) {
+      scpy(name, sizeof(name), "USB Hub");
+    } else if (info.kind == USB_INFO_AUDIO) {
+      scpy(name, sizeof(name), "USB Audio Device");
+    } else if (info.kind == USB_INFO_VIDEO) {
+      scpy(name, sizeof(name), "USB Video Device");
+    } else if (info.kind == USB_INFO_PRINTER) {
+      scpy(name, sizeof(name), "USB Printing Support");
+    } else if (info.kind == USB_INFO_NETWORK) {
+      scpy(name, sizeof(name), "USB Network Adapter");
+    } else if (info.kind == USB_INFO_WIRELESS) {
+      scpy(name, sizeof(name), "USB Wireless Device");
+    } else if (info.kind == USB_INFO_IMAGE) {
+      scpy(name, sizeof(name), "USB Imaging Device");
+    } else if (info.kind == USB_INFO_COMPOSITE) {
+      scpy(name, sizeof(name), "USB Composite Device");
+    } else if (info.kind == USB_INFO_VENDOR) {
+      scpy(name, sizeof(name), "USB Vendor Device");
+    } else if (info.kind == USB_INFO_OTHER) {
+      scpy(name, sizeof(name), "USB Device");
     } else {
       continue; /* storage is listed under disk drives */
     }
-    if (hid < 0) {
-      hid = category(DEV_CAT_HID);
+    if (info.kind == USB_INFO_KEYBOARD || info.kind == USB_INFO_MOUSE ||
+        info.kind == USB_INFO_HID) {
+      if (hid < 0) {
+        hid = category(DEV_CAT_HID);
+      }
+      node_add((UINT16)hid, DEV_CAT_HID, DEV_KIND_USB, DEV_STATUS_OK,
+               (UINT8)i, name);
+    } else {
+      int usbc = category(DEV_CAT_USB);
+      UINT8 status = (info.kind == USB_INFO_SERIAL) ? DEV_STATUS_OK
+                                                     : DEV_STATUS_INFO;
+      node_add((UINT16)usbc, DEV_CAT_USB, DEV_KIND_USB, status,
+               (UINT8)i, name);
     }
-    node_add((UINT16)hid, DEV_CAT_HID, DEV_KIND_USB, DEV_STATUS_OK, (UINT8)i,
-             name);
   }
 }
 
@@ -732,6 +787,11 @@ static const char *location_of(int dev, char *b, UINT32 cap) {
     if (usb_device_info((UINTN)g_node[dev].idx, &info) == 0) {
       sdec_at(num, sizeof(num), info.port);
       scat(b, cap, num);
+      if (info.category != 0u) {
+        scat(b, cap, " (");
+        scat(b, cap, usb_class_name(info.category));
+        scat(b, cap, ")");
+      }
     }
     return b;
   }
@@ -796,9 +856,37 @@ static void hwid_of(int dev, char *b, UINT32 cap) {
   case DEV_KIND_FIRMWARE:
     scpy(b, cap, "ACPI\\FACP");
     return;
-  case DEV_KIND_USB:
+  case DEV_KIND_USB: {
+    usb_info_t info;
+    char       t[16];
+
+    if (usb_device_info((UINTN)g_node[dev].idx, &info) == 0) {
+      scpy(b, cap, "USB\\VID_");
+      shex(t, sizeof(t), info.vendor, 4);
+      scat(b, cap, t);
+      scat(b, cap, "&PID_");
+      shex(t, sizeof(t), info.product, 4);
+      scat(b, cap, t);
+      scat(b, cap, "&CLASS_");
+      shex(t, sizeof(t), (info.iface_class != 0u) ? info.iface_class
+                                                   : info.dev_class, 2);
+      scat(b, cap, t);
+      if (info.kind == USB_INFO_SERIAL) {
+        scat(b, cap, "&SER_");
+        shex(t, sizeof(t), info.serial_kind, 2);
+        scat(b, cap, t);
+      } else if (info.kind == USB_INFO_HID ||
+                 info.kind == USB_INFO_KEYBOARD ||
+                 info.kind == USB_INFO_MOUSE) {
+        scat(b, cap, "&HID_");
+        shex(t, sizeof(t), info.hid_kind, 2);
+        scat(b, cap, t);
+      }
+      return;
+    }
     scpy(b, cap, "USB\\VID_0000&PID_0000");
     return;
+  }
   case DEV_KIND_PS2:
     scpy(b, cap, (g_node[dev].idx == 0u) ? "ACPI\\PNP0303" : "ACPI\\PNP0F13");
     return;

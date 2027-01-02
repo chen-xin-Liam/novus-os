@@ -18,6 +18,7 @@ REQUIRED_SHELL = (
 )
 OPTIONAL_SHELL = (
     "boot-cfg-selftest.sh",
+    "usb-class-selftest.sh",
     "nuc-selftest.sh", "novusfs-super-selftest.sh", "novusfs-wal-recovery-selftest.sh",
     "novusfs-trim-selftest.sh",
     "novusfs-merkle-selftest.sh",

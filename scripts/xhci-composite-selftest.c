@@ -64,5 +64,55 @@ int main(void) {
   CHECK(!usb_defer_take(&g_hc[1].deferred, 1, 3, 1, &code, &resid));
   CHECK(usb_defer_take(&g_hc[0].deferred, 1, 3, 1, &code, &resid));
   CHECK(code == 1 && resid == 4);
+
+  /* Shared class recognition through the real xHCI parse_config path. */
+  {
+    static const UINT8 cfg_msc[] = {
+      9,2,32,0,1,1,0,0x80,50,
+      9,4,0,0,2,0x08,0x06,0x50,0,
+      7,5,0x81,2,0,2,0, 7,5,0x02,2,0,2,0
+    };
+    static const UINT8 cfg_cdc[] = {
+      9,2,75,0,2,1,0,0x80,50,
+      9,4,0,0,1,0x02,0x02,0x01,0, 7,5,0x83,3,16,0,16,
+      9,4,1,0,2,0x0A,0,0,0, 7,5,0x82,2,64,0,0, 7,5,0x02,2,64,0,0
+    };
+    static const UINT8 cfg_bridge[] = {
+      9,2,32,0,1,1,0,0xFF,0,
+      9,4,0,0,2,0xFF,0,0,0,
+      7,5,0x81,2,64,0,0, 7,5,0x02,2,64,0,0
+    };
+    static const UINT8 cfg_audio[] = {
+      9,2,32,0,1,1,0,0x80,50,
+      9,4,0,0,1,0x01,1,0,0, 7,5,0x81,1,16,0,4,
+      7,5,0x82,1,16,0,4
+    };
+    usb_t nu;
+
+    memset(&nu, 0, sizeof(nu));
+    nu.vendor = 0x0582u; nu.product = 0x5560u; nu.iface_class = 0;
+    CHECK(parse_config(&nu, cfg_msc, sizeof(cfg_msc)) == 0);
+    CHECK(nu.kind == USB_KIND_STORAGE && nu.category == USB_CAT_STORAGE);
+    CHECK(nu.ep_in_num == 1u && nu.ep_out_num == 2u && nu.ep_in_mps == 512u);
+
+    memset(&nu, 0, sizeof(nu));
+    nu.vendor = 0x1234u; nu.product = 0x5678u;
+    CHECK(parse_config(&nu, cfg_cdc, sizeof(cfg_cdc)) == 0);
+    CHECK(nu.kind == USB_KIND_SERIAL && nu.category == USB_CAT_SERIAL);
+    CHECK(nu.serial_kind == USB_SERIAL_CDC_ACM);
+    CHECK(nu.serial_ep_int_num == 3u && nu.serial_ep_int_mps == 16u);
+    CHECK(nu.ep_in_num == 2u && nu.ep_out_num == 2u &&
+          nu.ep_in_mps == 64u && nu.ep_out_mps == 64u);
+
+    memset(&nu, 0, sizeof(nu));
+    nu.vendor = 0x0403u; nu.product = 0x6001u;
+    CHECK(parse_config(&nu, cfg_bridge, sizeof(cfg_bridge)) == 0);
+    CHECK(nu.kind == USB_KIND_SERIAL && nu.serial_kind == USB_SERIAL_FTDI);
+
+    memset(&nu, 0, sizeof(nu));
+    nu.vendor = 0x1234u; nu.product = 0x5678u;
+    CHECK(parse_config(&nu, cfg_audio, sizeof(cfg_audio)) == 0);
+    CHECK(nu.kind == USB_KIND_OTHER && nu.category == USB_CAT_AUDIO);
+  }
   return 0;
 }
