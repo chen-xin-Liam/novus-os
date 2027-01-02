@@ -294,6 +294,11 @@ void blkdev_idle_sweep(int irq_context);
  * automatic spin-down entirely. The default is BLKDEV_IDLE_SECONDS. */
 void   blkdev_set_idle_timeout(UINT32 seconds);
 UINT32 blkdev_idle_timeout(void);
+
+/* Cumulative successful whole-disk I/O bytes since boot, for the task
+ * manager's live disk throughput graph. Partition views are excluded so
+ * one transfer is never counted twice. */
+void blkdev_io_stats(UINT64 *read_bytes, UINT64 *write_bytes);
 #define BLKDEV_IDLE_SECONDS_DEFAULT 120u
 
 /* Flush and then stop every device that supports it, regardless of the

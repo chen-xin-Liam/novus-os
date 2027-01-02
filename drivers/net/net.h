@@ -54,6 +54,8 @@ struct netdev {
   UINT32   speed_mbps;
   UINT64   rx_pkts;
   UINT64   tx_pkts;
+  UINT64   rx_bytes;
+  UINT64   tx_bytes;
   UINT64   rx_err;
   UINT64   tx_err;
   UINT64   rx_drop;
@@ -88,6 +90,9 @@ void net_tick(void);
 int       net_count(void);
 netdev_t *net_dev(int i);
 netdev_t *net_active(void);
+/* Sum of received/transmitted Ethernet frame bytes over all registered
+ * devices since boot, for the task manager's live network graph. */
+void net_io_stats(UINT64 *rx_bytes, UINT64 *tx_bytes);
 const net_cfg_t *net_cfg(void);
 UINT8     net_dhcp_state(void);
 UINT32    net_dhcp_leased_ms(void);
