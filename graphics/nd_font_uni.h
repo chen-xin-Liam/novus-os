@@ -43,6 +43,27 @@ int  nd_font_load_ttf(struct novusfs_fs *fs);
 /* 32 glyph bytes (16 rows, big-endian) or NULL. *wide is 16 or 8. */
 const UINT8 *nd_glyph_find(UINT32 cp, UINT32 *wide);
 
+/* ---- built-in family selection -----------------------------------------
+ * The renderer ships four selectable faces: "sans" (Novus Sans, embedded
+ * Noto Sans SC outline with small-size grid fitting), "sans-bold" (same
+ * outlines, one pixel synthetic stem), "mono" (Novus Mono, Unifont 8/16
+ * monospace) and "mono-compact" (the legacy 5x7 6 px console face).
+ * A user-supplied face in /Novus/font can be selected as "user". */
+UINT32 nd_font_face_count(void);
+const char *nd_font_face_id(UINT32 index);
+const char *nd_font_face_label(UINT32 index);
+int  nd_font_select(const char *id);
+int  nd_font_select_index(UINT32 index);
+const char *nd_font_current_id(void);
+const char *nd_font_current_label(void);
+
+/* Give the kernel a pointer to the embedded outline face bytes and then
+ * activate the default or the /Novus/fonts/font.cfg choice. Host tests
+ * supply a mapped copy of the committed font instead of the assembly
+ * blob; fs may be NULL to skip the on-disk choice. */
+void nd_font_set_builtin_face(const UINT8 *data, UINT64 size);
+void nd_font_init_builtin(struct novusfs_fs *fs);
+
 /* Antialiased coverage map for the same codepoint (16 rows x 16 nibbles,
  * 128 bytes, high nibble is the even column) when the outline face covers
  * it, else NULL. */

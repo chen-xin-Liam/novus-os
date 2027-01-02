@@ -1661,8 +1661,13 @@ void nd_input_init(void) {
   }
 
   {
+    nd_surface_t *cv = nd_canvas();
     const nd_display_t *d = nd_display();
-    if (d != 0 && d->available) {
+
+    if (cv != 0 && cv->w > 0 && cv->h > 0) {
+      w = cv->w;
+      h = cv->h;
+    } else if (d != 0 && d->available) {
       w = (INT32)d->width;
       h = (INT32)d->height;
     }
@@ -2334,9 +2339,12 @@ static void mouse_byte(UINT8 b) {
 
 static void vm_mouse_poll(void) {
   UINT32 guard = 32;
+  nd_surface_t *cv = nd_canvas();
   const nd_display_t *d = nd_display();
-  INT32 w = d && d->available ? (INT32)d->width : 1024;
-  INT32 h = d && d->available ? (INT32)d->height : 768;
+  INT32 w = (cv && cv->w > 0) ? cv->w
+                              : (d && d->available ? (INT32)d->width : 1024);
+  INT32 h = (cv && cv->h > 0) ? cv->h
+                              : (d && d->available ? (INT32)d->height : 768);
   /* Do not fight the relative device in the same frame. A stale absolute
    * report (in a VM that is often the top-left corner) would otherwise
    * cancel the PS/2 movement just collected. The gate is per frame, not
@@ -2402,10 +2410,14 @@ static void vm_mouse_poll(void) {
 static void nd_commit_move(INT32 dx, INT32 dy) {
   INT32 w = 1024;
   INT32 h = 768;
+  nd_surface_t *cv = nd_canvas();
   const nd_display_t *d = nd_display();
   nd_event_t ev;
 
-  if (d != 0 && d->available) {
+  if (cv != 0 && cv->w > 0 && cv->h > 0) {
+    w = cv->w;
+    h = cv->h;
+  } else if (d != 0 && d->available) {
     w = (INT32)d->width;
     h = (INT32)d->height;
   }

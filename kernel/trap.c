@@ -50,6 +50,7 @@
 #include "net.h"
 #include "net_http.h"
 #include "svc.h"
+#include "service_mgr.h"
 #include "uid.h"
 
 /* The service operation numbers live in svc.h: the numbers did not change,
@@ -1874,6 +1875,60 @@ static void sys_smbd_call(trap_frame_t *f) {
   f->rax = (UINT64)-1;
 }
 
+/* SYS_SVCMGR: self-hosted service manager.
+ * op 0 count, 1 status(index, ptr, len), 2 start(index, port),
+ * 3 stop(index), 4 set_autostart(index, on), 5 set_port(index, port),
+ * 6 restart(index, port). */
+static void sys_svcmgr_call(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT32 op = (UINT32)f->rdi;
+  UINT32 idx = (UINT32)f->rsi;
+
+  if (op == 0u) {
+    f->rax = (UINT64)service_mgr_count();
+    return;
+  }
+  if (op == 1u) {
+    svc_mgr_status_t st;
+    INT64 rc = service_mgr_get_status(idx, &st);
+    if (rc != SVC_MGR_OK) {
+      f->rax = (UINT64)rc;
+      return;
+    }
+    if (t == NULL || f->rcx < sizeof(st) || f->rdx == 0u) {
+      f->rax = (UINT64)(INT64)SVC_MGR_EINVAL;
+      return;
+    }
+    if (user_copy(t->cr3, f->rdx, &st, sizeof(st), 1) != 0) {
+      f->rax = (UINT64)(INT64)SVC_MGR_EFAIL;
+      return;
+    }
+    f->rax = 0u;
+    return;
+  }
+  if (op == 2u) {
+    f->rax = (UINT64)service_mgr_start(idx, (UINT16)f->rdx);
+    return;
+  }
+  if (op == 3u) {
+    f->rax = (UINT64)service_mgr_stop(idx);
+    return;
+  }
+  if (op == 4u) {
+    f->rax = (UINT64)service_mgr_set_autostart(idx, f->rdx != 0u);
+    return;
+  }
+  if (op == 5u) {
+    f->rax = (UINT64)service_mgr_set_port(idx, (UINT16)f->rdx);
+    return;
+  }
+  if (op == 6u) {
+    f->rax = (UINT64)service_mgr_restart(idx, (UINT16)f->rdx);
+    return;
+  }
+  f->rax = (UINT64)(INT64)SVC_MGR_EINVAL;
+}
+
 /* Serial console for the no-graphics shell. op 0 writes a byte buffer to
  * COM1 (raw: the driver turns '\\n' into CRLF); op 1 drains the RX queue
  * into a buffer, non-blocking, and returns the byte count (0 when empty).
@@ -2269,10 +2324,11 @@ static void sys_localtime(trap_frame_t *f) {
       user_copy(t->cr3, f->rdi, &now, sizeof(now), 1) == 0) f->rax = 0;
 }
 
-/* The renderer may be using a TrueType face whose ASCII advance is not the
- * bitmap font's 6 px (Noto Sans SC gives 8 px for 'A'). Applications that
- * place a caret or wrap a line need the same advance the renderer uses, so
- * publish the first 256 codepoints once instead of guessing. */
+/* The renderer may be using an outline face whose ASCII advance is not the
+ * bitmap font's 6 px (Novus Sans gives 10 px for 'A'), or a built-in mono
+ * face whose ASCII cell is 8 px. Applications that place a caret or wrap a
+ * line need the same advance the renderer uses, so publish the first 256
+ * codepoints once instead of guessing. */
 static void sys_font_table(trap_frame_t *f) {
   static int  logged;
   UINT16      table[256];
@@ -2439,6 +2495,7 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_NETPROTO, "netproto", sys_netproto_call},
     {SYS_FTPD, "ftpd", sys_ftpd_call},
     {SYS_SMBD, "smbd", sys_smbd_call},
+    {SYS_SVCMGR, "svcmgr", sys_svcmgr_call},
     {SYS_DMESG, "dmesg", sys_dmesg},
     {SYS_LSEEK, "lseek", sys_fs_lseek},
     {SYS_PS, "ps", sys_ps},

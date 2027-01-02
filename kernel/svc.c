@@ -141,6 +141,7 @@ const svc_op_desc_t g_svc_ops[SVC_OP_MAX + 1u] = {
     [SYS_NETPROTO] = {SYS_NETPROTO, "netproto", UID_CAP_NET, 1u, SVC_A_OPAQUE, 0u},
     [SYS_FTPD] = {SYS_FTPD, "ftpd", UID_CAP_NET, 1u, SVC_A_OPAQUE, 0u},
     [SYS_SMBD] = {SYS_SMBD, "smbd", UID_CAP_NET, 1u, SVC_A_OPAQUE, 0u},
+    [SYS_SVCMGR] = {SYS_SVCMGR, "svcmgr", UID_CAP_DIAG, 1u, SVC_A_OPAQUE, 0u},
 };
 
 UINT32 svc_call_count(void) { return g_svc_calls; }
@@ -172,6 +173,7 @@ int svc_sandbox_denies(UINT32 flags, UINT32 op) {
       case SYS_TRUNCATE: case SYS_FTRUNCATE: case SYS_RMDIR:
       case SYS_MOUNT: case SYS_UMOUNT: case SYS_SETUP:
       case SYS_POWEROFF: case SYS_REBOOT: case SYS_SESSION:
+      case SYS_SVCMGR:
         return 1;
       default: break;
     }

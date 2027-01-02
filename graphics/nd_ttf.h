@@ -48,6 +48,14 @@ UINT32 nd_ttf_advance(UINT32 cp);
  * face in place. */
 int nd_ttf_load_image(const UINT8 *data, UINT64 size, const char *name);
 
+/* Same, with a synthetic style bit: ND_TTF_STYLE_BOLD thickens stems by
+ * one pixel to the right at raster time. Built-in faces use this for their
+ * bold member because the embedded OFL subset carries one weight. */
+#define ND_TTF_STYLE_REGULAR 0u
+#define ND_TTF_STYLE_BOLD    1u
+int nd_ttf_load_image_style(const UINT8 *data, UINT64 size, const char *name,
+                            UINT32 style);
+
 int  nd_ttf_active(void);
 
 /* Face description for logs and for the font folder listing. */

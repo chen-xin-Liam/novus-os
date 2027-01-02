@@ -21,12 +21,16 @@
 #include "novus/block.h"
 #include "nd_theme.h"
 #include "nd_dock.h"
+#include "nd_notify.h"
+#include "notify_cfg.h"
 #include "nd.h"
 #include "nd_lang.h"
 #include "lang.h"
 #include "terms.h"
 #include "mountcfg.h"
 #include "install.h"
+#include "hotkey_cfg.h"
+#include "nd_hotkey.h"
 
 #if CONFIG_NOVUS_IPC && CONFIG_NOVUS_WM
 
@@ -333,6 +337,175 @@ static void req_dock(const ipc_msg_t *m) {
   r.show_clock = c->show_clock;
   r.show_dots = c->show_dots;
   answer(m, SYSINFO_RSP_DOCK, &r, sizeof(r));
+}
+
+/* Global hotkeys: query, rebind (with conflict detection), reset, and the
+ * capture flag that lets the settings page record a chord while the WM
+ * forwards keys to it instead of firing the shortcut. */
+static void req_hotkeys(const ipc_msg_t *m) {
+  sysinfo_hotkey_req_t q;
+  sysinfo_hotkey_rsp_t r;
+  UINT32 status = (UINT32)ND_HOTKEY_OK;
+  int    conflict = ND_HOTKEY_NO_CONFLICT;
+  UINT32 i;
+
+  memset(&q, 0, sizeof(q));
+  if (m->hdr.len >= sizeof(q)) {
+    memcpy(&q, m->payload, sizeof(q));
+  }
+  switch (q.op) {
+  case SYSINFO_HOTKEY_OP_SET:
+    status = (UINT32)nd_hotkey_set_binding((int)q.action, q.key,
+                                           (UINT8)q.mods, (int)q.enabled);
+    conflict = nd_hotkey_last_conflict();
+    if (status == (UINT32)ND_HOTKEY_OK) {
+      (void)hotkey_cfg_save();
+    }
+    break;
+  case SYSINFO_HOTKEY_OP_RESET_ACTION:
+    status = (UINT32)nd_hotkey_reset_action((int)q.action);
+    conflict = nd_hotkey_last_conflict();
+    if (status == (UINT32)ND_HOTKEY_OK) {
+      (void)hotkey_cfg_save();
+    }
+    break;
+  case SYSINFO_HOTKEY_OP_RESET_ALL:
+    nd_hotkey_reset_all();
+    (void)hotkey_cfg_save();
+    break;
+  case SYSINFO_HOTKEY_OP_CAPTURE:
+    (void)nd_hotkey_set_capture((q.enabled != 0u) ? 1 : 0);
+    break;
+  case SYSINFO_HOTKEY_OP_QUERY:
+  default:
+    break;
+  }
+  memset(&r, 0, sizeof(r));
+  r.status = status;
+  r.conflict = (status == (UINT32)ND_HOTKEY_ECONFLICT && conflict >= 0)
+                   ? (UINT32)conflict
+                   : SYSINFO_HOTKEY_NO_CONFLICT;
+  r.version = nd_hotkey_version();
+  r.capture = (UINT32)nd_hotkey_capture();
+  r.count = (UINT32)ND_HOTKEY_ACTION_COUNT;
+  for (i = 0u; i < (UINT32)ND_HOTKEY_ACTION_COUNT &&
+                i < SYSINFO_HOTKEY_SLOTS; i++) {
+    const nd_hotkey_binding_t *b = nd_hotkey_binding((int)i);
+
+    if (b != 0) {
+      r.key[i] = b->key;
+      r.mods[i] = b->mods;
+      r.enabled[i] = b->enabled;
+    }
+  }
+  answer(m, SYSINFO_RSP_HOTKEYS, &r, sizeof(r));
+}
+
+/* Notification center: post a message, page history, or manage per-app
+ * permissions. The response is exactly one IPC payload (128 bytes): the
+ * header carries counters and `data` holds either one history record
+ * (116 bytes) or two permission records (2 * 56 bytes). */
+static void notify_rsp_sync(sysinfo_notify_rsp_t *r) {
+  r->version = nd_notify_version();
+  r->unread = nd_notify_unread();
+  r->total = (UINT8)nd_notify_history_count();
+}
+
+static void req_notify(const ipc_msg_t *m) {
+  sysinfo_notify_req_t q;
+  sysinfo_notify_rsp_t r;
+  UINT32 i;
+
+  if (m->hdr.len < sizeof(q)) {
+    rsp_err(m);
+    return;
+  }
+  memcpy(&q, m->payload, sizeof(q));
+  memset(&r, 0, sizeof(r));
+  r.kind = SYSINFO_NOTIFY_KIND_STATUS;
+
+  switch (q.op) {
+  case SYSINFO_NOTIFY_OP_POST:
+    /* The IPC payload is untrusted: a full 40-byte title or 60-byte body
+     * need not be NUL-terminated, so force terminators inside the copy
+     * before handing the strings to the core. */
+    q.title[sizeof(q.title) - 1u] = '\0';
+    q.body[sizeof(q.body) - 1u] = '\0';
+    r.status = nd_notify_post(q.app, q.title, q.body, q.time_hm,
+                              (UINT32)sched_ticks());
+    break;
+  case SYSINFO_NOTIFY_OP_HISTORY: {
+    const nd_notify_t *n = nd_notify_history_get(q.index);
+
+    r.kind = SYSINFO_NOTIFY_KIND_HIST;
+    if (n != 0) {
+      sysinfo_notify_rec_t rec;
+
+      memset(&rec, 0, sizeof(rec));
+      rec.id = n->id;
+      rec.app = n->app;
+      rec.flags = n->read != 0u ? 1u : 0u;
+      rec.time_hm = n->time_hm;
+      copy_str(rec.title, sizeof(rec.title), n->title);
+      copy_str(rec.body, sizeof(rec.body), n->body);
+      _Static_assert(sizeof(rec) <= sizeof(r.data), "notify rec fits");
+      memcpy(r.data, &rec, sizeof(rec));
+      r.n = 1u;
+    }
+    break;
+  }
+  case SYSINFO_NOTIFY_OP_APPS:
+    r.kind = SYSINFO_NOTIFY_KIND_APPS;
+    r.total = (UINT8)nd_notify_app_count();
+    for (i = 0u; i < 2u; i++) {
+      UINT32 app = (UINT32)q.index + i;
+      sysinfo_notify_perm_t p;
+
+      if (app >= nd_notify_app_count()) {
+        break;
+      }
+      memset(&p, 0, sizeof(p));
+      p.app = (UINT8)app;
+      p.mode = nd_notify_perm(app);
+      p.unread = (UINT16)nd_notify_unread_for_app(app);
+      copy_str(p.key, sizeof(p.key), nd_notify_app_key(app));
+      copy_str(p.zh, sizeof(p.zh), nd_notify_app_zh(app));
+      copy_str(p.en, sizeof(p.en), nd_notify_app_en(app));
+      _Static_assert(sizeof(p) * 2u <= sizeof(r.data), "notify perms fit");
+      memcpy(r.data + i * sizeof(p), &p, sizeof(p));
+      r.n = (UINT8)(i + 1u);
+    }
+    break;
+  case SYSINFO_NOTIFY_OP_SET_PERM: {
+    int rc = notify_cfg_set_perm(q.app, q.mode);
+
+    r.status = rc < 0 ? 1u : (rc > 0 ? 0u : 2u);
+    break;
+  }
+  case SYSINFO_NOTIFY_OP_MARK_READ:
+    r.status = nd_notify_mark_read(q.id) > 0 ? 0u : 1u;
+    break;
+  case SYSINFO_NOTIFY_OP_MARK_ALL:
+    (void)nd_notify_mark_all_read();
+    r.status = 0u;
+    break;
+  case SYSINFO_NOTIFY_OP_CLEAR:
+    nd_notify_clear_history();
+    r.status = 0u;
+    break;
+  case SYSINFO_NOTIFY_OP_RESET_PERMS:
+    (void)notify_cfg_reset_perms();
+    r.status = 0u;
+    break;
+  case SYSINFO_NOTIFY_OP_STATUS:
+  default:
+    if (q.op != SYSINFO_NOTIFY_OP_STATUS) {
+      r.status = 1u;
+    }
+    break;
+  }
+  notify_rsp_sync(&r);
+  answer(m, SYSINFO_RSP_NOTIFY, &r, sizeof(r));
 }
 
 /* Kill: the reply says what happened, the client shows it. */
@@ -666,6 +839,149 @@ static void req_display(const ipc_msg_t *m) {
   answer(m, SYSINFO_RSP_DISPLAY, &r, sizeof(r));
 }
 
+/* ---- multi-monitor configuration ------------------------------------- */
+static void fill_display_cfg(sysinfo_display_cfg_rsp_t *r) {
+  UINT32 i;
+  UINT32 n;
+  UINT32 dw = 0u, dh = 0u;
+
+  memset(r, 0, sizeof(*r));
+  n = nd_mm_count();
+  if (n == 0u) {
+    r->status = 2u; /* no display stack on this build/machine */
+    return;
+  }
+  r->status = 0u;
+  r->topology = nd_mm_topology();
+  if (nd_mm_canvas_size(&dw, &dh) == 0) {
+    r->desktop_width = dw;
+    r->desktop_height = dh;
+  }
+  if (n > SYSINFO_DISPLAY_MAX) {
+    n = SYSINFO_DISPLAY_MAX;
+  }
+  r->count = n;
+  for (i = 0u; i < n; i++) {
+    const nd_mm_output_t *o = nd_mm_output(i);
+    sysinfo_display_cfg_out_t *d = &r->out[i];
+    UINT16 flags = 0u;
+
+    if (o == 0) {
+      continue;
+    }
+    d->width = o->width;
+    d->height = o->height;
+    d->refresh_mhz = o->refresh_mhz;
+    d->mode_count = o->mode_count;
+    d->x = (INT16)o->x;
+    d->y = (INT16)o->y;
+    if (o->digital) flags |= SYSINFO_DISPLAY_FLAG_DIGITAL;
+    if (o->primary) flags |= SYSINFO_DISPLAY_FLAG_PRIMARY;
+    if (o->enabled) flags |= SYSINFO_DISPLAY_FLAG_ENABLED;
+    if (o->present) flags |= SYSINFO_DISPLAY_FLAG_AVAILABLE;
+    d->flags = flags;
+  }
+}
+
+static void req_display_cfg(const ipc_msg_t *m) {
+#if CONFIG_NOVUS_DISPLAY
+  sysinfo_display_cfg_req_t req;
+  sysinfo_display_cfg_rsp_t r;
+  int rc = 0;
+
+  memset(&req, 0, sizeof(req));
+  if (m->hdr.len >= sizeof(req)) {
+    memcpy(&req, m->payload, sizeof(req));
+  } else if (m->hdr.len >= sizeof(UINT32)) {
+    memcpy(&req, m->payload, m->hdr.len < sizeof(req) ? m->hdr.len : sizeof(req));
+  }
+  /* Query only needs to look at live state; every other op goes through the
+   * display HAL, which validates and applies the new topology immediately. */
+  switch (req.op) {
+  case SYSINFO_DCFG_QUERY:
+    rc = 0;
+    break;
+  case SYSINFO_DCFG_SET_TOPOLOGY:
+    rc = nd_display_set_topology(req.a == ND_MM_MODE_EXTEND ? ND_MM_MODE_EXTEND
+                                                            : ND_MM_MODE_CLONE);
+    break;
+  case SYSINFO_DCFG_ENABLE:
+    rc = nd_display_enable_output(req.index, req.a != 0u);
+    break;
+  case SYSINFO_DCFG_SET_PRIMARY:
+    rc = nd_display_set_primary(req.index);
+    break;
+  case SYSINFO_DCFG_SET_RESOLUTION:
+    rc = nd_display_set_resolution(req.index, req.a, req.b, req.c);
+    break;
+  case SYSINFO_DCFG_SET_POSITION:
+    rc = nd_display_set_position(req.index, (INT32)req.a, (INT32)req.b);
+    break;
+  case SYSINFO_DCFG_PLACE:
+    rc = nd_display_place_output(req.index, req.a);
+    break;
+  case SYSINFO_DCFG_AUTO_LAYOUT:
+    rc = nd_display_auto_layout();
+    break;
+  case SYSINFO_DCFG_RESET:
+    rc = nd_display_reset_topology();
+    break;
+  default:
+    fill_display_cfg(&r);
+    r.status = (r.status == 0u) ? 1u : r.status;
+    answer(m, SYSINFO_RSP_DISPLAY_CFG, &r, sizeof(r));
+    return;
+  }
+  fill_display_cfg(&r);
+  if (r.status == 0u && rc != 0) {
+    r.status = 1u;
+  }
+  answer(m, SYSINFO_RSP_DISPLAY_CFG, &r, sizeof(r));
+#else
+  sysinfo_display_cfg_rsp_t r;
+  memset(&r, 0, sizeof(r));
+  r.status = 2u;
+  answer(m, SYSINFO_RSP_DISPLAY_CFG, &r, sizeof(r));
+#endif
+}
+
+static void req_display_modes(const ipc_msg_t *m) {
+  sysinfo_display_modes_rsp_t r;
+  sysinfo_display_modes_req_t req;
+  UINT32 i;
+
+  memset(&r, 0, sizeof(r));
+  memset(&req, 0, sizeof(req));
+  if (m->hdr.len >= sizeof(req)) {
+    memcpy(&req, m->payload, sizeof(req));
+  }
+  r.status = 2u;
+  r.index = req.index;
+#if CONFIG_NOVUS_DISPLAY
+  {
+    const nd_mm_output_t *o = nd_mm_output(req.index);
+
+    if (o != 0) {
+      r.status = 0u;
+      r.total = o->mode_count;
+      r.selected_width = o->width;
+      r.selected_height = o->height;
+      r.selected_refresh_mhz = o->refresh_mhz;
+      for (i = 0u; i < SYSINFO_DISPLAY_MODE_PAGE; i++) {
+        UINT32 k = req.offset + i;
+        if (k >= o->mode_count) {
+          break;
+        }
+        r.modes[i].width = o->modes[k].width;
+        r.modes[i].height = o->modes[k].height;
+        r.modes[i].refresh_mhz = o->modes[k].refresh_mhz;
+      }
+    }
+  }
+#endif
+  answer(m, SYSINFO_RSP_DISPLAY_MODES, &r, sizeof(r));
+}
+
 /* Name-based launch: the wire format is the task name, zero padded. Kept
  * alongside the M8 index request so adding an app cannot change what an
  * old caller meant. */
@@ -931,6 +1247,12 @@ static void handle(const ipc_msg_t *m) {
   case SYSINFO_REQ_DISPLAY:
     req_display(m);
     break;
+  case SYSINFO_REQ_DISPLAY_CFG:
+    req_display_cfg(m);
+    break;
+  case SYSINFO_REQ_DISPLAY_MODES:
+    req_display_modes(m);
+    break;
   case SYSINFO_REQ_DEVLIST:
     req_devlist(m);
     break;
@@ -942,6 +1264,12 @@ static void handle(const ipc_msg_t *m) {
     break;
   case SYSINFO_REQ_DOCK:
     req_dock(m);
+    break;
+  case SYSINFO_REQ_HOTKEYS:
+    req_hotkeys(m);
+    break;
+  case SYSINFO_REQ_NOTIFY:
+    req_notify(m);
     break;
   case SYSINFO_REQ_KILL:
     req_kill(m);

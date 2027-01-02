@@ -4,6 +4,7 @@
 #include "../kernel/shared_mem.h"
 #include "../fs/novusfs/novusfs.h"
 #include "../graphics/nd_font_uni.h"
+#include "../graphics/nd_ttf.h"
 #include "../kernel/rtc.h"
 #include "../kernel/klog.h"
 #define g_ready wp_ready
@@ -946,6 +947,177 @@ static void check_wheel_direction(nd_surface_t *s) {
   ng_shutdown();
 }
 
+static void check_font_rendering(void) {
+  FILE   *f;
+  long    n;
+  UINT8  *ttf;
+  UINT32  px = 0, blk = 0;
+  UINT32  full, ink, x, y;
+  const UINT8 *g;
+  nd_surface_t s;
+
+  f = fopen("third_party/fonts/NotoSansSC-subset.ttf", "rb");
+  REQUIRE(f != NULL);
+  REQUIRE(fseek(f, 0, SEEK_END) == 0);
+  n = ftell(f);
+  REQUIRE(n > 1000);
+  rewind(f);
+  ttf = (UINT8 *)malloc((size_t)n);
+  REQUIRE(ttf != NULL);
+  REQUIRE(fread(ttf, 1, (size_t)n, f) == (size_t)n);
+  fclose(f);
+
+  nd_font_set_builtin_face(ttf, (UINT64)n);
+  REQUIRE(nd_font_face_count() == 4u);
+  REQUIRE(strcmp(nd_font_face_id(0), "sans") == 0);
+  REQUIRE(strcmp(nd_font_face_id(1), "sans-bold") == 0);
+  REQUIRE(strcmp(nd_font_face_id(2), "mono") == 0);
+  REQUIRE(strcmp(nd_font_face_id(3), "mono-compact") == 0);
+  REQUIRE(strcmp(nd_font_face_label(0), "Novus Sans") == 0);
+
+  /* Default built-in sans face: real outline text, proportional Latin,
+   * additive mixed-run widths and one 16-row cell on both scripts. */
+  REQUIRE(nd_font_select("sans") == 0);
+  REQUIRE(strcmp(nd_font_current_id(), "sans") == 0);
+  REQUIRE(nd_text_width("AB", 1) > 12u);
+  REQUIRE(nd_text_width("A", 1) != nd_text_width("i", 1));
+  REQUIRE(nd_text_width("A\xE4\xB8\xAD", 1) ==
+          nd_text_width("A", 1) + nd_text_width("\xE4\xB8\xAD", 1));
+  REQUIRE(nd_text_height("A", 1) == 16u);
+  REQUIRE(nd_text_height("A\xE4\xB8\xAD", 1) == 16u);
+  REQUIRE(nd_font_select("sans") == 0);
+  {
+    UINT32 sans_a = nd_text_width("A", 1);
+
+    REQUIRE(nd_font_select("sans-bold") == 0);
+    REQUIRE(nd_text_width("A", 1) == sans_a);
+    REQUIRE(nd_font_select("sans") == 0);
+  }
+
+  /* Grid-fit keeps a small hanzi stem solid instead of two half-grey
+   * columns: 中 has horizontal and vertical strokes that now reach 255.
+   * The unhinted face had only 12 full pixels in this glyph. */
+  g = nd_glyph_gray(0x4E2Du, 1u, &px, &blk);
+  REQUIRE(g != NULL && px == 16u && blk == 1u);
+  full = 0;
+  for (y = 0; y < 16u; y++) {
+    for (x = 0; x < 16u; x++) {
+      if (g[y * 16u + x] == 255u) full++;
+    }
+  }
+  REQUIRE(full >= 40u);
+
+  /* Baseline: A's ink bottom sits on the baseline near 中's bottom, not at
+   * the very bottom of the cell. */
+  REQUIRE(nd_surface_create(&s, 48, 32) == 0);
+  nd_clear(&s, ND_RGB(0, 0, 0));
+  nd_text(&s, 0, 0, "A", ND_RGB(255, 255, 255), 1);
+  {
+    INT32 ay0 = -1, ay1 = -1, cy0 = -1, cy1 = -1;
+    for (y = 0; y < 16u; y++) {
+      for (x = 0; x < 16u; x++) {
+        if (nd_get_pixel(&s, (INT32)x, (INT32)y) != ND_RGB(0, 0, 0)) {
+          if (ay0 < 0) ay0 = (INT32)y;
+          ay1 = (INT32)y;
+        }
+      }
+    }
+    nd_clear(&s, ND_RGB(0, 0, 0));
+    nd_text(&s, 0, 0, "\xE4\xB8\xAD", ND_RGB(255, 255, 255), 1);
+    for (y = 0; y < 16u; y++) {
+      for (x = 0; x < 16u; x++) {
+        if (nd_get_pixel(&s, (INT32)x, (INT32)y) != ND_RGB(0, 0, 0)) {
+          if (cy0 < 0) cy0 = (INT32)y;
+          cy1 = (INT32)y;
+        }
+      }
+    }
+    REQUIRE(ay0 >= 0 && ay1 >= 0 && cy0 >= 0 && cy1 >= 0);
+    REQUIRE(ay0 == 2 && ay1 == 13);
+    REQUIRE(cy0 == 0 && cy1 == 15);
+    REQUIRE(ay1 + 3 >= cy1);
+  }
+
+  /* Synthetic bold adds ink without changing advances. */
+  {
+    UINT32 reg_ink = 0, bold_ink = 0;
+    REQUIRE(nd_font_select("sans") == 0);
+    g = nd_glyph_gray(0x4E2Du, 1u, &px, &blk);
+    for (y = 0; y < 256u; y++) reg_ink += g[y];
+    REQUIRE(nd_font_select("sans-bold") == 0);
+    REQUIRE(strcmp(nd_font_current_id(), "sans-bold") == 0);
+    g = nd_glyph_gray(0x4E2Du, 1u, &px, &blk);
+    for (y = 0; y < 256u; y++) bold_ink += g[y];
+    REQUIRE(bold_ink > reg_ink);
+  }
+
+  /* Monospace face: equal advances for narrow and wide Latin, 8/16 px
+   * cells; compact keeps the original 6 px ASCII cell. */
+  REQUIRE(nd_font_select("mono") == 0);
+  REQUIRE(nd_char_adv('i', 1) == 8u);
+  REQUIRE(nd_char_adv('W', 1) == 8u);
+  REQUIRE(nd_char_adv(0x4E2Du, 1) == 16u);
+  REQUIRE(nd_text_height("iW", 1) == 16u);
+  g = nd_glyph_gray('A', 1u, &px, &blk);
+  REQUIRE(g != NULL && px == 16u);
+  {
+    UINT32 any = 0;
+    for (y = 0; y < 256u; y++) any += g[y];
+    REQUIRE(any > 0u);
+  }
+  REQUIRE(nd_font_select("mono-compact") == 0);
+  REQUIRE(nd_char_adv('i', 1) == 6u);
+  REQUIRE(nd_char_adv('W', 1) == 6u);
+  REQUIRE(nd_text_width("AB", 1) == 12u);
+  /* Legacy ASCII now shares the 16-row line cell and baseline. */
+  g = nd_glyph_gray('I', 1u, &px, &blk);
+  REQUIRE(g != NULL && px == 16u);
+  {
+    INT32 first = -1, last = -1;
+    for (y = 0; y < 16u; y++) {
+      for (x = 0; x < 5u; x++) {
+        if (g[y * 16u + x] != 0u) {
+          if (first < 0) first = (INT32)y;
+          last = (INT32)y;
+        }
+      }
+    }
+    REQUIRE(first == 7 && last == 13);
+  }
+
+  /* Missing glyph fallback: Noto subset has no box-drawing / symbol
+   * glyphs, but the bitmap atlas does, so they must still render ink
+   * instead of a tofu box. */
+  REQUIRE(nd_font_select("sans") == 0);
+  {
+    UINT32 cp;
+    int found = 0;
+    for (cp = 0x2000u; cp < 0x3200u && found == 0; cp++) {
+      UINT32 tp = 0, tb = 0;
+      const UINT8 *fg;
+
+      if (nd_ttf_advance(cp) != 0u) continue;
+      fg = nd_glyph_gray(cp, 1u, &tp, &tb);
+      if (fg == 0) continue;
+      ink = 0;
+      for (y = 0; y < 256u; y++) ink += fg[y];
+      if (ink > 0u) {
+        found = 1;
+      }
+    }
+    REQUIRE(found == 1);
+  }
+
+  /* Unknown ids are rejected and leave the current face untouched. */
+  REQUIRE(nd_font_select("no-such-face") != 0);
+  REQUIRE(strcmp(nd_font_current_id(), "sans") == 0);
+
+  nd_surface_destroy(&s);
+  nd_font_set_builtin_face(NULL, 0);
+  nd_font_select("mono-compact");
+  free(ttf);
+}
+
 int main(int argc, char **argv) {
   nd_surface_t surface;
   nd_selftest();
@@ -967,6 +1139,7 @@ int main(int argc, char **argv) {
   check_wheel_direction(&surface);
   check_state_animation(&surface);
   check_wallpaper();
+  check_font_rendering();
   nd_surface_destroy(&surface);
   if (argc == 3) {
     FILE *input = fopen(argv[1], "rb");

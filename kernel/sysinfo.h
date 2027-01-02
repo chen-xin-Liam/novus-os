@@ -38,6 +38,10 @@
 #define SYSINFO_REQ_SPAWN_NAME 0x030Eu /* start a built-in app by name */
 #define SYSINFO_REQ_LANG      0x030Fu /* get / set the UI language */
 #define SYSINFO_REQ_DISPLAY   0x0318u /* the graphics outputs of the machine */
+#define SYSINFO_REQ_DISPLAY_CFG   0x032Fu /* multi-monitor topology/mode control */
+#define SYSINFO_RSP_DISPLAY_CFG   0x0330u
+#define SYSINFO_REQ_DISPLAY_MODES 0x0331u /* paged mode list of one output */
+#define SYSINFO_RSP_DISPLAY_MODES 0x0332u
 #define SYSINFO_REQ_NCSI      0x031Au /* start an NCSI connectivity probe */
 #define SYSINFO_REQ_DEVLIST   0x031Bu /* the device manager's device tree */
 #define SYSINFO_REQ_DEVFIELD  0x031Du /* one page of a device's properties */
@@ -48,6 +52,9 @@
 #define SYSINFO_RSP_TUNE      0x032Au /* tuning snapshot (40 bytes) */
 #define SYSINFO_REQ_DOCK      0x0327u /* dock shell config, query or set */
 #define SYSINFO_REQ_MONITOR   0x0325u /* live CPU/memory/disk/network counters */
+#define SYSINFO_REQ_HOTKEYS   0x032Bu /* global hotkey table, query or modify */
+#define SYSINFO_REQ_NOTIFY    0x032Du /* notification center: post/history/perms */
+#define SYSINFO_RSP_NOTIFY    0x032Eu /* notification status/history/perms (128 B) */
 
 typedef struct {
   UINT32 lang;    /* 0 zh, 1 en */
@@ -100,6 +107,7 @@ typedef struct {
 #define SYSINFO_RSP_TERMS    0x0322u
 #define SYSINFO_RSP_COMPONENT 0x0324u
 #define SYSINFO_RSP_DOCK    0x0328u
+#define SYSINFO_RSP_HOTKEYS 0x032Cu
 #define SYSINFO_RSP_ERR    0x03FFu
 
 /* Directories the file manager can browse. */
@@ -200,6 +208,37 @@ typedef struct {
   UINT8  pad[4];
 } sysinfo_dock_rsp_t;
 
+/* Global hotkeys. op = SYSINFO_HOTKEY_OP_*; the reply always carries the
+ * full table (up to SYSINFO_HOTKEY_SLOTS actions) so a client can redraw
+ * in one round trip. status mirrors ND_HOTKEY_* and conflict is the
+ * conflicting action index or 0xFFFFFFFF when none. */
+#define SYSINFO_HOTKEY_OP_QUERY        0u
+#define SYSINFO_HOTKEY_OP_SET          1u
+#define SYSINFO_HOTKEY_OP_RESET_ACTION 2u
+#define SYSINFO_HOTKEY_OP_RESET_ALL    3u
+#define SYSINFO_HOTKEY_OP_CAPTURE      4u
+#define SYSINFO_HOTKEY_SLOTS           8u
+#define SYSINFO_HOTKEY_NO_CONFLICT     0xFFFFFFFFu
+
+typedef struct {
+  UINT32 op;
+  UINT32 action;
+  UINT32 key;
+  UINT32 mods;
+  UINT32 enabled;
+} sysinfo_hotkey_req_t;
+
+typedef struct {
+  UINT32 status;
+  UINT32 conflict;
+  UINT32 version;
+  UINT32 capture;
+  UINT32 count;
+  UINT32 key[SYSINFO_HOTKEY_SLOTS];
+  UINT32 mods[SYSINFO_HOTKEY_SLOTS];
+  UINT32 enabled[SYSINFO_HOTKEY_SLOTS];
+} sysinfo_hotkey_rsp_t;
+
 /* The graphics outputs the firmware offered: one entry per display, with
  * the mode in use, the mode the display would prefer, and whether the
  * link is digital (DP/eDP/HDMI) or analog (VGA). */
@@ -223,6 +262,72 @@ typedef struct {
    * bytes): 4 + 4 * 20 + 24 = 108. */
   char                    gpu[24];
 } sysinfo_display_rsp_t;
+
+/* ---- multi-monitor configuration (0x032F/0x0330) --------------------- */
+#define SYSINFO_DISPLAY_FLAG_DIGITAL   0x0001u
+#define SYSINFO_DISPLAY_FLAG_PRIMARY   0x0002u
+#define SYSINFO_DISPLAY_FLAG_ENABLED   0x0004u
+#define SYSINFO_DISPLAY_FLAG_AVAILABLE 0x0008u
+
+#define SYSINFO_DCFG_QUERY          0u
+#define SYSINFO_DCFG_SET_TOPOLOGY   1u /* a = 0 clone / 1 extend */
+#define SYSINFO_DCFG_ENABLE         2u /* index, a = 0/1 */
+#define SYSINFO_DCFG_SET_PRIMARY    3u /* index */
+#define SYSINFO_DCFG_SET_RESOLUTION 4u /* index, a=w, b=h, c=refresh_mhz (0=best) */
+#define SYSINFO_DCFG_SET_POSITION   5u /* index, a=x (INT32), b=y (INT32) */
+#define SYSINFO_DCFG_PLACE          6u /* index, a=rel (0 right,1 left,2 above,3 below) */
+#define SYSINFO_DCFG_AUTO_LAYOUT    7u
+#define SYSINFO_DCFG_RESET          8u
+
+typedef struct {
+  UINT32 op;
+  UINT32 index;
+  UINT32 a;
+  UINT32 b;
+  UINT32 c;
+} sysinfo_display_cfg_req_t; /* 20 bytes */
+
+typedef struct {
+  UINT32 width;
+  UINT32 height;
+  UINT32 refresh_mhz;
+  UINT32 mode_count;
+  INT16  x;
+  INT16  y;
+  UINT16 flags; /* SYSINFO_DISPLAY_FLAG_* */
+  UINT16 pad;
+} sysinfo_display_cfg_out_t; /* 24 bytes */
+
+typedef struct {
+  UINT32                     status; /* 0 = ok, 1 rejected, 2 no display, 3 apply failed */
+  UINT32                     topology; /* 0 clone, 1 extend */
+  UINT32                     count;
+  UINT32                     desktop_width;
+  UINT32                     desktop_height;
+  sysinfo_display_cfg_out_t  out[SYSINFO_DISPLAY_MAX];
+} sysinfo_display_cfg_rsp_t; /* 20 + 4*24 = 116 bytes */
+
+#define SYSINFO_DISPLAY_MODE_PAGE 8u
+typedef struct {
+  UINT32 index;
+  UINT32 offset;
+} sysinfo_display_modes_req_t; /* 8 bytes */
+
+typedef struct {
+  UINT32 width;
+  UINT32 height;
+  UINT32 refresh_mhz;
+} sysinfo_display_mode_t; /* 12 bytes */
+
+typedef struct {
+  UINT32 status;
+  UINT32 index;
+  UINT32 total;
+  UINT32 selected_width;
+  UINT32 selected_height;
+  UINT32 selected_refresh_mhz;
+  sysinfo_display_mode_t modes[SYSINFO_DISPLAY_MODE_PAGE];
+} sysinfo_display_modes_rsp_t; /* 24 + 8*12 = 120 bytes */
 
 /* Kill: the pid to end. Reply is an INT32 status through RSP_OK. */
 typedef struct {
@@ -406,6 +511,77 @@ typedef struct {
   UINT8  net_state;          /* NET_STATE_* */
   UINT8  pad[2];
 } sysinfo_monitor_t;
+
+/* ---- notification center --------------------------------------------- */
+
+#define SYSINFO_NOTIFY_APP_MAX  10u
+#define SYSINFO_NOTIFY_TITLE    44u
+#define SYSINFO_NOTIFY_BODY     64u
+#define SYSINFO_NOTIFY_REC_BYTES 116u
+
+#define SYSINFO_NOTIFY_OP_POST        0u
+#define SYSINFO_NOTIFY_OP_HISTORY     1u
+#define SYSINFO_NOTIFY_OP_APPS        2u
+#define SYSINFO_NOTIFY_OP_SET_PERM    3u
+#define SYSINFO_NOTIFY_OP_MARK_READ   4u
+#define SYSINFO_NOTIFY_OP_MARK_ALL    5u
+#define SYSINFO_NOTIFY_OP_CLEAR       6u
+#define SYSINFO_NOTIFY_OP_RESET_PERMS 7u
+#define SYSINFO_NOTIFY_OP_STATUS      8u
+
+#define SYSINFO_NOTIFY_KIND_STATUS 0u
+#define SYSINFO_NOTIFY_KIND_HIST   1u
+#define SYSINFO_NOTIFY_KIND_APPS   2u
+
+/* POST results mirror ND_NOTIFY_*; the other ops use 0 ok / 1 not found or
+ * invalid. */
+typedef struct {
+  UINT8  op;
+  UINT8  app;
+  UINT8  mode;
+  UINT8  pad;
+  UINT16 index;   /* history page start, or permission page start */
+  UINT16 id;      /* notification id for MARK_READ */
+  UINT16 time_hm; /* hours * 60 + minutes, 0xFFFF unknown */
+  UINT16 pad2;
+  char   title[40];
+  char   body[60];
+} sysinfo_notify_req_t;
+
+typedef struct {
+  UINT16 id;
+  UINT8  app;
+  UINT8  flags; /* bit 0 = read */
+  UINT16 time_hm;
+  UINT16 pad;
+  char   title[SYSINFO_NOTIFY_TITLE];
+  char   body[SYSINFO_NOTIFY_BODY];
+} sysinfo_notify_rec_t;
+
+typedef struct {
+  UINT8  app;
+  UINT8  mode;
+  UINT16 unread;
+  char   key[12];
+  char   zh[20];
+  char   en[20];
+} sysinfo_notify_perm_t;
+
+typedef struct {
+  UINT8  kind;    /* SYSINFO_NOTIFY_KIND_* */
+  UINT8  status;  /* op-specific result */
+  UINT8  total;   /* total history entries, or total apps for APPS */
+  UINT8  n;       /* records in `data` (0/1 history, 0..2 permissions) */
+  UINT32 version;
+  UINT32 unread;
+  UINT8  data[SYSINFO_NOTIFY_REC_BYTES];
+} sysinfo_notify_rsp_t;
+
+_Static_assert(sizeof(sysinfo_notify_req_t) == 112u, "notify request layout");
+_Static_assert(sizeof(sysinfo_notify_rec_t) == SYSINFO_NOTIFY_REC_BYTES,
+               "notify record layout");
+_Static_assert(sizeof(sysinfo_notify_perm_t) == 56u, "notify perm layout");
+_Static_assert(sizeof(sysinfo_notify_rsp_t) == 128u, "notify reply layout");
 
 /* Create the port. Call once, after the scheduler owns a task table. */
 void sysinfo_init(void);

@@ -200,6 +200,8 @@ SRC := arch/x86_64/boot/main.c \
     kernel/sync.c \
     kernel/pci_msi.c \
     kernel/boot_cfg.c \
+    kernel/hotkey_cfg.c \
+    kernel/notify_cfg.c \
     kernel/boot_menu.c \
     kernel/sched.c \
        kernel/clock.c \
@@ -231,6 +233,7 @@ SRC := arch/x86_64/boot/main.c \
        graphics/nd_core.c \
        graphics/nd_liquid.c \
        graphics/nd_hal.c \
+       graphics/nd_multimon.c \
        graphics/nd_boot.c \
        graphics/nd_oemlogo.c \
        graphics/nd_input.c \
@@ -240,9 +243,11 @@ SRC := arch/x86_64/boot/main.c \
        graphics/nvgui.c \
        graphics/nd_theme.c \
        graphics/nd_dock.c \
+       graphics/nd_hotkey.c \
        graphics/nd_lang.c \
        graphics/nd_lang_dict.c \
        graphics/nd_demo.c \
+       graphics/nd_notify.c \
        kernel/ipc.c \
        kernel/apps.c \
 kernel/sysapps.c \
@@ -251,6 +256,7 @@ kernel/sysapps.c \
        kernel/mountcfg.c \
        kernel/media_event.c \
        kernel/sysinfo.c \
+       kernel/service_mgr.c \
        kernel/devtab.c \
        kernel/rtc.c \
        kernel/pci.c \
@@ -355,7 +361,8 @@ endif
 
 # Assembly sources. Uppercase .S (case-sensitive) makes gcc run the C
 # preprocessor over the file first; gcc invokes the assembler itself.
-ASM_SRC := arch/x86_64/kernel/entry.S arch/x86_64/kernel/trap.S arch/x86_64/kernel/chkstk.S
+ASM_SRC := arch/x86_64/kernel/entry.S arch/x86_64/kernel/trap.S arch/x86_64/kernel/chkstk.S \
+           graphics/nd_font_builtin.S
 
 # Explicit module registry. Included after SRC/ASM_SRC are assembled and
 # before OBJS is derived, so ENABLE_* switches and per-module targets apply
@@ -800,7 +807,7 @@ $(RUST_LIB): $(RUST_DEPS)
 APPS_DIR    := apps
 APPS_TARGET := $(CURDIR)/build/rust-apps
 APPS_STAMP  := build/apps.stamp
-APPS_NAMES  := fileman taskman settings netman session setup nsh devmgmt novusd dwm hello calc notepad paint charmap fontview clock perfmon eventvwr resmon services regedit diskmgmt cleandisk cmd control winver taskbar imgview nuspython oobe browser help sortviz pomodoro age morse wordcount loan counter todo bmi epoch percent prime roman hexdump random tetris tictactoe life snake display timer base64tool hashtool minesweeper game2048 colorpick worldclock calendar dxdiag unitconv stopwatch
+APPS_NAMES  := fileman taskman settings netman session setup nsh devmgmt novusd dwm hello calc notepad paint charmap fontview clock perfmon eventvwr resmon services regedit diskmgmt cleandisk cmd control winver taskbar imgview nuspython oobe browser help sortviz pomodoro age morse wordcount loan counter todo bmi epoch percent prime roman hexdump random tetris tictactoe life snake display timer base64tool hashtool minesweeper game2048 colorpick worldclock calendar dxdiag unitconv stopwatch pdfview
 APPS_NAMES  := $(if $(filter 1,$(ENABLE_apps)),$(filter-out $(if $(filter 0,$(ENABLE_novusd)),novusd),$(APPS_NAMES)))
 # The server edition ships the text shell only: no GUI applications.
 ifeq ($(SERVER),1)

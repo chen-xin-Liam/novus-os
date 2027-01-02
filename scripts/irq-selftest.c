@@ -277,6 +277,10 @@ void kputs(const char *text) { fputs(text, stdout); }
 void kputs_hex(UINT64 value) { printf("%llx", (unsigned long long)value); }
 void kputs_dec(UINT64 value) { printf("%llu", (unsigned long long)value); }
 const nd_display_t *nd_display(void) { return &display; }
+/* nd_input.c clips pointer coordinates against the logical desktop canvas
+ * (extended multi-monitor); this suite has no compositor, so no separate
+ * canvas exists and the code falls back to nd_display(). */
+nd_surface_t *nd_canvas(void) { return 0; }
 /* nd_input.c schedules its keyboard ladder on sched_ticks(), which lives in
  * kernel/sched.c and is not part of this suite. Without this stub the file no
  * longer links at all, which is how the ladder's time gate went in with the
