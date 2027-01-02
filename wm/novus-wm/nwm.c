@@ -29,6 +29,7 @@
 #include "nd_shortcut.h"
 #include "nd_hotkey.h"
 #include "nd_ime.h"
+#include "nd_anim.h"
 #include "nvgui.h"
 #include "nwm.h"
 #include "novus/usb.h"
@@ -55,11 +56,12 @@
  * corner, no gaps - the hover highlight is the only affordance. */
 #define NWM_BTN      46
 #define NWM_BTN_GAP  0
-/* Frames the open animation runs for. The compositor ticks once per timer
- * tick, so this is roughly an eighth of a second at 60 Hz - short enough
- * that a window never feels unresponsive, long enough that the ease is
- * visible. */
-#define NWM_REVEAL_FRAMES 8u
+/* Authored open/restore reveal duration before the motion profile scales
+ * it. The central scheduler (nd_anim.c) turns it into ticks and refuses
+ * the job when window animations are disabled, so low-end devices get an
+ * instant, fully opaque window with no per-tick repaint loop. */
+#define NWM_WIN_OPEN_MS    120u
+#define NWM_WIN_RESTORE_MS 120u
 /* Ticks the focused window's title band pulses with the accent colour after
  * each key. Clients that repaint on key input still show the pulse; ones that
  * never submit a frame after a keystroke (blank content) at least show that
@@ -83,8 +85,8 @@ typedef struct {
   UINT8     state; /* 0 normal, 1 minimized, 2 maximized */
   UINT8     was_max; /* minimized while maximized: restore to maximized */
   UINT8     alpha; /* content effect: 255 opaque .. 0 invisible */
-  /* Open animation: frames still to play. The shell fades a new window in
-   * along an ease-out curve instead of having it appear at full strength. */
+  /* Open/restore animation: non-zero while the scheduler holds a live
+   * reveal job for this window. The opacity comes from nd_anim_progress(). */
   UINT8     reveal;
   /* v1.3: NWM_F_CREATE_MODAL. A modal window is the only one that sees the
    * pointer and the keyboard while it is up (see modal_index()). */
@@ -137,6 +139,29 @@ typedef struct {
 static nwm_window_t g_wins[NWM_MAX_WINDOWS];
 static UINT8     g_z[NWM_MAX_WINDOWS]; /* window indices, bottom -> top */
 static UINT32    g_zcount;
+
+static UINT32 win_anim_id(const nwm_window_t *w) {
+  return ND_ANIM_ID_WINDOW_BASE + (UINT32)(w - g_wins);
+}
+
+static void win_anim_start(nwm_window_t *w, UINT32 base_ms) {
+  if (w == 0) {
+    return;
+  }
+  if (nd_anim_start(win_anim_id(w), ND_ANIM_CAT_WINDOW, base_ms)) {
+    w->reveal = 1u;
+  } else {
+    w->reveal = 0u;
+  }
+}
+
+static void win_anim_stop(nwm_window_t *w) {
+  if (w == 0) {
+    return;
+  }
+  (void)nd_anim_cancel(win_anim_id(w));
+  w->reveal = 0u;
+}
 /* The windows in the order they last held the keyboard, newest first. Alt+Tab
  * walks this, not the z stack: minimizing leaves a window where it was in the
  * stack, so "the window below the front one" is whatever happened to sit
@@ -1119,13 +1144,15 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
    * decelerating finish, so the window settles instead of blinking on. */
   eff = w->alpha;
   if (w->reveal != 0u) {
-    UINT32 t01 = NWM_REVEAL_FRAMES - w->reveal; /* 0 .. FRAMES-1 */
-    UINT32 x   = (t01 * 1000u) / NWM_REVEAL_FRAMES;
-    UINT32 e   = 1000u - ((1000u - x) * (1000u - x) * (1000u - x)) / 1000000u;
-    UINT32 a   = 90u + (165u * e) / 1000u;
+    UINT32 p = nd_anim_progress(win_anim_id(w));
 
-    if (a < (UINT32)eff) {
-      eff = (UINT8)a;
+    if (p < 1000u) {
+      UINT32 e = nd_anim_ease_out(p);
+      UINT32 a = 90u + (165u * e) / 1000u;
+
+      if (a < (UINT32)eff) {
+        eff = (UINT8)a;
+      }
     }
   }
 
@@ -1344,9 +1371,10 @@ static void req_create(const ipc_msg_t *m) {
   }
   w->owner = m->hdr.sender;
   w->alpha = 255u;
-  /* A new window opens with a short ease-out fade rather than appearing
-   * fully opaque in one frame. */
-  w->reveal = NWM_REVEAL_FRAMES;
+  /* A new window opens through the central scheduler: short ease-out fade
+   * when the window category is on, instant opaque frame when it is off. */
+  w->reveal = 0u;
+  win_anim_start(w, NWM_WIN_OPEN_MS);
   w->modal = (c.flags & NWM_F_CREATE_MODAL) != 0u ? 1u : 0u;
   w->rect = nd_rect(c.x, c.y, c.w, c.h);
   clamp_rect(&w->rect);
@@ -1561,6 +1589,7 @@ static void req_destroy(const ipc_msg_t *m) {
     g_capture = -1;
   }
   z_take_out((int)(w - g_wins));
+  win_anim_stop(w);
   damage_frame(w->rect);
   memset(w, 0, sizeof(*w));
   log_request("destroy", id, m->hdr.sender);
@@ -1713,6 +1742,9 @@ static void win_minimize(nwm_window_t *w) {
    * could never come back to the original size. */
   w->was_max = (w->state == 2u) ? 1u : 0u;
   w->state = 1u;
+  /* Minimizing removes the frame from the scene immediately; stop any open
+   * fade so its job cannot outlive the visible window. */
+  win_anim_stop(w);
 }
 
 static void win_unminimize(nwm_window_t *w) {
@@ -1726,6 +1758,8 @@ static void win_unminimize(nwm_window_t *w) {
     w->state = 0u;
   }
   w->was_max = 0u;
+  /* Restoring from the taskbar plays the same fade as a fresh window. */
+  win_anim_start(w, NWM_WIN_RESTORE_MS);
 }
 
 /* The body of "drag a maximized window off the top": the frame comes back to
@@ -3739,6 +3773,7 @@ static void sweep_owners(void) {
         focus_set(focus_heir((int)i));
       }
       z_take_out((int)i);
+      win_anim_stop(w);
       damage_frame(w->rect);
       memset(w, 0, sizeof(*w));
     }
@@ -3846,6 +3881,10 @@ void nwm_tick(void) {
   if (!g_ready) {
     return;
   }
+  /* One scheduler tick advances every motion job once. It runs before input
+   * so jobs started by this tick's events are stamped at the new time and
+   * their first frame is progress 0. */
+  (void)nd_anim_tick();
   /* A whole-screen repaint was asked for (see nwm_repaint_all): the glass is
    * believed to hold something that is not ours - a boot page, a text
    * console, another framebuffer writer - so every pixel has to be composed
@@ -3960,7 +3999,9 @@ void nwm_tick(void) {
    * for. A close that never lands leaves the client running forever. */
   nwm_state_backlog_flush();
   sweep_owners();
-  /* Advance any open animation one frame and repaint just that window. */
+  /* Advance any open/restore animation through the scheduler and repaint
+   * just that window. When the window category is disabled progress is
+   * immediately 1000, so the reveal flag clears on the next tick. */
   {
     UINT32 i;
 
@@ -3970,7 +4011,9 @@ void nwm_tick(void) {
       if (w->used == 0u || w->reveal == 0u) {
         continue;
       }
-      w->reveal--;
+      if (nd_anim_progress(win_anim_id(w)) >= 1000u) {
+        w->reveal = 0u;
+      }
       damage(w->rect);
     }
   }
@@ -4190,7 +4233,7 @@ static void shutdown_fade_apply(UINT32 p) {
     }
     w->rect = nd_rect(cw - nw / 2, ch - nh / 2, nw, nh);
     w->alpha = (UINT8)(255u - ((255u * p) / 1000u));
-    w->reveal = 0;
+    win_anim_stop(w);
   }
 }
 
@@ -4198,6 +4241,30 @@ static void shutdown_fade_apply(UINT32 p) {
 static void shutdown_advance(void) {
   UINT32 step = g_sh_step;
   UINT32 p;
+
+  /* With transition animations off the shutdown veil is a single black
+   * frame straight to S5 instead of ~32 composed frames. */
+  if (g_sh_phase == NWM_SH_PHASE_FADE &&
+      !nd_anim_enabled(ND_ANIM_CAT_TRANSITION)) {
+    UINT32 i;
+
+    for (i = 0; i < NWM_MAX_WINDOWS; i++) {
+      win_anim_stop(&g_wins[i]);
+      g_wins[i].used = 0;
+    }
+    g_zcount = 0;
+    g_mru_count = 0;
+    g_focus = -1;
+    g_focus_stash = -1;
+    g_drag = -1;
+    g_drag_max = -1;
+    g_rsz = -1;
+    g_capture = -1;
+    compose_shutdown_frame(255u);
+    g_sh_phase = NWM_SH_PHASE_POWER;
+    kputs("[NWM] shutdown: animations off, screen black\n");
+    return;
+  }
 
   switch (g_sh_phase) {
   case NWM_SH_PHASE_FADE:

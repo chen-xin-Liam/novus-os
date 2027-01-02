@@ -77,6 +77,7 @@ enum Page {
     System,
     Time,
     Look,
+    Anim,
     Apps,
     Hotkeys,
     Notify,
@@ -84,21 +85,23 @@ enum Page {
     About,
 }
 
-const PAGES: [Page; 8] = [
+const PAGES: [Page; 9] = [
     Page::System,
     Page::Time,
     Page::Look,
+    Page::Anim,
     Page::Apps,
     Page::Hotkeys,
     Page::Notify,
     Page::Update,
     Page::About,
 ];
-const PAGE_NAMES: [&str; 8] = ["系统", "时间", "个性化", "应用", "快捷键", "通知", "更新", "关于"];
-const PAGE_SUB: [&str; 8] = [
+const PAGE_NAMES: [&str; 9] = ["系统", "时间", "个性化", "动画", "应用", "快捷键", "通知", "更新", "关于"];
+const PAGE_SUB: [&str; 9] = [
     "设备信息与实时资源",
     "时钟、日期与时区",
     "颜色与应用外观",
+    "窗口动画、过渡动画与低配模式",
     "内置应用的运行状态",
     "自定义全局快捷键与冲突检测",
     "应用弹窗、历史记录与权限",
@@ -115,11 +118,12 @@ fn page_index(p: Page) -> usize {
         Page::System => 0,
         Page::Time => 1,
         Page::Look => 2,
-        Page::Apps => 3,
-        Page::Hotkeys => 4,
-        Page::Notify => 5,
-        Page::Update => 6,
-        Page::About => 7,
+        Page::Anim => 3,
+        Page::Apps => 4,
+        Page::Hotkeys => 5,
+        Page::Notify => 6,
+        Page::Update => 7,
+        Page::About => 8,
     }
 }
 
@@ -163,6 +167,7 @@ struct State {
     notify_unread: u32,
     notify_total: u32,
     notify_version: u32,
+    anim: Option<sinfo::AnimCfg>,
 }
 
 fn state_name(s: u8) -> &'static str {
@@ -246,8 +251,13 @@ fn nav_glyph(w: &mut wm::Win, x: i16, y: i16, page: Page, c: u32) {
             w.shape(wm::OP_VLINE, cx, y, 0, ray, c);
             w.shape(wm::OP_VLINE, cx, at(10) - ray, 0, ray, c);
         }
+        Page::Anim => {
+            /* Motion: three receding speed lines. */
+            w.shape(wm::OP_HLINE, x, at(2), g * 6 / 10, 1, c);
+            w.shape(wm::OP_HLINE, x + g * 2 / 10, at(5), g * 8 / 10, 1, c);
+            w.shape(wm::OP_HLINE, x + g * 1 / 10, at(8), g * 6 / 10, 1, c);
+        }
         Page::Apps => {
-            /* Four tiles, the grid every app launcher uses. */
             let t = g * 4 / 10;
             let s = g * 5 / 10;
 
@@ -1185,6 +1195,211 @@ fn hotkey_conflict_note(action: u32) -> &'static str {
     }
 }
 
+fn anim_std() -> sinfo::AnimCfg {
+    sinfo::AnimCfg {
+        version: 0,
+        started: 0,
+        completed: 0,
+        cancelled: 0,
+        skipped: 0,
+        dropped: 0,
+        level: sinfo::ANIM_LEVEL_STANDARD,
+        window: 1,
+        transition: 1,
+        widget: 1,
+        duration_pct: 100,
+        active: 0,
+        pad: 0,
+    }
+}
+
+fn anim_of(s: &State) -> sinfo::AnimCfg {
+    s.anim.unwrap_or(anim_std())
+}
+
+fn anim_level_name(lv: u8) -> &'static str {
+    match lv {
+        sinfo::ANIM_LEVEL_OFF => ui::l("关闭", "Off"),
+        sinfo::ANIM_LEVEL_LOW => ui::l("精简", "Reduced"),
+        sinfo::ANIM_LEVEL_FULL => ui::l("完整", "Full"),
+        _ => ui::l("标准", "Standard"),
+    }
+}
+
+fn anim_level_desc(lv: u8) -> &'static str {
+    match lv {
+        sinfo::ANIM_LEVEL_OFF => ui::l(
+            "已关闭全部动画：最低渲染开销，适合低配设备或远程会话。",
+            "All motion off: lowest render cost for low-end devices or remote sessions.",
+        ),
+        sinfo::ANIM_LEVEL_LOW => ui::l(
+            "精简：仅保留较短的窗口淡入，过渡与控件动效关闭，时长 50%。",
+            "Reduced: short window fade only; transitions and widgets off, 50% duration.",
+        ),
+        sinfo::ANIM_LEVEL_FULL => ui::l(
+            "完整：全部分类开启，时长放宽到 130%，观感更舒展。",
+            "Full: every category on with 130% duration for a more relaxed feel.",
+        ),
+        _ => ui::l(
+            "标准：窗口、过渡与控件动效全部开启，按设计时长播放。",
+            "Standard: window, transition and widget motion at the authored duration.",
+        ),
+    }
+}
+
+fn anim_cat_name(cat: u8) -> &'static str {
+    match cat {
+        sinfo::ANIM_CAT_WINDOW => ui::l("窗口动画", "Window animations"),
+        sinfo::ANIM_CAT_TRANSITION => ui::l("过渡动画", "Transition animations"),
+        _ => ui::l("控件动效", "Widget feedback"),
+    }
+}
+
+fn anim_tier_rect(i: usize) -> (i16, i16, i16, i16) {
+    let gap = ui::px(8);
+    let bw = (ui::content_w() - ui::px(28) - 3 * gap) / 4;
+
+    (ui::content_x() + ui::px(14) + i as i16 * (bw + gap),
+     ui::px(80) + ui::px(64), bw, ui::px(48))
+}
+
+fn anim_cat_row_y(i: usize) -> i16 {
+    ui::px(242) + ui::px(66) + i as i16 * ui::px(36)
+}
+
+fn anim_cat_rect(i: usize) -> (i16, i16, i16, i16) {
+    let bw = ui::px(70);
+
+    (ui::content_x() + ui::content_w() - ui::px(14) - bw,
+     anim_cat_row_y(i), bw, ui::px(24))
+}
+
+fn anim_differs(old: Option<sinfo::AnimCfg>, new: sinfo::AnimCfg) -> bool {
+    match old {
+        Some(a) => {
+            a.version != new.version || a.level != new.level
+                || a.window != new.window || a.transition != new.transition
+                || a.widget != new.widget || a.duration_pct != new.duration_pct
+                || a.active != new.active || a.started != new.started
+                || a.completed != new.completed || a.cancelled != new.cancelled
+                || a.skipped != new.skipped || a.dropped != new.dropped
+        }
+        None => true,
+    }
+}
+
+fn page_anim(w: &mut wm::Win, s: &State) {
+    let cx = ui::content_x();
+    let cw = ui::content_w();
+    let x = cx + ui::px(14);
+    let cur = anim_of(s);
+
+    /* Card 1: motion tier presets. */
+    let top = ui::px(80);
+    card(w, cx, top, cw, ui::px(152), ui::l("动画档位", "Motion tier"));
+    w.text(
+        x,
+        top + ui::px(36),
+        ui::dim(),
+        ui::l(
+            "低配设备可选「关闭」；档位即时生效并保存到 anim.cfg。",
+            "Pick Off on low-end devices; changes apply at once and save to anim.cfg.",
+        ),
+    );
+    for i in 0..4usize {
+        let (bx, by, bw, bh) = anim_tier_rect(i);
+        let sel = cur.level == i as u8;
+
+        button(w, bx, by, bw, bh, anim_level_name(i as u8), s.accent, !sel, false);
+        if sel {
+            /* Selected tier: an accent underline makes the active preset
+             * readable even when the row fill is subtle. */
+            w.fill(bx + ui::px(10), by + bh - ui::px(4),
+                   bw - ui::px(20), ui::px(2), s.accent);
+        }
+    }
+    w.text(x, top + ui::px(126), ui::dim(), anim_level_desc(cur.level));
+
+    /* Card 2: per-category switches. */
+    let top2 = ui::px(242);
+    card(w, cx, top2, cw, ui::px(196), ui::l("分类开关", "Category switches"));
+    w.text(
+        x,
+        top2 + ui::px(36),
+        ui::dim(),
+        if cur.level == sinfo::ANIM_LEVEL_OFF {
+            ui::l(
+                "总档位为关闭，以下分类全部停用；先选择精简/标准/完整。",
+                "Master tier is Off, so every category is off; pick Reduced/Standard/Full first.",
+            )
+        } else {
+            ui::l(
+                "单独控制每一类动画；关闭后该类立刻变为瞬时切换。",
+                "Toggle each family; turning one off makes it switch instantly.",
+            )
+        },
+    );
+    for i in 0..3usize {
+        let cat = i as u8;
+        let ry = anim_cat_row_y(i);
+        let on = cur.is_enabled(cat);
+        let (tx, ty, tw, th) = anim_cat_rect(i);
+
+        w.text(x, ry + ui::px(4),
+               if cur.level == sinfo::ANIM_LEVEL_OFF { ui::dim() } else { ui::text() },
+               anim_cat_name(cat));
+        w.text(x + ui::px(132), ry + ui::px(4),
+               if on { s.accent } else { ui::dim() },
+               if on { ui::l("已开启", "On") } else { ui::l("已关闭", "Off") });
+        button(w, tx, ty, tw, th,
+               if on { ui::l("关闭", "Off") } else { ui::l("开启", "On") },
+               s.accent, cur.level == sinfo::ANIM_LEVEL_OFF, false);
+    }
+    w.text(
+        x,
+        top2 + ui::px(166),
+        ui::dim(),
+        ui::l(
+            "窗口：打开/最小化恢复；过渡：面板滑入、Dock 自动隐藏、开机/关机转场。",
+            "Window: open/restore; transition: panels, dock auto-hide, boot/shutdown handover.",
+        ),
+    );
+
+    /* Card 3: live scheduler counters. */
+    let top3 = ui::px(454);
+    card(w, cx, top3, cw, ui::px(104), ui::l("调度状态", "Scheduler status"));
+    let mut l1 = ui::Buf::new();
+    l1.s(ui::l("当前：", "Now: "))
+        .s(anim_level_name(cur.level))
+        .s(ui::l(" · 时长 ", " · duration "))
+        .num(cur.duration_pct as u32)
+        .s(ui::l("% · 运行中 ", "% · running "))
+        .num(cur.active as u32)
+        .s(ui::l(" 项", ""));
+    w.text(x, top3 + ui::px(34), ui::text(), l1.str());
+    let mut l2 = ui::Buf::new();
+    l2.s(ui::l("累计：启动 ", "Totals: started "))
+        .num(cur.started)
+        .s(ui::l(" · 完成 ", " · completed "))
+        .num(cur.completed)
+        .s(ui::l(" · 取消 ", " · cancelled "))
+        .num(cur.cancelled)
+        .s(ui::l(" · 跳过 ", " · skipped "))
+        .num(cur.skipped)
+        .s(ui::l(" · 丢弃 ", " · dropped "))
+        .num(cur.dropped);
+    w.text(x, top3 + ui::px(56), ui::dim(), l2.str());
+    w.text(
+        x,
+        top3 + ui::px(78),
+        ui::dim(),
+        ui::l(
+            "关闭后：窗口直接显示，菜单/面板/底部栏直接到位，关机不经逐帧淡出。",
+            "When off: windows, menus, panels, dock and shutdown all cut straight to final state.",
+        ),
+    );
+}
+
 fn page_hotkeys(w: &mut wm::Win, s: &State) {
     let cx = ui::content_x();
     let cw = ui::content_w();
@@ -1310,6 +1525,7 @@ fn draw(w: &mut wm::Win, s: &State, menu: &ui::Menu) {
         Page::System => page_system(w, s),
         Page::Time => page_time(w, s),
         Page::Look => page_look(w, s),
+        Page::Anim => page_anim(w, s),
         Page::Apps => page_apps(w, s),
         Page::Hotkeys => page_hotkeys(w, s),
         Page::Notify => page_notify(w, s),
@@ -1372,6 +1588,7 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("系统", "System"), 11, 0),
             ui::MenuItem::new(ui::l("时间", "Time"), 12, 0),
             ui::MenuItem::new(ui::l("个性化", "Personalization"), 13, 0),
+            ui::MenuItem::new(ui::l("动画", "Motion"), 19, 0),
             ui::MenuItem::new(ui::l("应用", "Apps"), 14, 0),
             ui::MenuItem::new(ui::l("快捷键", "Shortcuts"), 15, 0),
             ui::MenuItem::new(ui::l("通知", "Notifications"), 16, 0),
@@ -1386,6 +1603,7 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("系统", "System"), 11, 0),
             ui::MenuItem::new(ui::l("时间", "Time"), 12, 0),
             ui::MenuItem::new(ui::l("个性化", "Personalization"), 13, 0),
+            ui::MenuItem::new(ui::l("动画", "Motion"), 19, 0),
             ui::MenuItem::new(ui::l("应用", "Apps"), 14, 0),
             ui::MenuItem::new(ui::l("快捷键", "Shortcuts"), 15, 0),
             ui::MenuItem::new(ui::l("通知", "Notifications"), 16, 0),
@@ -1398,6 +1616,7 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("系统", "System"), 11, 0),
             ui::MenuItem::new(ui::l("时间", "Time"), 12, 0),
             ui::MenuItem::new(ui::l("个性化", "Personalization"), 13, 0),
+            ui::MenuItem::new(ui::l("动画", "Motion"), 19, 0),
             ui::MenuItem::new(ui::l("应用", "Apps"), 14, 0),
             ui::MenuItem::new(ui::l("快捷键", "Shortcuts"), 15, 0),
             ui::MenuItem::new(ui::l("通知", "Notifications"), 16, 0),
@@ -1430,7 +1649,7 @@ fn settings_action(action: u16, w: &mut wm::Win, s: &mut State, sys_port: u64) {
 
             handle_click(w, s, x as i32, y as i32, sys_port)
         }
-        11..=18 => {
+        11..=19 => {
             let i = (action - 11) as i16;
             let y = ui::px(62) + i * ui::px(42) + ui::px(20);
 
@@ -1560,6 +1779,7 @@ pub extern "C" fn _start() -> ! {
         notify_unread: 0,
         notify_total: 0,
         notify_version: 0,
+        anim: None,
     };
 
     ui::set_layout(cw, ch, DESIGN_W, DESIGN_H);
@@ -1575,6 +1795,7 @@ pub extern "C" fn _start() -> ! {
     load_stats(sys_port, &mut s.st);
     s.n_tasks = load_tasks(sys_port, &mut s.tasks);
     s.hk = sinfo::hotkeys(sys_port);
+    s.anim = sinfo::anim(sys_port);
     load_notify(sys_port, &mut s);
     draw(&mut win, &s, &menu);
 
@@ -1741,6 +1962,13 @@ pub extern "C" fn _start() -> ! {
                 {
                     draw(&mut win, &s, &menu);
                 }
+            } else if s.page == Page::Anim {
+                if let Some(a) = sinfo::anim_now(sys_port) {
+                    if anim_differs(s.anim, a) {
+                        s.anim = Some(a);
+                        draw(&mut win, &s, &menu);
+                    }
+                }
             }
         }
         /* B-36: one tick per iteration, so the `idle >= 40` refresh above
@@ -1778,6 +2006,9 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                 }
                 if *p == Page::Notify {
                     load_notify(sys_port, s);
+                }
+                if *p == Page::Anim {
+                    s.anim = sinfo::anim(sys_port);
                 }
                 return;
             }
@@ -2047,6 +2278,38 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                         }
                         return;
                     }
+                }
+            }
+        }
+        Page::Anim => {
+            for i in 0..4usize {
+                if in_rect(x, y, anim_tier_rect(i)) {
+                    if let Some(r) = sinfo::anim_set_level(sys_port, i as u8) {
+                        s.anim = Some(r);
+                        s.note = match i as u8 {
+                            sinfo::ANIM_LEVEL_OFF => "已关闭全部动画",
+                            sinfo::ANIM_LEVEL_LOW => "已切换到精简动画",
+                            sinfo::ANIM_LEVEL_FULL => "已切换到完整动画",
+                            _ => "已切换到标准动画",
+                        };
+                    }
+                    return;
+                }
+            }
+            for i in 0..3usize {
+                if in_rect(x, y, anim_cat_rect(i)) {
+                    let cur = anim_of(s);
+                    if cur.level == sinfo::ANIM_LEVEL_OFF {
+                        s.note = "总档位为关闭，请先选择精简、标准或完整";
+                        return;
+                    }
+                    let cat = i as u8;
+                    let target = !cur.is_enabled(cat);
+                    if let Some(r) = sinfo::anim_set_enabled(sys_port, cat, target) {
+                        s.anim = Some(r);
+                        s.note = if target { "已开启该动画分类" } else { "已关闭该动画分类" };
+                    }
+                    return;
                 }
             }
         }

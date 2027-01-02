@@ -55,6 +55,13 @@
 #define SYSINFO_REQ_HOTKEYS   0x032Bu /* global hotkey table, query or modify */
 #define SYSINFO_REQ_NOTIFY    0x032Du /* notification center: post/history/perms */
 #define SYSINFO_RSP_NOTIFY    0x032Eu /* notification status/history/perms (128 B) */
+#define SYSINFO_REQ_ANIM      0x033Bu /* animation scheduler profile: query/tier/category/reset */
+#define SYSINFO_RSP_ANIM      0x033Cu /* animation profile + scheduler stats (32 B) */
+
+#define SYSINFO_ANIM_OP_QUERY     0u
+#define SYSINFO_ANIM_OP_SET_LEVEL 1u
+#define SYSINFO_ANIM_OP_SET_CAT   2u
+#define SYSINFO_ANIM_OP_RESET     3u
 
 typedef struct {
   UINT32 lang;    /* 0 zh, 1 en */
@@ -582,6 +589,32 @@ _Static_assert(sizeof(sysinfo_notify_rec_t) == SYSINFO_NOTIFY_REC_BYTES,
                "notify record layout");
 _Static_assert(sizeof(sysinfo_notify_perm_t) == 56u, "notify perm layout");
 _Static_assert(sizeof(sysinfo_notify_rsp_t) == 128u, "notify reply layout");
+
+typedef struct {
+  UINT8  op;    /* SYSINFO_ANIM_OP_* */
+  UINT8  cat;   /* nd_anim_cat_t for SET_CAT */
+  UINT16 pad;
+  UINT32 value; /* level, 0/1 switch, or unused */
+} sysinfo_anim_req_t;
+
+typedef struct {
+  UINT32 version;
+  UINT32 started;
+  UINT32 completed;
+  UINT32 cancelled;
+  UINT32 skipped;
+  UINT32 dropped;
+  UINT8  level;        /* nd_anim_level_t */
+  UINT8  window;       /* 0/1 */
+  UINT8  transition;   /* 0/1 */
+  UINT8  widget;       /* 0/1 */
+  UINT8  duration_pct; /* 0 .. 200 */
+  UINT8  active;       /* live scheduler jobs */
+  UINT16 pad;
+} sysinfo_anim_rsp_t;
+
+_Static_assert(sizeof(sysinfo_anim_req_t) == 8u, "anim request layout");
+_Static_assert(sizeof(sysinfo_anim_rsp_t) == 32u, "anim reply layout");
 
 /* Create the port. Call once, after the scheduler owns a task table. */
 void sysinfo_init(void);

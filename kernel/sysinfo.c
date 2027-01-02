@@ -31,6 +31,8 @@
 #include "install.h"
 #include "hotkey_cfg.h"
 #include "nd_hotkey.h"
+#include "nd_anim.h"
+#include "nd_anim_cfg.h"
 
 #if CONFIG_NOVUS_IPC && CONFIG_NOVUS_WM
 
@@ -1191,6 +1193,51 @@ static void req_monitor(const ipc_msg_t *m) {
   answer(m, SYSINFO_RSP_MONITOR, &r, sizeof(r));
 }
 
+static void req_anim(const ipc_msg_t *m) {
+  sysinfo_anim_rsp_t r;
+  sysinfo_anim_req_t q;
+  const nd_anim_cfg_t *c;
+  const nd_anim_stats_t *st;
+
+  memset(&q, 0, sizeof(q));
+  if (m->hdr.len >= sizeof(q)) {
+    memcpy(&q, m->payload, sizeof(q));
+    switch (q.op) {
+    case SYSINFO_ANIM_OP_SET_LEVEL:
+      (void)anim_cfg_set_level(q.value);
+      break;
+    case SYSINFO_ANIM_OP_SET_CAT:
+      (void)anim_cfg_set_enabled(q.cat, q.value);
+      break;
+    case SYSINFO_ANIM_OP_RESET:
+      (void)anim_cfg_reset();
+      break;
+    case SYSINFO_ANIM_OP_QUERY:
+    default:
+      break;
+    }
+  }
+  memset(&r, 0, sizeof(r));
+  c = nd_anim_cfg();
+  st = nd_anim_stats();
+  r.version = c->version;
+  r.started = st->started;
+  r.completed = st->completed;
+  r.cancelled = st->cancelled;
+  r.skipped = st->skipped;
+  r.dropped = st->dropped;
+  r.level = c->level;
+  r.window = c->window;
+  r.transition = c->transition;
+  r.widget = c->widget;
+  r.duration_pct = c->duration_pct;
+  {
+    UINT32 active = nd_anim_active();
+    r.active = (UINT8)(active > 255u ? 255u : active);
+  }
+  answer(m, SYSINFO_RSP_ANIM, &r, sizeof(r));
+}
+
 static void handle(const ipc_msg_t *m) {
   switch (m->hdr.type) {
   case SYSINFO_REQ_TASKS:
@@ -1270,6 +1317,9 @@ static void handle(const ipc_msg_t *m) {
     break;
   case SYSINFO_REQ_NOTIFY:
     req_notify(m);
+    break;
+  case SYSINFO_REQ_ANIM:
+    req_anim(m);
     break;
   case SYSINFO_REQ_KILL:
     req_kill(m);

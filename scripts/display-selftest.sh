@@ -18,6 +18,7 @@ python3 tools/fontgen/fallback.py build/nd_font_fallback.h
 build/tests/memory-selftest.exe
 "$HOSTCC" -DNOVUS_HOSTED_BUILD=1 "${flags[@]}" -DCONFIG_NOVUS_GUI=1 -DND_SELFTEST_ONLY=1 scripts/display-selftest.c \
     graphics/nd_core.c graphics/nd_liquid.c graphics/nd_font.c graphics/nd_font_uni.c \
+    graphics/nd_anim.c \
     graphics/nd_lang.c graphics/nd_lang_dict.c graphics/nd_theme.c graphics/nd_dock.c \
     graphics/nd_hotkey.c \
     graphics/nd_jpeg.c graphics/nd_demo.c graphics/nd_notify.c \

@@ -169,6 +169,10 @@ struct ng_widget {
    * from LV_STATE_*, but driven by an animation instead of a lookup. */
   UINT16       hover_p;
   UINT16       press_p;
+  /* Overlay entrance transition (0..1000). Set by ng_show()/ng_menu_open()
+   * for overlay surfaces, advanced by ng_tick() through the central
+   * animation scheduler; 1000 means fully settled. */
+  UINT16       appear_p;
   ng_widget_t *parent;
   ng_widget_t *first;
   ng_widget_t *next;
@@ -296,6 +300,9 @@ struct ng_ctx {
  * a button that waits to look pressed reads as dropped input. */
 #define NG_ANIM_HOVER_TICKS 8u
 #define NG_ANIM_PRESS_TICKS 3u
+/* Overlay panel entrance: slide up this many pixels over this many ms. */
+#define NG_ANIM_APPEAR_MS 160u
+#define NG_ANIM_APPEAR_OFFSET 14
 
 /* Easing curves, input and output in 0..1000. Same three shapes LVGL's
  * lv_anim_path_* offers; ease-out is the default because a control that

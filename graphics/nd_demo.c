@@ -19,6 +19,7 @@
 #include "nvgui.h"
 #include "nd_theme.h"
 #include "nd_dock.h"
+#include "nd_anim.h"
 #include "nd_hotkey.h"
 #include "nd_wallpaper.h"
 #include "nd_input.h"
@@ -634,6 +635,9 @@ static UINT32       g_theme_seen;
 static UINT32       g_lang_seen;
 static UINT32       g_dock_seen;
 static INT32        g_autohide_y;    /* current downward shift, 0 = shown */
+static INT32        g_dock_anim_from;
+static INT32        g_dock_anim_target;
+static UINT8        g_dock_anim_active;
 static int          g_reopen_quick;  /* keep quick card open across dock rebuild */
 static char         g_clock[8] = "00:00";
 static char         g_date[12] = "----/--/--";
@@ -1704,12 +1708,20 @@ static int notify_handle_mouse(const nd_event_t *ev) {
   return 0;
 }
 
+static void dock_anim_reset(void) {
+  (void)nd_anim_cancel(ND_ANIM_ID_SHELL_DOCK);
+  g_dock_anim_active = 0u;
+  g_dock_anim_from = 0;
+  g_dock_anim_target = 0;
+  g_autohide_y = 0;
+}
+
 /* Auto-hide: when enabled, the pill slides down by its own height and
  * leaves only its top lip at the bottom edge. Moving the pointer into the
  * bottom trigger band or having the start menu / quick settings open brings
- * it back. Movement is stepped one small increment per 100 Hz tick, using
- * nd_dock_shift so paint damage and the built-in boot/shutdown slide share
- * the same resting-position bookkeeping. */
+ * it back. The motion is one scheduler job (140 ms ease-out); with the
+ * transition category off the dock snaps between positions so low-end
+ * devices do not pay per-tick repaints. */
 static void dock_autohide_tick(void) {
   const nd_dock_cfg_t *cfg = nd_dock_cfg();
   nd_surface_t *s;
@@ -1717,9 +1729,11 @@ static void dock_autohide_tick(void) {
   INT32 px = 0;
   INT32 py = 0;
   INT32 target;
-  INT32 step;
 
   if (!cfg->auto_hide) {
+    (void)nd_anim_cancel(ND_ANIM_ID_SHELL_DOCK);
+    g_dock_anim_active = 0u;
+    g_dock_anim_target = 0;
     if (g_autohide_y != 0) {
       g_autohide_y = 0;
       nd_dock_shift(0);
@@ -1744,25 +1758,43 @@ static void dock_autohide_tick(void) {
       (px >= dg.x && px < dg.x + dg.w && py >= dg.y)) {
     target = 0;
   }
-  if (g_autohide_y == target) {
+  if (target != g_dock_anim_target ||
+      (!g_dock_anim_active && g_autohide_y != target)) {
+    g_dock_anim_target = target;
+    if (!nd_anim_enabled(ND_ANIM_CAT_TRANSITION) || g_autohide_y == target) {
+      (void)nd_anim_cancel(ND_ANIM_ID_SHELL_DOCK);
+      g_dock_anim_active = 0u;
+      g_autohide_y = target;
+      nd_dock_shift(g_autohide_y);
+    } else if (nd_anim_start(ND_ANIM_ID_SHELL_DOCK, ND_ANIM_CAT_TRANSITION,
+                             140u)) {
+      g_dock_anim_from = g_autohide_y;
+      g_dock_anim_active = 1u;
+    } else {
+      g_autohide_y = target;
+      nd_dock_shift(g_autohide_y);
+    }
     return;
   }
-  step = dg.h / 6;
-  if (step < 1) {
-    step = 1;
-  }
-  if (g_autohide_y < target) {
-    g_autohide_y += step;
-    if (g_autohide_y > target) {
-      g_autohide_y = target;
+  if (g_dock_anim_active) {
+    UINT32 p = nd_anim_progress(ND_ANIM_ID_SHELL_DOCK);
+    INT32  ny;
+
+    if (p >= 1000u) {
+      ny = g_dock_anim_target;
+      g_dock_anim_active = 0u;
+    } else {
+      UINT32 e = nd_anim_ease_out(p);
+
+      ny = g_dock_anim_from +
+           (INT32)(((INT64)(g_dock_anim_target - g_dock_anim_from) *
+                    (INT64)e) / 1000);
     }
-  } else {
-    g_autohide_y -= step;
-    if (g_autohide_y < target) {
-      g_autohide_y = target;
+    if (ny != g_autohide_y) {
+      g_autohide_y = ny;
+      nd_dock_shift(g_autohide_y);
     }
   }
-  nd_dock_shift(g_autohide_y);
 }
 
 /* ---- media hotplug toast ---------------------------------------------- */
@@ -3506,6 +3538,17 @@ void nd_boot_transition(void) {
   full = nd_rect(0, 0, canvas->w, canvas->h);
   span = nd_dock_span();
 
+  /* Motion profile OFF/LOW without transitions: skip the dock rise and the
+   * splash dim entirely and present the finished desktop once. */
+  if (!nd_anim_enabled(ND_ANIM_CAT_TRANSITION)) {
+    nd_dock_shift(0);
+    nd_surface_reset_clip(canvas);
+    nd_demo_paint(full);
+    nd_present(full);
+    kputs("[BA] handover: animation disabled, single present\n");
+    return;
+  }
+
   /* The boot animation ends here, not at ExitBootServices: the rail has just
    * been filled to 100% by the caller, and this closes it out by dimming the
    * splash to black with the mark still on it. Frame zero below is then the
@@ -3638,7 +3681,7 @@ void nd_demo_init(void) {
   g_dock_seen = nd_dock_version();
   g_hotkey_seen = nd_hotkey_version();
   g_notify_seen = nd_notify_version();
-  g_autohide_y = 0;
+  dock_anim_reset();
 
   /* The boot animation's last authored step: the rail reaches 100% and the
    * line says what the machine has arrived at, one frame before the dim and
@@ -3666,7 +3709,8 @@ void nd_demo_init(void) {
    * Runs before nd_boot_splash_end() so the splash still reports the logo
    * rectangle it drew. */
   full = nd_rect(0, 0, frame->w, frame->h);
-  if (nd_canvas_buffered() && nd_framebuffer_is_wc()) {
+  if (nd_canvas_buffered() && nd_framebuffer_is_wc() &&
+      nd_anim_enabled(ND_ANIM_CAT_TRANSITION)) {
     /* B-24: four steps, not eight. The rise is cosmetic and it sits between
      * "the machine has finished booting" and "the desktop accepts input" -
      * every step is a whole-screen compose plus a whole-screen present plus
@@ -3699,9 +3743,9 @@ void nd_demo_init(void) {
     nd_dock_shift(0);
     kputs("[BA] handover: wallpaper in one frame, dock rise\n");
   } else {
-    /* Uncached scanout or no off-screen buffer: every frame is expensive
-     * and visibly drawn, so the desktop appears in a single present. */
-    kputs("[BA] handover: single present (slow scanout)\n");
+    /* Uncached scanout, no off-screen buffer, or transition animations
+     * turned off on a low-end device: the desktop appears in one present. */
+    kputs("[BA] handover: single present\n");
   }
   /* The last frame is the desktop at rest, whichever path ran. */
   nd_dock_shift(0);
@@ -3786,7 +3830,7 @@ void nd_demo_theme_sync(void) {
   g_dock_seen = nd_dock_version();
   g_hotkey_seen = nd_hotkey_version();
   g_notify_seen = nd_notify_version();
-  g_autohide_y = 0;
+  dock_anim_reset();
   kputs("[ND] theme applied: ");
   kputs(nd_theme_is_dark() ? "dark\n" : "light\n");
 }
@@ -4067,6 +4111,7 @@ void nd_demo_tick(void) {
   if (!g_demo_ready) {
     return;
   }
+  (void)nd_anim_tick();
   nd_input_poll();
   while (nd_input_pop(&ev) != 0) {
     if (ev.type == ND_EV_MOUSE_MOVE) {
