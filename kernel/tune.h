@@ -2,7 +2,7 @@
  * Novus OS - low-level tuning interface (TUNE).
  *
  * Shared numeric constants for the scheduler tuning path. Applications use
- * SYS_TUNE (84) or the sysinfo SYSINFO_REQ_TUNE protocol to adjust their own
+ * SYS_TUNE (85) or the sysinfo SYSINFO_REQ_TUNE protocol to adjust their own
  * scheduling class / slice, and a privileged settings client can adjust the
  * global scheduler mode. Everything is fixed-width and allocation-free.
  */

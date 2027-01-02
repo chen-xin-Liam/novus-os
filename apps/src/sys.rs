@@ -119,7 +119,7 @@ pub fn transport_call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
 pub fn is_transport(nr: u64) -> bool {
     matches!(nr, 1 | 2 | 4 | 5 | 6 | 7 | 27 | 38 | 40 |
                  44 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 59 |
-                 60 | 66 | 67 | 83)
+                 60 | 66 | 67 | 83 | 84)
 }
 
 /// One operation, by whichever path it travels on.
@@ -153,11 +153,11 @@ pub const TUNE_MODE_BALANCED: u64 = 0;
 pub const TUNE_MODE_LATENCY: u64 = 1;
 pub const TUNE_MODE_THROUGHPUT: u64 = 2;
 
-/// SYS_TUNE(84): change this process's own scheduling priority or slice.
+/// SYS_TUNE(85): change this process's own scheduling priority or slice.
 /// `set` = false queries (prio/slice return the current value, MODE returns
 /// the global mode); `set` = true applies `value`.
 pub fn tune(id: u64, set: bool, value: u64) -> i64 {
-    call(84, id, set as u64, value, 0)
+    call(85, id, set as u64, value, 0)
 }
 
 pub fn dmesg(buf: &mut [u8], previous: bool) -> i64 {

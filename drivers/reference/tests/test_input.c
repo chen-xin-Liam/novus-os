@@ -99,10 +99,11 @@ static void fake_out8(UINT16 port, UINT8 value, VOID *ctx) {
     }
     if (f->pending_cmd == REF_PS2_CMD_WRITE_AUX) {
       f->pending_cmd = 0;
+      /* A real PS/2 mouse ACKs every command before its reply data:
+       * Get Device ID answers 0xFA then the ID, not the ID alone. */
+      queue_byte(f, 0xFAu, TRUE);
       if (value == 0xF2u) {
         queue_byte(f, f->aux_id, TRUE);
-      } else {
-        queue_byte(f, 0xFAu, TRUE);
       }
       return;
     }

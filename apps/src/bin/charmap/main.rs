@@ -233,9 +233,9 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
                 wm::Ev::Mouse(m) if m.kind == wm::MOUSE_WHEEL => {
-                    if m.wheel < 0 && st.page > 0 {
+                    if m.wheel > 0 && st.page > 0 {
                         st.page -= 1;
-                    } else if m.wheel > 0 && st.page < 63 {
+                    } else if m.wheel < 0 && st.page < 63 {
                         st.page += 1;
                     }
                     redraw = true;
