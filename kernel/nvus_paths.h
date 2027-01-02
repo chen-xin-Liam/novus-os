@@ -18,6 +18,7 @@
 #define NVUS_BOOT_CFG_FILE  "/Novus/kernel/core/boot.cfg"
 #define NVUS_HOTKEY_CFG_FILE "/Novus/kernel/core/hotkeys.cfg"
 #define NVUS_NOTIFY_CFG_FILE "/Novus/kernel/core/notify.cfg"
+#define NVUS_CLEANUP_CFG_FILE "/Novus/kernel/core/cleanup.cfg"
 #define NVUS_USERS_DB_FILE  "/ProgramData/Security/users.db"
 #define NVUS_ICON_DIR       "/Novus/icons"  /* user drop folder: shell .ico */
 #define NVUS_REGISTRY_FILE  "/Novus/wincompat/system32/registry.cfg"

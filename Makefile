@@ -202,6 +202,7 @@ SRC := arch/x86_64/boot/main.c \
     kernel/boot_cfg.c \
     kernel/hotkey_cfg.c \
     kernel/notify_cfg.c \
+    kernel/temp_clean.c \
     kernel/boot_menu.c \
     kernel/sched.c \
        kernel/clock.c \

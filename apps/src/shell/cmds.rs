@@ -18514,6 +18514,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("smbd", super::applets::cmd_smbd),
     ("svcmgr", super::applets::cmd_svcmgr),
     ("service", super::applets::cmd_svcmgr),
+    ("cleanup", super::applets::cmd_cleanup),
     ("health", super::applets::cmd_health),
     ("getconf", cmd_getconf),
     /* BusyBox-style applets (apps/src/shell/applets.rs). */
