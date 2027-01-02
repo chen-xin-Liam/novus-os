@@ -22,7 +22,7 @@ const CELL_W: i16 = 112;
 const CELL_H: i16 = 30;
 
 /* 与控制面板同一份清单。 */
-const APPS: [(&str, &str); 24] = [
+const APPS: [(&str, &str); 25] = [
     ("文件资源管理器", "fileman"),
     ("任务管理器", "taskman"),
     ("设置", "settings"),
@@ -30,6 +30,7 @@ const APPS: [(&str, &str); 24] = [
     ("设备管理器", "devmgmt"),
     ("媒体播放器", "imgview"),
     ("PDF 查看器", "pdfview"),
+    ("录音机", "recorder"),
     ("Python 解释器", "nuspython"),
     ("浏览器", "browser"),
     ("计算器", "calc"),

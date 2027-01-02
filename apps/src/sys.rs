@@ -884,6 +884,70 @@ pub fn gfx3d_query(q: &mut Gfx3dQuery) -> i64 {
          core::mem::size_of::<Gfx3dQuery>() as u64, 0, 0)
 }
 
+/* ---- microphone capture (SYS_AUDIO) ---- */
+
+pub const SYS_AUDIO: u64 = 91;
+pub const AUDIO_OP_INFO: u64 = 0;
+pub const AUDIO_OP_START: u64 = 1;
+pub const AUDIO_OP_STOP: u64 = 2;
+pub const AUDIO_OP_READ: u64 = 3;
+pub const AUDIO_BACKEND_NONE: u8 = 0;
+pub const AUDIO_BACKEND_HDA: u8 = 1;
+pub const AUDIO_BACKEND_SIM: u8 = 2;
+pub const AUDIO_START_FORCE_SIM: u64 = 0x1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AudioInfo {
+    pub size: u32,
+    pub ready: u8,
+    pub running: u8,
+    pub backend: u8,
+    pub input_streams: u8,
+    pub adc_nid: u8,
+    pub mic_pin: u8,
+    pub routed: u8,
+    pub pad0: u8,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits: u16,
+    pub level: u32,
+    pub bytes: u64,
+    pub pad: [u8; 8],
+}
+const _: [(); 40] = [(); core::mem::size_of::<AudioInfo>()];
+
+pub fn audio_info() -> Option<AudioInfo> {
+    let mut info = AudioInfo {
+        size: 0, ready: 0, running: 0, backend: 0, input_streams: 0,
+        adc_nid: 0, mic_pin: 0, routed: 0, pad0: 0,
+        sample_rate: 0, channels: 0, bits: 0, level: 0, bytes: 0, pad: [0; 8],
+    };
+    let rc = call(91, AUDIO_OP_INFO, &mut info as *mut AudioInfo as u64,
+                  core::mem::size_of::<AudioInfo>() as u64, 0);
+    if rc == 0 && info.size as usize == core::mem::size_of::<AudioInfo>() {
+        Some(info)
+    } else {
+        None
+    }
+}
+
+/// Start a capture session. `flags` bit 0 forces the simulated source.
+pub fn audio_start(flags: u64) -> i64 {
+    call(91, AUDIO_OP_START, flags, 0, 0)
+}
+
+pub fn audio_stop() -> i64 {
+    call(91, AUDIO_OP_STOP, 0, 0, 0)
+}
+
+/// Pull PCM (mono 48 kHz / 16-bit LE) from the active session. The kernel
+/// stages at most 8 KiB per call and returns an even byte count, 0 when no
+/// samples are ready yet, or a negative error code.
+pub fn audio_read(buf: &mut [u8]) -> i64 {
+    call(91, AUDIO_OP_READ, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
+}
+
 /* ---- Low-level filesystem shims (kernel/svc.h) ---- */
 
 pub mod fs {

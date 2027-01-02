@@ -46,7 +46,9 @@
 #define HDA_ICS       0x0068u
 /* Stream descriptor blocks: input streams 0..3 start at 0x80, output
  * streams 0..3 at 0x100. Playback must use the output block or the
- * controller never matches the tag written into SD_CTL. */
+ * controller never matches the tag written into SD_CTL, and capture must use
+ * the input block for the same reason. */
+#define HDA_SD_IN_BASE 0x0080u
 #define HDA_SD_BASE   0x0100u
 #define HDA_SD_STRIDE 0x0020u
 
@@ -75,15 +77,27 @@
  * immediate-command and CORB word layout can carry. */
 #define HDA_V_SET_FMT     0x0200u /* payload: stream format (0x0011) */
 #define HDA_V_SET_AMP     0x0300u /* payload: 0 = unmute, 0 dB */
+#define HDA_V_SET_CONNECT 0x0701u /* payload: connection select index */
 #define HDA_V_SET_POWER   0x0705u /* payload: 0 = D0 */
 #define HDA_V_SET_STREAM  0x0706u /* payload: tag << 4 | channel */
-#define HDA_V_SET_PIN     0x0707u /* payload: bit1 = output enable */
+#define HDA_V_SET_PIN     0x0707u /* payload: IN_EN/OUT_EN/VREF bits */
 #define HDA_V_PARAMS      0x0F00u /* payload: parameter id, reply is the value */
+#define HDA_V_GET_CONN    0x0F02u /* payload: connection list index      */
 #define HDA_PAR_NODE_COUNT 0x04u  /* reply: count in 15:0, first node in 31:16 */
 #define HDA_PAR_WIDGET_CAP 0x09u  /* reply: widget type in bits 31..20          */
+#define HDA_PAR_PIN_CAP   0x0Cu   /* reply: bit5 IN capable, bit4 OUT capable   */
+#define HDA_PAR_CONN_LEN  0x0Eu   /* reply: connection list length in bits 6:0  */
+#define HDA_PAR_CONFIG    0x1Cu   /* reply: default device in bits 23:20        */
 
 #define HDA_FMT_48K_16_2 0x0011u
+#define HDA_FMT_48K_16_1 0x0010u
 #define HDA_STREAM_TAG   1u
+#define HDA_REC_TAG      2u
+
+/* Capture runs mono 48 kHz / 16-bit into a four-page cyclic buffer. The
+ * stream refills it continuously; read polls LPIB and drains the delta. */
+#define HDA_REC_PAGES 4u
+#define HDA_REC_BYTES (HDA_REC_PAGES * MM_PAGE_SIZE)
 
 /* One second of 48 kHz / 16 bit / 2 ch is 192 000 bytes = 47 pages, with
  * the last BDL entry shortened; the strip stays inside one BDL page. */
@@ -99,9 +113,20 @@ static volatile UINT8 *g_mmio;
 static UINT8  g_ready;
 static UINT8  g_codec;
 static UINT8  g_nsdo;
+static UINT8  g_niss;
 static UINT8  g_afg;
 static UINT8  g_dac;
 static UINT8  g_pin;
+static UINT8  g_adc;
+static UINT8  g_mic_pin;
+static UINT32 g_mic_pin_caps;
+static UINT32 g_mic_pin_score;
+static UINT8  g_rec_started;
+static UINT8  g_rec_routed;
+static UINT8  g_rec_pages_ok;
+static void  *g_rec_pages[HDA_REC_PAGES];
+static void  *g_rec_bdl;
+static UINT32 g_rec_pos;
 static UINT8  g_corb_on;
 static UINT8  g_corb_wp;
 static UINT8  g_rirb_rp;
@@ -278,6 +303,43 @@ static int hda_send(UINT8 cad, UINT8 nid, UINT16 verb, UINT8 data,
   return -1;
 }
 
+/* ---- codec graph helpers (used by the capture route search) ---- */
+static UINT32 hda_widget_type(UINT8 nid) {
+  UINT32 caps = 0u;
+
+  if (hda_send(g_codec, nid, HDA_V_PARAMS, HDA_PAR_WIDGET_CAP, &caps) != 0) {
+    return 0xFFu;
+  }
+  return (caps >> 20) & 0x0Fu;
+}
+
+static UINT32 hda_conn_count(UINT8 nid) {
+  UINT32 len = 0u;
+
+  if (hda_send(g_codec, nid, HDA_V_PARAMS, HDA_PAR_CONN_LEN, &len) != 0) {
+    return 0u;
+  }
+  return len & 0x7Fu;
+}
+
+/* Read one short-form connection list entry; long-form entries are skipped
+ * because their 16-bit widget id does not fit the packed immediate form. */
+static int hda_conn_widget(UINT8 nid, UINT32 index, UINT8 *out_id) {
+  UINT32 entry = 0u;
+
+  if (hda_send(g_codec, nid, HDA_V_GET_CONN, (UINT8)index, &entry) != 0) {
+    return -1;
+  }
+  if ((entry & 0x8000u) != 0u) {
+    return -1;
+  }
+  if ((entry & 0xFFu) == 0u) {
+    return -1;
+  }
+  *out_id = (UINT8)(entry & 0xFFu);
+  return 0;
+}
+
 /* ---- probe ---- */
 int hda_ready(void) { return g_codec != 0u ? 1 : 0; }
 
@@ -294,9 +356,18 @@ int hda_init(void) {
   g_ready = 0u;
   g_codec = 0u;
   g_nsdo = 0u;
+  g_niss = 0u;
   g_afg = 0u;
   g_dac = 0u;
   g_pin = 0u;
+  g_adc = 0u;
+  g_mic_pin = 0u;
+  g_mic_pin_caps = 0u;
+  g_mic_pin_score = 0u;
+  g_rec_started = 0u;
+  g_rec_routed = 0u;
+  g_rec_pages_ok = 0u;
+  g_rec_pos = 0u;
   g_corb_on = 0u;
   g_lpib = 0u;
   g_cbl = 0u;
@@ -336,11 +407,13 @@ int hda_init(void) {
 
   gcap = hda_rd32(HDA_GCAP);
   g_nsdo = (UINT8)(gcap & 0x0Fu);
+  g_niss = (UINT8)((gcap >> 8) & 0x0Fu);
   hda_log_u32("[HDA] gcap=", gcap);
   hda_log_u32(" output streams=", (UINT32)g_nsdo);
+  hda_log_u32(" input streams=", (UINT32)g_niss);
   kputs("\n");
-  if (g_nsdo == 0u) {
-    kputs("[HDA] controller reports no output streams\n");
+  if (g_nsdo == 0u && g_niss == 0u) {
+    kputs("[HDA] controller reports no streams\n");
     return -1;
   }
 
@@ -433,14 +506,54 @@ int hda_init(void) {
       if (hda_send(g_codec, nid, HDA_V_PARAMS, HDA_PAR_WIDGET_CAP, &caps) != 0) {
         continue;
       }
-      type = (caps >> 20) & 0x0Fu;      if (type == 0u && g_dac == 0u) {
+      type = (caps >> 20) & 0x0Fu;
+      if (type == 0u && g_dac == 0u) {
         g_dac = nid;
-      } else if (type == 4u && g_pin == 0u) {
-        g_pin = nid;
+      } else if (type == 4u) {
+        UINT32 pcaps = 0u;
+        UINT32 cfg = 0u;
+        UINT32 score = 0u;
+        UINT32 dev = 0u;
+
+        if (g_pin == 0u) {
+          g_pin = nid;
+        }
+        if (hda_send(g_codec, nid, HDA_V_PARAMS, HDA_PAR_PIN_CAP, &pcaps) != 0) {
+          continue;
+        }
+        if ((pcaps & 0x20u) == 0u) { /* not input capable */
+          continue;
+        }
+        if (hda_send(g_codec, nid, HDA_V_PARAMS, HDA_PAR_CONFIG, &cfg) != 0) {
+          cfg = 0u;
+        }
+        dev = (cfg >> 20) & 0x0Fu;
+        if (dev == 0xAu) {          /* mic in */
+          score = 40u;
+        } else if (dev == 0x8u) {   /* line in */
+          score = 30u;
+        } else if (dev == 0x9u) {   /* aux */
+          score = 20u;
+        } else {
+          score = 10u;
+        }
+        if (((cfg >> 30) & 0x3u) == 2u) { /* fixed function */
+          score += 5u;
+        }
+        if (g_mic_pin == 0u || score > g_mic_pin_score) {
+          g_mic_pin = nid;
+          g_mic_pin_caps = pcaps;
+          g_mic_pin_score = score;
+        }
+      } else if (type == 1u && g_adc == 0u) {
+        g_adc = nid;
       }
     }
+    /* Decode the captured pin-capability bits for the input route. */
     hda_log_u32("[HDA] dac nid=", (UINT32)g_dac);
     hda_log_u32(" pin nid=", (UINT32)g_pin);
+    hda_log_u32(" adc nid=", (UINT32)g_adc);
+    hda_log_u32(" mic pin=", (UINT32)g_mic_pin);
     kputs("\n");
   }
 
@@ -568,6 +681,255 @@ int hda_selftest(void) {
   hda_log_dec("[HDA] played lpib=", g_lpib);
   hda_log_dec(" of cbl=", g_cbl);
   kputs("\n");
+  return 0;
+}
+
+/* ---- microphone capture ---- */
+void hda_rec_info(hda_rec_info_t *out) {
+  if (out == 0) {
+    return;
+  }
+  memset(out, 0, sizeof(*out));
+  out->available = (UINT8)(hda_rec_available() ? 1u : 0u);
+  out->input_streams = g_niss;
+  out->adc_nid = g_adc;
+  out->mic_pin = g_mic_pin;
+  out->routed = g_rec_routed;
+}
+
+int hda_rec_available(void) {
+  return (g_ready != 0u && g_niss != 0u && g_adc != 0u &&
+          g_mic_pin != 0u) ? 1 : 0;
+}
+
+/* Program the chosen input pin and ADC, and try to connect them directly or
+ * through one selector/mixer widget. Returns 0 when a route was found; the
+ * stream is still allowed to start when the topology is unexpected so a
+ * codec's default connection select can be tried. */
+static int hda_rec_configure(void) {
+  UINT32 cnt;
+  UINT32 idx;
+  UINT32 pinctl = 0x20u; /* IN_EN */
+  UINT8  routed = 0u;
+
+  if (g_adc == 0u || g_mic_pin == 0u) {
+    return -1;
+  }
+  /* Enable microphone bias only when the pin advertises VREF support. */
+  if ((g_mic_pin_caps & (1u << 13)) != 0u) {
+    pinctl |= 5u; /* 100% */
+  } else if ((g_mic_pin_caps & (1u << 10)) != 0u) {
+    pinctl |= 2u; /* ground */
+  }
+  (void)hda_send(g_codec, g_mic_pin, HDA_V_SET_POWER, 0u, NULL);
+  (void)hda_send(g_codec, g_mic_pin, HDA_V_SET_PIN, (UINT8)pinctl, NULL);
+  (void)hda_send(g_codec, g_mic_pin, HDA_V_SET_AMP, 0u, NULL);
+
+  (void)hda_send(g_codec, g_adc, HDA_V_SET_POWER, 0u, NULL);
+  (void)hda_send(g_codec, g_adc, HDA_V_SET_STREAM,
+                 (UINT8)((HDA_REC_TAG << 4) | 0u), NULL);
+  (void)hda_send(g_codec, g_adc, HDA_V_SET_FMT, (UINT8)HDA_FMT_48K_16_1, NULL);
+  (void)hda_send(g_codec, g_adc, HDA_V_SET_AMP, 0u, NULL);
+
+  cnt = hda_conn_count(g_adc);
+  for (idx = 0u; idx < cnt; idx++) {
+    UINT8 id = 0u;
+
+    if (hda_conn_widget(g_adc, idx, &id) != 0) {
+      continue;
+    }
+    if (id == g_mic_pin) {
+      (void)hda_send(g_codec, g_adc, HDA_V_SET_CONNECT, (UINT8)idx, NULL);
+      routed = 1u;
+      break;
+    }
+  }
+  if (routed == 0u) {
+    /* One hop through a selector (3) or mixer (2). */
+    for (idx = 0u; idx < cnt && routed == 0u; idx++) {
+      UINT8  mid = 0u;
+      UINT32 mtype;
+      UINT32 mcnt;
+      UINT32 mi;
+
+      if (hda_conn_widget(g_adc, idx, &mid) != 0) {
+        continue;
+      }
+      mtype = hda_widget_type(mid);
+      if (mtype != 2u && mtype != 3u) {
+        continue;
+      }
+      mcnt = hda_conn_count(mid);
+      for (mi = 0u; mi < mcnt; mi++) {
+        UINT8 id = 0u;
+
+        if (hda_conn_widget(mid, mi, &id) != 0) {
+          continue;
+        }
+        if (id == g_mic_pin) {
+          (void)hda_send(g_codec, mid, HDA_V_SET_POWER, 0u, NULL);
+          if (mtype == 3u) {
+            (void)hda_send(g_codec, mid, HDA_V_SET_CONNECT, (UINT8)mi, NULL);
+          }
+          (void)hda_send(g_codec, mid, HDA_V_SET_AMP, 0u, NULL);
+          (void)hda_send(g_codec, g_adc, HDA_V_SET_CONNECT, (UINT8)idx, NULL);
+          routed = 1u;
+          break;
+        }
+      }
+    }
+  }
+  if (routed == 0u && cnt > 0u) {
+    (void)hda_send(g_codec, g_adc, HDA_V_SET_CONNECT, 0u, NULL);
+  }
+  g_rec_routed = routed;
+  hda_log_u32("[HDA] capture route=", (UINT32)routed);
+  hda_log_u32(" mic pin=", (UINT32)g_mic_pin);
+  hda_log_u32(" adc=", (UINT32)g_adc);
+  kputs("\n");
+  return routed ? 0 : -1;
+}
+
+static int hda_rec_alloc(void) {
+  UINT32 i;
+
+  if (g_rec_pages_ok != 0u) {
+    return 0;
+  }
+  if (g_rec_bdl == 0) {
+    g_rec_bdl = pmm_alloc_page();
+  }
+  if (g_rec_bdl == 0) {
+    return -1;
+  }
+  memset(g_rec_bdl, 0, MM_PAGE_SIZE);
+  for (i = 0u; i < HDA_REC_PAGES; i++) {
+    if (g_rec_pages[i] == 0) {
+      g_rec_pages[i] = pmm_alloc_page();
+    }
+    if (g_rec_pages[i] == 0) {
+      return -1;
+    }
+    memset(g_rec_pages[i], 0, MM_PAGE_SIZE);
+  }
+  for (i = 0u; i < HDA_REC_PAGES; i++) {
+    UINT8 *e = (UINT8 *)g_rec_bdl + i * 16u;
+    UINT64 a = (UINT64)(UINTN)g_rec_pages[i];
+    UINT32 len = MM_PAGE_SIZE;
+
+    if (i + 1u == HDA_REC_PAGES) {
+      len = HDA_REC_BYTES - (HDA_REC_PAGES - 1u) * MM_PAGE_SIZE;
+    }
+    *(UINT64 *)(e) = a;
+    *(UINT32 *)(e + 8u) = len;
+    *(UINT32 *)(e + 12u) = 0u;
+  }
+  g_rec_pages_ok = 1u;
+  return 0;
+}
+
+int hda_rec_start(void) {
+  UINT32 base;
+  UINT64 bdl_phys;
+  UINT32 i;
+  UINT32 pos;
+
+  if (hda_rec_available() == 0) {
+    return -1;
+  }
+  if (g_rec_started != 0u) {
+    (void)hda_rec_stop();
+  }
+  if (hda_rec_alloc() != 0) {
+    kputs("[HDA] out of pages for capture DMA\n");
+    return -1;
+  }
+  (void)hda_rec_configure();
+  base = HDA_SD_IN_BASE;
+  hda_wr32(base + HDA_SD_CTL, 0u);
+  cpu_delay_us(20);
+  hda_wr8(base + HDA_SD_STS, 0x1Cu);
+  hda_wr32(base + HDA_SD_CBL, HDA_REC_BYTES);
+  hda_wr16(base + HDA_SD_LVI, (UINT16)(HDA_REC_PAGES - 1u));
+  hda_wr16(base + HDA_SD_FMT, HDA_FMT_48K_16_1);
+  bdl_phys = (UINT64)(UINTN)g_rec_bdl;
+  hda_wr32(base + HDA_SD_BDPL, (UINT32)(bdl_phys & 0xFFFFFFFFu));
+  hda_wr32(base + HDA_SD_BDPU, (UINT32)(bdl_phys >> 32));
+  g_rec_pos = 0u;
+  hda_wr32(base + HDA_SD_CTL, (HDA_REC_TAG << 20) | HDA_SD_CTL_RUN);
+  pos = 0u;
+  for (i = 0u; i < 50u; i++) {
+    cpu_delay_us(1000);
+    pos = hda_rd32(base + HDA_SD_LPIB);
+    if (pos != 0u) {
+      break;
+    }
+  }
+  if (pos == 0u) {
+    hda_wr32(base + HDA_SD_CTL, 0u);
+    kputs("[HDA] capture stream made no DMA progress\n");
+    return -1;
+  }
+  g_rec_started = 1u;
+  kputs("[HDA] capture started, lpib=");
+  kputs_hex((UINT64)pos);
+  kputs("\n");
+  return 0;
+}
+
+UINT32 hda_rec_read(UINT8 *out, UINT32 max_bytes) {
+  UINT32 base;
+  UINT32 cur;
+  UINT32 avail;
+  UINT32 len;
+  UINT32 offset;
+  UINT32 done = 0u;
+
+  if (g_rec_started == 0u || out == 0 || max_bytes < 2u) {
+    return 0u;
+  }
+  base = HDA_SD_IN_BASE;
+  cur = hda_rd32(base + HDA_SD_LPIB);
+  if (cur >= HDA_REC_BYTES) {
+    cur %= HDA_REC_BYTES;
+  }
+  if (cur >= g_rec_pos) {
+    avail = cur - g_rec_pos;
+  } else {
+    avail = HDA_REC_BYTES - g_rec_pos + cur;
+  }
+  if (avail == 0u) {
+    return 0u;
+  }
+  len = max_bytes < avail ? max_bytes : avail;
+  len &= ~1u;
+  offset = g_rec_pos;
+  while (done < len) {
+    UINT32 page = offset / MM_PAGE_SIZE;
+    UINT32 off = offset % MM_PAGE_SIZE;
+    UINT32 chunk = MM_PAGE_SIZE - off;
+
+    if (chunk > len - done) {
+      chunk = len - done;
+    }
+    memcpy(out + done, (UINT8 *)g_rec_pages[page] + off, chunk);
+    done += chunk;
+    offset += chunk;
+    if (offset >= HDA_REC_BYTES) {
+      offset -= HDA_REC_BYTES;
+    }
+  }
+  g_rec_pos = offset;
+  return done;
+}
+
+int hda_rec_stop(void) {
+  if (g_rec_started == 0u) {
+    return 0;
+  }
+  hda_wr32(HDA_SD_IN_BASE + HDA_SD_CTL, 0u);
+  cpu_delay_us(20);
+  g_rec_started = 0u;
   return 0;
 }
 

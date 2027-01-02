@@ -51,6 +51,7 @@
 #include "net_http.h"
 #include "svc.h"
 #include "service_mgr.h"
+#include "audio_capture.h"
 #include "uid.h"
 
 /* The service operation numbers live in svc.h: the numbers did not change,
@@ -1929,6 +1930,87 @@ static void sys_svcmgr_call(trap_frame_t *f) {
   f->rax = (UINT64)(INT64)SVC_MGR_EINVAL;
 }
 
+/* SYS_AUDIO: microphone capture. op 0 info(ptr,len), 1 start(flags),
+ * 2 stop, 3 read(ptr,len) -> PCM bytes. The control struct is copied in the
+ * caller's own address space and PCM is staged through a small kernel buffer
+ * so user pointers are never dereferenced directly. */
+static void sys_audio_call(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT64  cr3 = (t != NULL) ? t->cr3 : 0u;
+  UINT32  op = (UINT32)f->rdi;
+
+  if (cr3 == 0u) {
+    f->rax = (UINT64)(INT64)SVC_EFAULT;
+    return;
+  }
+  if (op == 0u) { /* info */
+    audio_capture_info_t info;
+
+    if (f->rsi == 0u) {
+      f->rax = (UINT64)(INT64)SVC_EFAULT;
+      return;
+    }
+    if (f->rdx < (UINT64)sizeof(info)) {
+      f->rax = (UINT64)(INT64)SVC_EINVAL;
+      return;
+    }
+    audio_capture_info(&info);
+    if (user_copy(cr3, f->rsi, &info, sizeof(info), 1) != 0) {
+      f->rax = (UINT64)(INT64)SVC_EFAULT;
+      return;
+    }
+    f->rax = 0u;
+    return;
+  }
+  if (op == 1u) { /* start */
+    f->rax = (UINT64)(INT64)audio_capture_start((UINT32)f->rsi);
+    return;
+  }
+  if (op == 2u) { /* stop */
+    f->rax = (UINT64)(INT64)audio_capture_stop();
+    return;
+  }
+  if (op == 3u) { /* read */
+    UINT8   tmp[512];
+    UINT64  len = f->rdx;
+    UINT64  done = 0u;
+
+    if (len == 0u) {
+      f->rax = 0u;
+      return;
+    }
+    if (f->rsi == 0u) {
+      f->rax = (UINT64)(INT64)SVC_EFAULT;
+      return;
+    }
+    if (len > 8192u) {
+      f->rax = (UINT64)(INT64)SVC_EINVAL;
+      return;
+    }
+    len &= ~1u;
+    while (done < len) {
+      UINT32 want = (UINT32)((len - done) > sizeof(tmp) ? sizeof(tmp)
+                                                         : (len - done));
+      UINT32 got = audio_capture_read(tmp, want);
+
+      if (got == 0u) {
+        break;
+      }
+      if (user_copy(cr3, f->rsi + done, tmp, got, 1) != 0) {
+        f->rax = (UINT64)(INT64)SVC_EFAULT;
+        return;
+      }
+      done += got;
+      if (got < want) {
+        break;
+      }
+    }
+    f->rax = done;
+    return;
+  }
+  f->rax = (UINT64)(INT64)SVC_EINVAL;
+}
+
 /* Serial console for the no-graphics shell. op 0 writes a byte buffer to
  * COM1 (raw: the driver turns '\\n' into CRLF); op 1 drains the RX queue
  * into a buffer, non-blocking, and returns the byte count (0 when empty).
@@ -2496,6 +2578,7 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_FTPD, "ftpd", sys_ftpd_call},
     {SYS_SMBD, "smbd", sys_smbd_call},
     {SYS_SVCMGR, "svcmgr", sys_svcmgr_call},
+    {SYS_AUDIO, "audio", sys_audio_call},
     {SYS_DMESG, "dmesg", sys_dmesg},
     {SYS_LSEEK, "lseek", sys_fs_lseek},
     {SYS_PS, "ps", sys_ps},
