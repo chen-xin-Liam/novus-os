@@ -2745,8 +2745,11 @@ void ng_dispatch(const nd_event_t *ev) {
     if (w == 0) {
       w = hit_test(ev->x, ev->y);
     }
-    if (w != 0 && w->type == NG_LIST) {
-      list_scroll(w, (ev->dy > 0) ? 3 : -3);
+    if (w != 0 && w->type == NG_LIST && ev->dy != 0) {
+      /* Wheel delta is positive away from the user (up), while list.top
+       * moves down as it grows. A zero delta used to fall into the else
+       * branch and scroll the list up by three rows. */
+      list_scroll(w, -(INT32)ev->dy * 3);
     }
     break;
   }

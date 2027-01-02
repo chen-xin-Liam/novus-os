@@ -97,6 +97,7 @@
 #include "gpu2d.h"
 #include "gfx3d.h"
 #include "ncgl_kernel.h"
+#include "nvgpu_kernel.h"
 #include "vidmem.h"
 #include "crtc.h"
 #include "rtc.h"
@@ -1652,6 +1653,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
        * objects that the display controller scans out. */
       gfx3d_init();
       ncgl_init();
+ nvgpu_init();
       klog_emit(KLOG_INFO, "[BOOT] gpu, 2d and 3d ready");
       /* Mini-DWM display base: video-memory objects and the CRTC/scanout
        * abstraction sit on top of the bound display stack. They are inert
