@@ -27,6 +27,7 @@
 #include "svc.h"
 #include "uid.h"
 #include "vm.h"
+#include "perm.h"
 
 static UINT64 g_svc_port;
 static UINT32 g_svc_calls;
@@ -141,6 +142,7 @@ const svc_op_desc_t g_svc_ops[SVC_OP_MAX + 1u] = {
     [SYS_NETPROTO] = {SYS_NETPROTO, "netproto", UID_CAP_NET, 1u, SVC_A_OPAQUE, 0u},
     [SYS_FTPD] = {SYS_FTPD, "ftpd", UID_CAP_NET, 1u, SVC_A_OPAQUE, 0u},
     [SYS_SMBD] = {SYS_SMBD, "smbd", UID_CAP_NET, 1u, SVC_A_OPAQUE, 0u},
+    [SYS_PERM] = {SYS_PERM, "perm", 0u, 0u, SVC_A_OPAQUE, 0u},
 };
 
 UINT32 svc_call_count(void) { return g_svc_calls; }
@@ -306,9 +308,30 @@ static void svc_handle(UINT64 dst_port, UINT64 sender, UINT16 type,
   }
 
   cap = desc->cap;
-  if (cap != 0u && uid_has(uid, cap) == 0) {
-    svc_refuse(t, sender, req.op, SVC_EPERM, req.out);
-    return;
+  /* File and network operations are gated by the runtime permission table:
+   * the first use by an untrusted app raises the unified modal dialog and
+   * waits for the user's answer. A granted runtime permission stands in for
+   * the static capability, so an app without UID_CAP_NET can still reach the
+   * network after the user explicitly allows it. Trusted system components
+   * bypass the prompt inside perm_gate(). */
+  {
+    UINT32 pbit = perm_bit_for_op(req.op);
+    int runtime_ok = 0;
+
+    if (pbit != 0u && uid != UID_KERNEL) {
+      const uid_res_t *ur = uid_get(uid);
+      const char *aname = (ur != 0) ? ur->name : "unknown";
+
+      if (perm_gate(uid, aname, pbit) != 0) {
+        svc_refuse(t, sender, req.op, SVC_EACCES, req.out);
+        return;
+      }
+      runtime_ok = 1;
+    }
+    if (!runtime_ok && cap != 0u && uid_has(uid, cap) == 0) {
+      svc_refuse(t, sender, req.op, SVC_EPERM, req.out);
+      return;
+    }
   }
 
   /* Pointer lanes and byte counts declared by the registry are checked

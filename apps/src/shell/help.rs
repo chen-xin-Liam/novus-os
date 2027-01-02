@@ -6,6 +6,13 @@
 //! any other registered name.
 
 pub(super) const TOPICS: &[(&str, &str)] = &[
+    ("perm", "Usage: perm [status]\n\
+        perm request <file|network|camera> [reason...]\n\
+        perm list\n\
+        perm reset [app|*]\n\
+        Inspect and manage the unified permission dialog (file, network, camera).\n\
+        A plain `perm` prints the same view as `perm status`. `permissions` is an\n\
+        alias for `perm`.\n"),
     ("unzip", "Usage: unzip [-l] [-d DIR] ARCHIVE.zip\n\
         List or extract a ZIP archive. Also: unrar, un7z, untar, extract.\n\
         -l, --list         list entries only\n\

@@ -37,6 +37,7 @@
 #include "panic.h"
 #include "signal.h"
 #include "workqueue.h"
+#include "perm.h"
 /* M2: NovusFS lives in fs/novusfs, which the build adds to the include
  * path, so the kernel stage can reach its public header directly. */
 #include "../fs/vfs.h"
@@ -1636,6 +1637,9 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * leaves the attempt marker set, so the next boot can show a one-line
    * diagnostic instead of guessing. */
   boot_cfg_init();
+  /* Runtime permission policy (file/network/camera) is loaded from
+   * /ProgramData/Security/policy/permissions.cfg once the root is mounted. */
+  perm_init();
 
   /* M10: adopt the installer payloads staged by the boot stage before the
    * shell asks whether an install is possible. */

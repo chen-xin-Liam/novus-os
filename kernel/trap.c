@@ -51,6 +51,7 @@
 #include "net_http.h"
 #include "svc.h"
 #include "uid.h"
+#include "perm.h"
 
 /* The service operation numbers live in svc.h: the numbers did not change,
  * only the way an application reaches them. */
@@ -2370,6 +2371,226 @@ static void sys_sandbox(trap_frame_t *f) {
   f->rax = t->sandbox_flags;
 }
 
+/* SYS_PERM(op, b, c, d): unified runtime permissions.
+ *   op 0 STATUS: write user_perm_status_t to b (c = sizeof).
+ *   op 1 REQUEST: ask for b=mask with reason string (c,d); returns 0 when
+ *     already granted, a positive prompt id when the dialog has to decide,
+ *     or SVC_EACCES when denied.
+ *   op 2 WAIT: wait for prompt b (c = timeout_ms) and return its outcome.
+ *   op 3 POLL: dialog reads the oldest pending user_perm_prompt_t (CAP_PERM).
+ *   op 4 DECIDE: dialog answers prompt b with decision c (CAP_PERM).
+ *   op 5 LIST: enumerate remembered policy entries at index b (CAP_PERM).
+ *   op 6 REVOKE: clear remembered/session permissions for app in b/c
+ *     (CAP_PERM).
+ *   op 7 PROMPT_STATE: query one prompt's state (CAP_PERM).
+ * Any task may ask for its own permissions; polling, deciding, listing and
+ * revoking are restricted to UID_CAP_PERM so an app cannot approve itself. */
+static void sys_perm_call(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT32 op = (UINT32)f->rdi;
+  UINT64 p1 = f->rsi;
+  UINT64 p2 = f->rdx;
+  UINT64 p3 = f->r10;
+  uid_t uid;
+  const uid_res_t *ur;
+  const char *app;
+  int rc;
+
+  if (t == 0) {
+    f->rax = (UINT64)SVC_EFAULT;
+    return;
+  }
+  uid = (uid_t)t->uid;
+  ur = uid_get(uid);
+  app = (ur != 0) ? ur->name : "unknown";
+
+  if (op == PERM_OP_STATUS) {
+    user_perm_status_t st;
+
+    if (p1 == 0u || p2 < (UINT64)sizeof(st)) {
+      f->rax = (UINT64)SVC_EINVAL;
+      return;
+    }
+    if (perm_status(uid, app, &st) != 0) {
+      f->rax = (UINT64)SVC_EINVAL;
+      return;
+    }
+    if (user_copy(t->cr3, p1, &st, sizeof(st), 1) != 0) {
+      f->rax = (UINT64)SVC_EFAULT;
+      return;
+    }
+    f->rax = 0;
+    return;
+  }
+  if (op == PERM_OP_REQUEST) {
+    char reason[PERM_REASON_MAX];
+    UINT32 mask = (UINT32)p1;
+    UINT32 id = 0u;
+
+    if (p3 >= (UINT64)PERM_REASON_MAX) {
+      f->rax = (UINT64)SVC_EINVAL;
+      return;
+    }
+    memset(reason, 0, sizeof(reason));
+    if (p3 > 0u) {
+      if (p2 == 0u || user_copy(t->cr3, p2, reason, p3, 0) != 0) {
+        f->rax = (UINT64)SVC_EFAULT;
+        return;
+      }
+    }
+    reason[PERM_REASON_MAX - 1u] = '\0';
+    rc = perm_request(uid, app, mask, reason, &id);
+    if (rc == PERM_REQ_PENDING || rc == PERM_REQ_PENDING_OLD) {
+      perm_kick_dialog();
+      f->rax = (UINT64)id;
+    } else if (rc == PERM_REQ_OK) {
+      f->rax = 0;
+    } else if (rc == PERM_REQ_DENIED) {
+      f->rax = (UINT64)(INT64)SVC_EACCES;
+    } else {
+      f->rax = (UINT64)(INT64)SVC_EINVAL;
+    }
+    return;
+  }
+  if (op == PERM_OP_WAIT) {
+    UINT32 id = (UINT32)p1;
+    UINT32 timeout_ms = (UINT32)p2;
+    UINT64 ticks;
+    UINT64 start;
+    UINT64 next_kick = 200u;
+    int st;
+
+    if (timeout_ms == 0u) timeout_ms = 60000u;
+    if (timeout_ms < 100u) timeout_ms = 100u;
+    if (timeout_ms > 60000u) timeout_ms = 60000u;
+    ticks = (UINT64)((timeout_ms + 9u) / 10u);
+    start = sched_ticks();
+    for (;;) {
+      UINT64 elapsed;
+      st = perm_prompt_state(id);
+      if (st == (int)PERM_PROMPT_ALLOWED) {
+        f->rax = 0;
+        return;
+      }
+      if (st == (int)PERM_PROMPT_DENIED || st == (int)PERM_PROMPT_CANCELLED) {
+        f->rax = (UINT64)(INT64)SVC_EACCES;
+        return;
+      }
+      if (st < 0) {
+        f->rax = (UINT64)(INT64)SVC_ENOENT;
+        return;
+      }
+      elapsed = sched_ticks() - start;
+      if (elapsed >= ticks) {
+        (void)perm_prompt_cancel(id);
+        f->rax = (UINT64)(INT64)SVC_ETIMEDOUT;
+        return;
+      }
+      if (elapsed >= next_kick) {
+        perm_kick_dialog();
+        next_kick = elapsed + 200u;
+      }
+      sched_yield();
+    }
+  }
+  if (op == PERM_OP_POLL) {
+    user_perm_prompt_t p;
+
+    if (uid != UID_KERNEL && uid_has(uid, UID_CAP_PERM) == 0) {
+      f->rax = (UINT64)(INT64)SVC_EPERM;
+      return;
+    }
+    if (p1 == 0u || p2 < (UINT64)sizeof(p)) {
+      f->rax = (UINT64)SVC_EINVAL;
+      return;
+    }
+    rc = perm_prompt_poll(&p);
+    if (rc == 0) {
+      f->rax = 0;
+      return;
+    }
+    if (user_copy(t->cr3, p1, &p, sizeof(p), 1) != 0) {
+      f->rax = (UINT64)SVC_EFAULT;
+      return;
+    }
+    f->rax = 1;
+    return;
+  }
+  if (op == PERM_OP_DECIDE) {
+    if (uid != UID_KERNEL && uid_has(uid, UID_CAP_PERM) == 0) {
+      f->rax = (UINT64)(INT64)SVC_EPERM;
+      return;
+    }
+    rc = perm_decide((UINT32)p1, (UINT32)p2);
+    if (rc == 0) f->rax = 0;
+    else if (rc == -1) f->rax = (UINT64)(INT64)SVC_ENOENT;
+    else f->rax = (UINT64)(INT64)SVC_EINVAL;
+    return;
+  }
+  if (op == PERM_OP_LIST) {
+    user_perm_entry_t e;
+
+    if (uid != UID_KERNEL && uid_has(uid, UID_CAP_PERM) == 0) {
+      f->rax = (UINT64)(INT64)SVC_EPERM;
+      return;
+    }
+    if (p2 == 0u || p3 < (UINT64)sizeof(e)) {
+      f->rax = (UINT64)SVC_EINVAL;
+      return;
+    }
+    rc = perm_list_policy((UINT32)p1, &e);
+    if (rc < 0) {
+      f->rax = (UINT64)(INT64)SVC_EINVAL;
+      return;
+    }
+    if (rc == 0) {
+      f->rax = 0;
+      return;
+    }
+    if (user_copy(t->cr3, p2, &e, sizeof(e), 1) != 0) {
+      f->rax = (UINT64)SVC_EFAULT;
+      return;
+    }
+    f->rax = 1;
+    return;
+  }
+  if (op == PERM_OP_REVOKE) {
+    char name[PERM_APP_MAX];
+
+    if (uid != UID_KERNEL && uid_has(uid, UID_CAP_PERM) == 0) {
+      f->rax = (UINT64)(INT64)SVC_EPERM;
+      return;
+    }
+    if (p2 >= (UINT64)PERM_APP_MAX) {
+      f->rax = (UINT64)(INT64)SVC_EINVAL;
+      return;
+    }
+    memset(name, 0, sizeof(name));
+    if (p2 > 0u) {
+      if (p1 == 0u || user_copy(t->cr3, p1, name, p2, 0) != 0) {
+        f->rax = (UINT64)SVC_EFAULT;
+        return;
+      }
+    }
+    name[PERM_APP_MAX - 1u] = '\0';
+    rc = perm_revoke(name);
+    if (rc < 0) f->rax = (UINT64)(INT64)SVC_EINVAL;
+    else f->rax = (UINT64)(INT64)rc;
+    return;
+  }
+  if (op == PERM_OP_PROMPT_STATE) {
+    if (uid != UID_KERNEL && uid_has(uid, UID_CAP_PERM) == 0) {
+      f->rax = (UINT64)(INT64)SVC_EPERM;
+      return;
+    }
+    rc = perm_prompt_state((UINT32)p1);
+    if (rc < 0) f->rax = (UINT64)(INT64)SVC_ENOENT;
+    else f->rax = (UINT64)rc;
+    return;
+  }
+  f->rax = (UINT64)(INT64)SVC_EINVAL;
+}
+
 static const sys_ent_t g_syscalls[] = {
     {SYS_YIELD, "yield", sys_yield_call},
     {SYS_WRITE, "write", sys_write},
@@ -2439,6 +2660,7 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_NETPROTO, "netproto", sys_netproto_call},
     {SYS_FTPD, "ftpd", sys_ftpd_call},
     {SYS_SMBD, "smbd", sys_smbd_call},
+    {SYS_PERM, "perm", sys_perm_call},
     {SYS_DMESG, "dmesg", sys_dmesg},
     {SYS_LSEEK, "lseek", sys_fs_lseek},
     {SYS_PS, "ps", sys_ps},

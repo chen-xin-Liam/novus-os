@@ -41,6 +41,8 @@ pub mod url;
 pub mod tzfmt;
 pub mod svc;
 pub mod fs;
+pub mod perm;
+pub mod perm_dialog;
 pub mod sinfo;
 pub mod sys;
 pub mod theme;
