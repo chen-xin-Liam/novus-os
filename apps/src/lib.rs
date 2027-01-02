@@ -19,6 +19,8 @@
 
 pub mod ipc;
 pub mod archive;
+pub mod backup;
+pub mod backup_fs;
 pub mod http_head;
 pub mod http_chunk;
 pub mod cookie;

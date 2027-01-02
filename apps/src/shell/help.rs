@@ -48,11 +48,18 @@ pub(super) const TOPICS: &[(&str, &str)] = &[
         run PATH.exe starts a supported PE32 (x86) or PE32+ (x64) application.\n\
         uninstall NAME.exe removes only that file. User data is retained.\n\
         For signed system updates use Settings > Update or help update.\n"),
-    ("backup", "Back up files before reinstalling or updating\n\
-        drives and df show mounted volumes and available space.\n\
-        Use cp to another disk, then cmp SOURCE COPY to compare.\n\
-        Close open files and use umount PATH before disconnecting.\n\
-        Live files can disappear after reboot.\n"),
+    ("backup", "Usage: backup COMMAND [ARGS]\n\
+        System backup, verification and restore tool (NVBK1 format).\n\
+        backup snapshot [FILE]        whole-machine snapshot (default /Novus/backups/snapshot.nvbk)\n\
+        backup create --full [--dest FILE]\n\
+        backup create [--dest FILE] PATH...\n\
+        backup dir ARCHIVE PATH...    selective backup of files/directories\n\
+        backup verify ARCHIVE         verify record structure and every SHA-256\n\
+        backup info ARCHIVE           same summary as verify\n\
+        backup list ARCHIVE           list entries (archive is verified while listing)\n\
+        backup restore ARCHIVE [--root DIR] [--path PREFIX]\n\
+        Whole-machine snapshots skip /proc /dev /sys /tmp /run /media and /Novus/backups.\n\
+        Restores verify first, stage files as .nvbk-tmp and rename only on hash match.\n"),
     ("install", "Usage: install [--dry-run] FILE.exe\nCopy one PE32 (x86) or PE32+ (x64) application into /Program Files/WinApps without overwriting.\nWith --dry-run, show the destination and byte count without writing files.\n"),
     ("uninstall", "Usage: uninstall NAME.exe\nRemove a single file from WinApps. Leave user data in place.\n"),
     ("top", "Usage: top [-n 1..60]\nShow 3 task snapshots by default. CPU% needs two samples of the same PID.\n"),

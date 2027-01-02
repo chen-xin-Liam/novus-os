@@ -18,6 +18,10 @@
 
 #[path = "../apps/src/archive.rs"]
 pub mod archive;
+#[path = "../apps/src/backup.rs"]
+pub mod backup;
+#[path = "../apps/src/backup_fs.rs"]
+pub mod backup_fs;
 #[path = "../apps/src/fs.rs"]
 pub mod fs;
 #[path = "../apps/src/ipc.rs"]
@@ -1609,6 +1613,7 @@ fn main() {
     test_shell_posix_688_awk_find_test_ps_return(&mut h);
     test_shell_posix_689_awk_flow_readonly_help(&mut h);
     test_shell_posix_690_export_readonly_awk_find_getconf(&mut h);
+    test_shell_backup_710(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -25635,4 +25640,92 @@ fn test_shell_posix_690_export_readonly_awk_find_getconf(h: &mut Harness) {
         "getconf: Unrecognized variable 'NOPE'\nrc=1\n");
     h.expect_out("n690.getconf.noargs", "getconf >/dev/null 2>&1; echo rc=$?", "rc=2\n");
     h.expect_out("n690.getconf.bad_opt", "getconf -x >/dev/null 2>&1; echo rc=$?", "rc=2\n");
+}
+
+fn test_shell_backup_710(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    let setup = "rm -rf /b /Novus/backups /Novus/inplace.txt; mkdir -p /Novus; \
+        mkdir -p /b/src/sub; printf 'hello world' > /b/src/a.txt; \
+        printf 'second file' > /b/src/sub/b.txt; touch /b/src/empty.bin; ";
+
+    h.expect_out("n710.which", "which backup", "backup is a shell builtin\n");
+    h.expect_out("n710.version", "backup --version", "backup (Novus OS nsh) 1.0\n");
+    h.expect_out("n710.help.first", "backup --help | head -n 1", "Usage: backup COMMAND [ARGS]\n");
+    h.expect_out("n710.help.topic", "help backup | grep -c 'backup snapshot'", "1\n");
+    h.expect_rc("n710.noargs", "backup >/dev/null 2>&1", 2);
+    h.expect_rc("n710.dir.missing", "backup dir /b/x >/dev/null 2>&1", 2);
+    h.expect_rc("n710.full.with_src", "backup create --full /b/src >/dev/null 2>&1", 2);
+    h.expect_rc("n710.create.nosrc", "backup create >/dev/null 2>&1", 2);
+
+    /* Selective directory backup. */
+    h.expect_out("n710.dir.created",
+        &format!("{setup}backup dir /b/sel.nvbk /b/src | grep -c '^backup: created /b/sel.nvbk (selective, 3 files, 2 dirs, 22 bytes'"),
+        "1\n");
+    h.expect_out("n710.verify.ok",
+        "backup verify /b/sel.nvbk | grep -c '^backup: verified /b/sel.nvbk (selective, 3 files, 2 dirs, 22 bytes, sha256 '",
+        "1\n");
+    h.expect_out("n710.info.kind",
+        "backup info /b/sel.nvbk | grep -c '(selective, 3 files, 2 dirs, 22 bytes,'",
+        "1\n");
+    h.expect_out("n710.list.dir", "backup list /b/sel.nvbk | grep -c '^d b/src$'", "1\n");
+    h.expect_out("n710.list.sub", "backup list /b/sel.nvbk | grep -c '^d b/src/sub$'", "1\n");
+    h.expect_out("n710.list.file", "backup list /b/sel.nvbk | grep -c '^- 11 b/src/a.txt$'", "1\n");
+    h.expect_out("n710.list.empty", "backup list /b/sel.nvbk | grep -c '^- 0 b/src/empty.bin$'", "1\n");
+    h.expect_out("n710.list.summary", "backup list /b/sel.nvbk | grep -c '^backup: 5 entries (3 files, 2 dirs, selective)$'", "1\n");
+
+    /* Restore to an alternate root after the source was changed. */
+    h.expect_out("n710.restore.alt",
+        "printf 'CHANGED' > /b/src/a.txt; backup restore /b/sel.nvbk --root /b/out | grep -c '^backup: restored /b/sel.nvbk to /b/out (3 files, 2 dirs, 22 bytes)'",
+        "1\n");
+    h.expect_out("n710.restore.content", "cat /b/out/b/src/a.txt", "hello world");
+    h.expect_out("n710.restore.sub", "cat /b/out/b/src/sub/b.txt", "second file");
+    h.expect_out("n710.restore.empty", "wc -c < /b/out/b/src/empty.bin", "0\n");
+
+    /* Prefix restore only materialises the selected subtree. */
+    h.expect_out("n710.restore.prefix",
+        "rm -rf /b/out2; backup restore /b/sel.nvbk --root /b/out2 --path b/src/sub | grep -c '(1 files, 1 dirs, 11 bytes, prefix b/src/sub)'",
+        "1\n");
+    h.expect_out("n710.restore.prefix.content", "cat /b/out2/b/src/sub/b.txt", "second file");
+    h.expect_out("n710.restore.prefix.skip", "test -e /b/out2/b/src/a.txt; echo $?", "1\n");
+
+    /* Default root "/" in-place restore. */
+    h.expect_out("n710.dir.inplace.create",
+        "printf 'orig' > /Novus/inplace.txt; backup dir /b/ip.nvbk /Novus/inplace.txt | grep -c '^backup: created /b/ip.nvbk (selective, 1 files, 0 dirs, 4 bytes'",
+        "1\n");
+    h.expect_out("n710.restore.inplace",
+        "printf 'bad' > /Novus/inplace.txt; backup restore /b/ip.nvbk | grep -c '^backup: restored /b/ip.nvbk to / (1 files, 0 dirs, 4 bytes)$'",
+        "1\n");
+    h.expect_out("n710.restore.inplace.content", "cat /Novus/inplace.txt", "orig");
+
+    /* Whole-machine snapshot includes /b sources and excludes backup store. */
+    h.expect_out("n710.snapshot.created",
+        "backup snapshot /b/full.nvbk | grep -c '^backup: created /b/full.nvbk (full,'",
+        "1\n");
+    h.expect_out("n710.snapshot.verify",
+        "backup verify /b/full.nvbk | grep -c '^backup: verified /b/full.nvbk (full,'",
+        "1\n");
+    h.expect_out("n710.snapshot.has_file", "backup list /b/full.nvbk | grep -c '^- 7 b/src/a.txt$'", "1\n");
+    h.expect_out("n710.snapshot.excludes_backups",
+        "mkdir -p /Novus/backups; printf 'x' > /Novus/backups/old.bin; backup snapshot /b/full2.nvbk >/dev/null; backup list /b/full2.nvbk | grep -c 'Novus/backups'",
+        "0\n");
+    h.expect_out("n710.snapshot.default",
+        "backup snapshot | grep -c '^backup: created /Novus/backups/snapshot.nvbk (full,'",
+        "1\n");
+
+    /* Bad archives and missing arguments report errors, not crashes. */
+    h.expect_out("n710.verify.badmagic",
+        "printf '01234567890123456789012345678901' > /b/bad.nvbk; backup verify /b/bad.nvbk; echo rc=$?",
+        "backup: error: not a Novus backup archive\nrc=1\n");
+    h.expect_out("n710.verify.missing",
+        "backup verify /b/does-not-exist.nvbk; echo rc=$?",
+        "backup: error: file not found\nrc=1\n");
+    h.expect_out("n710.restore.badprefix",
+        "backup restore /b/sel.nvbk --root /b/out3 --path ../escape; echo rc=$?",
+        "backup: error: invalid path or source list\nrc=1\n");
+    h.expect_out("n710.restore.missing",
+        "backup restore /b/does-not-exist.nvbk --root /b/out3; echo rc=$?",
+        "backup: error: file not found\nrc=1\n");
+    h.expect_out("n710.create.missing_src",
+        "backup dir /b/miss.nvbk /b/no-such-dir; echo rc=$?",
+        "backup: error: file not found\nrc=1\n");
 }
