@@ -151,4 +151,11 @@ const devnode_t *devtab_at(int index);
 int devtab_field_count(int dev, UINT8 tab);
 int devtab_field_at(int dev, UINT8 tab, int index, devfield_t *out);
 
+/* Read-only helpers shared with the system information page (sysdetail.c):
+ * the same PCI names and firmware ACPI identity the device manager shows. */
+const char *devtab_pci_vendor_name(UINT16 id);
+const char *devtab_pci_gpu_name(UINT16 vendor, UINT16 device);
+const char *devtab_firmware_oem(void);
+UINT32      devtab_firmware_rev(void);
+
 #endif /* NOVUS_DEVTAB_H */

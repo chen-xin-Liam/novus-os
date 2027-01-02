@@ -66,6 +66,58 @@ typedef struct {
   VOID    *table;
 } timeline_cfg_t;
 
+static int boot_guid_eq(const EFI_GUID *g, UINT32 d1, UINT16 d2, UINT16 d3,
+                        const UINT8 d4[8]) {
+  UINT32 i;
+
+  if (g == 0 || g->Data1 != d1 || g->Data2 != d2 || g->Data3 != d3) {
+    return 0;
+  }
+  for (i = 0; i < 8u; i++) {
+    if (g->Data4[i] != d4[i]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* The UEFI configuration table is only reachable before ExitBootServices;
+ * hand the SMBIOS 3.x entry point (preferred) or the legacy structure table
+ * pointer to the kernel through the shared-memory tail. */
+static void boot_capture_smbios(void) {
+  static const UINT8 smbios3_guid[8] = {0x99u, 0x2Eu, 0xE5u, 0xBBu,
+                                        0xCFu, 0x20u, 0xE3u, 0x94u};
+  static const UINT8 smbios_table_guid[8] = {0x9Au, 0x16u, 0x00u, 0x90u,
+                                             0x27u, 0x3Fu, 0xC1u, 0x4Du};
+  VOID *direct = 0;
+  UINT32 i;
+
+  if (g_st == 0 || g_st->ConfigurationTable == 0) {
+    return;
+  }
+  for (i = 0; i < (UINT32)g_st->NumberOfTableEntries; i++) {
+    const timeline_cfg_t *c =
+        (const timeline_cfg_t *)g_st->ConfigurationTable + i;
+
+    if (c->table == 0) {
+      continue;
+    }
+    if (boot_guid_eq(&c->guid, 0xF2FD1544u, 0x9794u, 0x4A2Cu,
+                     smbios3_guid)) {
+      shared_mem_bootstage_set_smbios((UINT64)(UINTN)c->table, 0u, 2u);
+      return;
+    }
+    if (direct == 0 &&
+        boot_guid_eq(&c->guid, 0xEB9D2D31u, 0x2D88u, 0x11D3u,
+                     smbios_table_guid)) {
+      direct = c->table;
+    }
+  }
+  if (direct != 0) {
+    shared_mem_bootstage_set_smbios((UINT64)(UINTN)direct, 0u, 1u);
+  }
+}
+
 static UINT32 timeline_read32(UINT64 addr) {
   const UINT8 *p = (const UINT8 *)(UINTN)addr;
   UINT32 v = 0u;
@@ -1151,6 +1203,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
    * boot_timeline() now also fill the shared log ring, and the kernel seeds
    * its own ring from it before printing its first line. */
   shared_mem_bootstage_init(CONFIG_NOVUS_A_CORE_DISABLE ? 0 : 1);
+  boot_capture_smbios();
 #if CONFIG_NOVUS_SERVER
   /* Pure-text server edition: capture the firmware's GOP framebuffer
    * numbers before ExitBootServices. The kernel renders text directly

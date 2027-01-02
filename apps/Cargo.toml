@@ -139,3 +139,7 @@ path = "src/bin/oobe/main.rs"
 [[bin]]
 name = "browser"
 path = "src/bin/browser/main.rs"
+
+[[bin]]
+name = "sysinfo"
+path = "src/bin/sysinfo/main.rs"

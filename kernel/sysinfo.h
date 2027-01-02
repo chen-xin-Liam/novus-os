@@ -329,6 +329,136 @@ typedef struct {
   sysinfo_display_mode_t modes[SYSINFO_DISPLAY_MODE_PAGE];
 } sysinfo_display_modes_rsp_t; /* 24 + 8*12 = 120 bytes */
 
+/* ---- system information detail page (0x0337/0x0338) ------------------- */
+#define SYSINFO_REQ_SYSDETAIL       0x0337u
+#define SYSINFO_RSP_SYSDETAIL       0x0338u
+#define SYSINFO_SYSDETAIL_PAGES     6u
+#define SYSINFO_SYSDETAIL_DATA      112u
+#define SYSINFO_SYSDETAIL_STATUS_OK       0u
+#define SYSINFO_SYSDETAIL_STATUS_BAD_PAGE 1u
+
+#define SYSINFO_SYSDETAIL_PAGE_CPU      0u
+#define SYSINFO_SYSDETAIL_PAGE_BOARD    1u
+#define SYSINFO_SYSDETAIL_PAGE_GPU      2u
+#define SYSINFO_SYSDETAIL_PAGE_MEMORY   3u
+#define SYSINFO_SYSDETAIL_PAGE_FIRMWARE 4u
+#define SYSINFO_SYSDETAIL_PAGE_OS       5u
+
+/* CPU page flags. */
+#define SYSINFO_SYSDETAIL_CPU_F_CPUID 0x0001u
+#define SYSINFO_SYSDETAIL_CPU_F_BRAND 0x0002u
+/* GPU page flags. */
+#define SYSINFO_SYSDETAIL_GPU_F_MODE    0x0001u
+#define SYSINFO_SYSDETAIL_GPU_F_PRESENT 0x0002u
+/* Memory page flags. */
+#define SYSINFO_SYSDETAIL_MEM_F_MODULE  0x0001u
+#define SYSINFO_SYSDETAIL_MEM_F_USABLE  0x0002u
+#define SYSINFO_SYSDETAIL_MEM_F_RAM_TOP 0x0004u
+/* Firmware page flags. */
+#define SYSINFO_SYSDETAIL_FW_F_SMBIOS 0x0001u
+#define SYSINFO_SYSDETAIL_FW_F_BIOS   0x0002u
+#define SYSINFO_SYSDETAIL_FW_F_ACPI   0x0004u
+#define SYSINFO_SYSDETAIL_FW_F_UEFI   0x0008u
+
+typedef struct {
+  UINT32 page;
+  UINT32 flags;
+} sysinfo_sysdetail_req_t; /* 8 bytes */
+
+typedef struct {
+  UINT32 status;
+  UINT32 page;
+  UINT32 page_count;
+  UINT32 flags;
+  UINT8  data[SYSINFO_SYSDETAIL_DATA];
+} sysinfo_sysdetail_rsp_t; /* 128 bytes */
+
+typedef struct {
+  char   brand[64];
+  char   vendor[16];
+  UINT32 logical_cpus;
+  UINT32 online_cpus;
+  UINT32 family_model_stepping; /* family << 16 | model << 8 | stepping */
+  UINT32 base_mhz;
+  UINT32 max_mhz;
+  UINT32 flags;
+  UINT32 reserved[2];
+} sysinfo_sysdetail_cpu_t; /* 112 bytes */
+
+typedef struct {
+  char board_vendor[24];
+  char board_product[32];
+  char board_version[16];
+  char system_vendor[20];
+  char system_product[20];
+} sysinfo_sysdetail_board_t; /* 112 bytes */
+
+typedef struct {
+  char   name[40];
+  char   vendor[24];
+  UINT16 vendor_id;
+  UINT16 device_id;
+  UINT16 pci_count;
+  UINT16 display_count;
+  UINT32 width;
+  UINT32 height;
+  UINT32 refresh_mhz;
+  UINT32 flags;
+  UINT32 reserved[6];
+} sysinfo_sysdetail_gpu_t; /* 112 bytes */
+
+typedef struct {
+  UINT64 total_kb;
+  UINT64 free_kb;
+  UINT64 usable_bytes;
+  UINT64 ram_top_bytes;
+  UINT32 module_size_mb;
+  UINT16 module_speed_mts;
+  UINT8  module_type;
+  UINT8  module_count;
+  UINT8  slot_count;
+  UINT8  smbios_source;
+  UINT16 flags;
+  char   module_vendor[24];
+  char   module_part[24];
+  UINT32 reserved[5];
+} sysinfo_sysdetail_mem_t; /* 112 bytes */
+
+typedef struct {
+  char   bios_vendor[24];
+  char   bios_version[24];
+  char   bios_date[16];
+  char   acpi_oem[16];
+  UINT32 acpi_rev;
+  UINT32 reserved0;
+  UINT8  smbios_major;
+  UINT8  smbios_minor;
+  UINT8  smbios_source;
+  UINT8  flags;
+  UINT32 reserved[5];
+} sysinfo_sysdetail_fw_t; /* 112 bytes */
+
+typedef struct {
+  char   product[24];
+  char   version[16];
+  char   version_name[16];
+  char   arch[16];
+  char   kernel_name[16];
+  UINT32 kernel_version;
+  UINT32 reserved[5];
+} sysinfo_sysdetail_os_t; /* 112 bytes */
+
+_Static_assert(sizeof(sysinfo_sysdetail_req_t) == 8u,
+               "sysinfo_sysdetail_req_t must be 8 bytes");
+_Static_assert(sizeof(sysinfo_sysdetail_rsp_t) == 128u,
+               "sysinfo_sysdetail_rsp_t must fit one IPC payload");
+_Static_assert(sizeof(sysinfo_sysdetail_cpu_t) == 112u, "cpu page size");
+_Static_assert(sizeof(sysinfo_sysdetail_board_t) == 112u, "board page size");
+_Static_assert(sizeof(sysinfo_sysdetail_gpu_t) == 112u, "gpu page size");
+_Static_assert(sizeof(sysinfo_sysdetail_mem_t) == 112u, "memory page size");
+_Static_assert(sizeof(sysinfo_sysdetail_fw_t) == 112u, "firmware page size");
+_Static_assert(sizeof(sysinfo_sysdetail_os_t) == 112u, "os page size");
+
 /* Kill: the pid to end. Reply is an INT32 status through RSP_OK. */
 typedef struct {
   UINT64 pid;

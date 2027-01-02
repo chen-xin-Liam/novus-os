@@ -162,7 +162,16 @@ typedef struct {
   UINT32 gop_pixel_fmt;            /* 0x13FC: EFI GOP pixel format  */
   UINT32 gop_active;               /* 0x1400: 1 when captured       */
   UINT32 gop_pad2;                 /* 0x1404: pad to 8 bytes        */
-  UINT8  reserved[7248u - 8u - 4096u - 4u - 32u - 44u]; /* 0x1408 */
+  /* ---- Firmware SMBIOS handoff: the UEFI configuration table is only
+   * reachable before ExitBootServices. The boot stage records either the
+   * SMBIOS 3.x entry point or the SMBIOS structure table address here, and
+   * the kernel reads it through the direct physical map. Carved out of the
+   * reserved tail only: no field above moves. ---- */
+  UINT64 smbios_table_phys;        /* 0x1408: physical address      */
+  UINT32 smbios_table_size;        /* 0x1410: table max size, 0=walk */
+  UINT32 smbios_table_kind;        /* 0x1414: 0 none, 1 direct table,
+                                    *         2 SMBIOS 3.x entry point */
+  UINT8  reserved[7248u - 8u - 4096u - 4u - 32u - 44u - 16u]; /* 0x1418 */
 } shared_mem_t;
 
 #define SHM_INSTALL_FLAG_PAYLOADS 0x00000001u /* ESP and system images staged */
@@ -207,7 +216,13 @@ _Static_assert(__builtin_offsetof(shared_mem_t, fw_usb_n) == 0x13B8,
                "shared_mem frozen layout drift: fw_usb_n");
 _Static_assert(__builtin_offsetof(shared_mem_t, fw_usb) == 0x13BC,
                "shared_mem frozen layout drift: fw_usb");
-_Static_assert(__builtin_offsetof(shared_mem_t, reserved) == 0x1408,
+_Static_assert(__builtin_offsetof(shared_mem_t, smbios_table_phys) == 0x1408,
+               "shared_mem frozen layout drift: smbios_table_phys");
+_Static_assert(__builtin_offsetof(shared_mem_t, smbios_table_size) == 0x1410,
+               "shared_mem frozen layout drift: smbios_table_size");
+_Static_assert(__builtin_offsetof(shared_mem_t, smbios_table_kind) == 0x1414,
+               "shared_mem frozen layout drift: smbios_table_kind");
+_Static_assert(__builtin_offsetof(shared_mem_t, reserved) == 0x1418,
                "shared_mem frozen layout drift: reserved");
 
 /* Boot stage (pre-ExitBootServices): zero the loader-owned handoff copy
@@ -228,6 +243,11 @@ void shared_mem_kernel_init(void);
 void shared_mem_bootstage_set_cpu(const CHAR8 *vendor, const CHAR8 *brand,
                                   UINT32 cores, UINT64 usable_bytes,
                                   UINT64 ram_top_bytes);
+
+/* Record where the firmware's SMBIOS tables live before ExitBootServices.
+ * kind: 1 = direct structure table, 2 = SMBIOS 3.x entry point. */
+void shared_mem_bootstage_set_smbios(UINT64 table_phys, UINT32 table_size,
+                                     UINT32 kind);
 
 /* Loader-owned copy during boot; fixed identity-mapped block in the kernel. */
 shared_mem_t *shared_mem_get(void);

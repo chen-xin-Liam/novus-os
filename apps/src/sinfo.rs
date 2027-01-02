@@ -44,6 +44,28 @@ pub const REQ_DISPLAY_CFG: u16 = 0x032F;
 pub const RSP_DISPLAY_CFG: u16 = 0x0330;
 pub const REQ_DISPLAY_MODES: u16 = 0x0331;
 pub const RSP_DISPLAY_MODES: u16 = 0x0332;
+pub const REQ_SYSDETAIL: u16 = 0x0337;
+pub const RSP_SYSDETAIL: u16 = 0x0338;
+
+/* System information detail page ids (kernel/sysinfo.h). */
+pub const SYSDETAIL_PAGES: u32 = 6;
+pub const SYSDETAIL_PAGE_CPU: u32 = 0;
+pub const SYSDETAIL_PAGE_BOARD: u32 = 1;
+pub const SYSDETAIL_PAGE_GPU: u32 = 2;
+pub const SYSDETAIL_PAGE_MEMORY: u32 = 3;
+pub const SYSDETAIL_PAGE_FIRMWARE: u32 = 4;
+pub const SYSDETAIL_PAGE_OS: u32 = 5;
+pub const SYSDETAIL_CPU_F_CPUID: u32 = 0x0001;
+pub const SYSDETAIL_CPU_F_BRAND: u32 = 0x0002;
+pub const SYSDETAIL_GPU_F_MODE: u32 = 0x0001;
+pub const SYSDETAIL_GPU_F_PRESENT: u32 = 0x0002;
+pub const SYSDETAIL_MEM_F_MODULE: u16 = 0x0001;
+pub const SYSDETAIL_MEM_F_USABLE: u16 = 0x0002;
+pub const SYSDETAIL_MEM_F_RAM_TOP: u16 = 0x0004;
+pub const SYSDETAIL_FW_F_SMBIOS: u8 = 0x01;
+pub const SYSDETAIL_FW_F_BIOS: u8 = 0x02;
+pub const SYSDETAIL_FW_F_ACPI: u8 = 0x04;
+pub const SYSDETAIL_FW_F_UEFI: u8 = 0x08;
 
 /* Multi-monitor control ops (kernel/sysinfo.h). */
 pub const DCFG_OP_QUERY: u32 = 0;
@@ -151,6 +173,128 @@ impl DisplayOut {
 
 pub fn display(port: u64) -> Option<Display> {
     query(port, REQ_DISPLAY, &[], RSP_DISPLAY)?.read::<Display>()
+}
+
+/* ---- system information detail pages (0x0337/0x0338) ------------------ */
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SysDetailRsp {
+    pub status: u32,
+    pub page: u32,
+    pub page_count: u32,
+    pub flags: u32,
+    pub data: [u8; 112],
+}
+
+impl SysDetailRsp {
+    /// Decode the 112-byte page payload as one of the page structs.
+    pub fn data_as<T: Copy>(&self) -> Option<T> {
+        if self.status != 0 || core::mem::size_of::<T>() > self.data.len() {
+            return None;
+        }
+        unsafe { Some(core::ptr::read_unaligned(self.data.as_ptr() as *const T)) }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SysDetailCpu {
+    pub brand: [u8; 64],
+    pub vendor: [u8; 16],
+    pub logical_cpus: u32,
+    pub online_cpus: u32,
+    pub family_model_stepping: u32,
+    pub base_mhz: u32,
+    pub max_mhz: u32,
+    pub flags: u32,
+    pub reserved: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SysDetailBoard {
+    pub board_vendor: [u8; 24],
+    pub board_product: [u8; 32],
+    pub board_version: [u8; 16],
+    pub system_vendor: [u8; 20],
+    pub system_product: [u8; 20],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SysDetailGpu {
+    pub name: [u8; 40],
+    pub vendor: [u8; 24],
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub pci_count: u16,
+    pub display_count: u16,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+    pub flags: u32,
+    pub reserved: [u32; 6],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SysDetailMem {
+    pub total_kb: u64,
+    pub free_kb: u64,
+    pub usable_bytes: u64,
+    pub ram_top_bytes: u64,
+    pub module_size_mb: u32,
+    pub module_speed_mts: u16,
+    pub module_type: u8,
+    pub module_count: u8,
+    pub slot_count: u8,
+    pub smbios_source: u8,
+    pub flags: u16,
+    pub module_vendor: [u8; 24],
+    pub module_part: [u8; 24],
+    pub reserved: [u32; 5],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SysDetailFw {
+    pub bios_vendor: [u8; 24],
+    pub bios_version: [u8; 24],
+    pub bios_date: [u8; 16],
+    pub acpi_oem: [u8; 16],
+    pub acpi_rev: u32,
+    pub reserved0: u32,
+    pub smbios_major: u8,
+    pub smbios_minor: u8,
+    pub smbios_source: u8,
+    pub flags: u8,
+    pub reserved: [u32; 5],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SysDetailOs {
+    pub product: [u8; 24],
+    pub version: [u8; 16],
+    pub version_name: [u8; 16],
+    pub arch: [u8; 16],
+    pub kernel_name: [u8; 16],
+    pub kernel_version: u32,
+    pub reserved: [u32; 5],
+}
+
+const _: () = assert!(core::mem::size_of::<SysDetailRsp>() == 128);
+const _: () = assert!(core::mem::size_of::<SysDetailCpu>() == 112);
+const _: () = assert!(core::mem::size_of::<SysDetailBoard>() == 112);
+const _: () = assert!(core::mem::size_of::<SysDetailGpu>() == 112);
+const _: () = assert!(core::mem::size_of::<SysDetailMem>() == 112);
+const _: () = assert!(core::mem::size_of::<SysDetailFw>() == 112);
+const _: () = assert!(core::mem::size_of::<SysDetailOs>() == 112);
+
+pub fn sysdetail(port: u64, page: u32) -> Option<SysDetailRsp> {
+    let req = page.to_le_bytes();
+    query(port, REQ_SYSDETAIL, &req, RSP_SYSDETAIL)?.read::<SysDetailRsp>()
 }
 
 /* ---- multi-monitor configuration ------------------------------------- */

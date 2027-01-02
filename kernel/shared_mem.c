@@ -59,6 +59,13 @@ void shared_mem_bootstage_set_cpu(const CHAR8 *vendor, const CHAR8 *brand,
   g_shm->ram_top_bytes = ram_top_bytes;
 }
 
+void shared_mem_bootstage_set_smbios(UINT64 table_phys, UINT32 table_size,
+                                     UINT32 kind) {
+  g_shm->smbios_table_phys = table_phys;
+  g_shm->smbios_table_size = table_size;
+  g_shm->smbios_table_kind = (table_phys != 0u) ? kind : 0u;
+}
+
 /* Atomic exchange-if-equal: returns the previous value of *addr. */
 static UINT32 shm_cas(volatile UINT32 *addr, UINT32 expected, UINT32 desired) {
   UINT32 prev;
