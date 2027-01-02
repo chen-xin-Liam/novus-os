@@ -10,6 +10,7 @@
 #include "sched.h"
 #include "uid.h"
 #include "irq.h"
+#include "perm.h"
 
 static uid_res_t g_uids[UID_MAX];
 static volatile int g_uid_lock;
@@ -84,7 +85,7 @@ UINT32 uid_caps_for(const char *name) {
      * system (server edition / no-desktop boot). On the graphical desktop
      * session_handle still refuses every non-manager caller, so the cap
      * only unlocks the console path. */
-    return caps | UID_CAP_GPU | UID_CAP_DIAG | UID_CAP_TIME | UID_CAP_SESSION;
+    return caps | UID_CAP_GPU | UID_CAP_DIAG | UID_CAP_TIME | UID_CAP_SESSION | UID_CAP_PERM;
   }
   /* The JPEG viewer decodes into its own vmem objects: the pixel buffer and
    * the decoder scratch both come from SYS_VMEM_ALLOC / SYS_VMEM_MAP, and
@@ -112,6 +113,12 @@ UINT32 uid_caps_for(const char *name) {
     /* NET for SYS_HTTPS, and TIME so a cookie's expiry is converted from the
      * local clock with the real zone instead of a refusal. */
     return caps | UID_CAP_NET | UID_CAP_TIME;
+  }
+  /* The permission dialog polls pending prompts and records the user's
+   * decision; only it and the shell (for `perm` management) hold PERM. */
+  if (name[0] == 'p' && name[1] == 'e' && name[2] == 'r' && name[3] == 'm' &&
+      name[4] == 'd' && name[5] == 'l' && name[6] == 'g' && name[7] == '\0') {
+    return caps | UID_CAP_PERM;
   }
   /* A Win32 compatibility image may only reach its own gate. */
   if (name[0] == 'w' && name[1] == 'i' && name[2] == 'n' && name[3] == '3' &&
@@ -165,6 +172,7 @@ void uid_release(uid_t uid) {
   if (uid == UID_KERNEL || uid >= UID_MAX) {
     return;
   }
+  perm_uid_released(uid);
   uid_lock(&flags);
   if (g_uids[uid].in_use != 0u) {
     memset(&g_uids[uid], 0, sizeof(g_uids[uid]));

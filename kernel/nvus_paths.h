@@ -18,6 +18,8 @@
 #define NVUS_USERS_DB_FILE  "/ProgramData/Security/users.db"
 #define NVUS_ICON_DIR       "/Novus/icons"  /* user drop folder: shell .ico */
 #define NVUS_REGISTRY_FILE  "/Novus/wincompat/system32/registry.cfg"
+#define NVUS_PERM_FILE      "/ProgramData/Security/policy/permissions.cfg"
+#define NVUS_PERM_DIR       "/ProgramData/Security/policy"
 
 #define NVUS_FSINFO_FILE    "/.novusfs/fsinfo"
 #define NVUS_MOUNTS_FILE    "/.novusfs/mounts.json"

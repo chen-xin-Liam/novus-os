@@ -30,6 +30,10 @@ pub mod sinfo;
 pub mod shell;
 #[path = "../apps/src/tzfmt.rs"]
 pub mod tzfmt;
+#[path = "../apps/src/perm.rs"]
+pub mod perm;
+#[path = "../apps/src/perm_dialog.rs"]
+pub mod perm_dialog;
 
 /// Placeholder for the Nuomi interpreter (`crate::nuomi`): the shell only
 /// forwards `nuomi script` to it, and no shell builtin behaviour depends on
@@ -423,6 +427,234 @@ pub mod sys {
     pub mod vfs {
         use std::cell::RefCell;
         use std::rc::Rc;
+
+        /* ---- SYS_PERM (90) mock for the `perm` shell builtin ---------- */
+        static mut P90_MODE: u32 = 0;
+        static mut P90_STATES: [u8; 3] = [0; 3];
+        static mut P90_TRUSTED: u32 = 0;
+        static mut P90_ENTRIES: [([u8; 16], [u8; 3]); 4] = [([0; 16], [0; 3]); 4];
+        static mut P90_LEN: usize = 0;
+        static mut P90_LAST_MASK: u32 = 0;
+        static mut P90_LAST_REASON: [u8; 64] = [0; 64];
+        static mut P90_LAST_REVOKE: [u8; 16] = [0; 16];
+        static mut P90_REVOKE_RET: u32 = 0;
+        static mut P90_WAIT_RESULT: i64 = 0;
+
+        fn p90_allowed() -> u32 {
+            let mut a = 0u32;
+            unsafe {
+                let mut i = 0usize;
+                while i < 3 {
+                    if P90_STATES[i] == 1 || P90_STATES[i] == 2 {
+                        a |= 1u32 << i;
+                    }
+                    i += 1;
+                }
+            }
+            a
+        }
+
+        fn p90_add_entry(app: &str) {
+            unsafe {
+                if P90_LEN >= 4 {
+                    return;
+                }
+                let mut name = [0u8; 16];
+                let b = app.as_bytes();
+                let n = b.len().min(15);
+                name[..n].copy_from_slice(&b[..n]);
+                let idx = P90_LEN;
+                P90_ENTRIES[idx] = (name, P90_STATES);
+                P90_LEN += 1;
+            }
+        }
+
+        pub fn perm_mock_reset() {
+            unsafe {
+                P90_MODE = 0;
+                P90_STATES = [0; 3];
+                P90_TRUSTED = 0;
+                P90_ENTRIES = [([0; 16], [0; 3]); 4];
+                P90_LEN = 0;
+                P90_LAST_MASK = 0;
+                P90_LAST_REASON = [0; 64];
+                P90_LAST_REVOKE = [0; 16];
+                P90_REVOKE_RET = 0;
+                P90_WAIT_RESULT = 0;
+            }
+        }
+
+        pub fn perm_mock_mode(m: u32) { unsafe { P90_MODE = m; } }
+        pub fn perm_mock_states(st: [u8; 3]) { unsafe { P90_STATES = st; } }
+        pub fn perm_mock_trusted(t: u32) { unsafe { P90_TRUSTED = t; } }
+        pub fn perm_mock_entry(app: &str, st: [u8; 3]) {
+            unsafe {
+                let saved = P90_STATES;
+                P90_STATES = st;
+                p90_add_entry(app);
+                P90_STATES = saved;
+            }
+        }
+        pub fn perm_mock_last_mask() -> u32 { unsafe { P90_LAST_MASK } }
+        pub fn perm_mock_last_reason() -> String {
+            unsafe {
+                let n = P90_LAST_REASON.iter().position(|&b| b == 0).unwrap_or(64);
+                String::from_utf8_lossy(&P90_LAST_REASON[..n]).into_owned()
+            }
+        }
+        pub fn perm_mock_last_revoke() -> String {
+            unsafe {
+                let n = P90_LAST_REVOKE.iter().position(|&b| b == 0).unwrap_or(16);
+                String::from_utf8_lossy(&P90_LAST_REVOKE[..n]).into_owned()
+            }
+        }
+        pub fn perm_mock_revoke_ret(n: u32) { unsafe { P90_REVOKE_RET = n; } }
+        pub fn perm_mock_wait_result(r: i64) { unsafe { P90_WAIT_RESULT = r; } }
+        pub fn perm_mock_state() -> [u8; 3] { unsafe { P90_STATES } }
+
+        unsafe fn p90_dispatch(op: u64, b: u64, c: u64, d: u64) -> i64 {
+            match op {
+                0 => {
+                    if b == 0 || c < 16 {
+                        return -2;
+                    }
+                    let mut raw = [0u8; 16];
+                    raw[0..4].copy_from_slice(&p90_allowed().to_le_bytes());
+                    raw[4..8].copy_from_slice(&P90_TRUSTED.to_le_bytes());
+                    raw[8] = P90_STATES[0];
+                    raw[9] = P90_STATES[1];
+                    raw[10] = P90_STATES[2];
+                    copy_out(b, &raw);
+                    0
+                }
+                1 => {
+                    let mask = b as u32;
+                    P90_LAST_MASK = mask;
+                    P90_LAST_REASON = [0; 64];
+                    if c != 0 && d > 0 {
+                        let n = (d as usize).min(63);
+                        copy_in(c, &mut P90_LAST_REASON[..n]);
+                    }
+                    if mask == 0 || (mask & !7) != 0 {
+                        return -2;
+                    }
+                    let mut i = 0usize;
+                    while i < 3 {
+                        if (mask & (1u32 << i)) != 0 && P90_STATES[i] == 4 {
+                            return -5;
+                        }
+                        i += 1;
+                    }
+                    match P90_MODE {
+                        0 => {
+                            let mut i = 0usize;
+                            while i < 3 {
+                                if (mask & (1u32 << i)) != 0 && P90_STATES[i] == 0 {
+                                    P90_STATES[i] = 1;
+                                }
+                                i += 1;
+                            }
+                            0
+                        }
+                        1 => {
+                            let mut i = 0usize;
+                            while i < 3 {
+                                if (mask & (1u32 << i)) != 0 {
+                                    P90_STATES[i] = 2;
+                                }
+                                i += 1;
+                            }
+                            p90_add_entry("nsh");
+                            0
+                        }
+                        2 => -5,
+                        3 => {
+                            let mut i = 0usize;
+                            while i < 3 {
+                                if (mask & (1u32 << i)) != 0 {
+                                    P90_STATES[i] = 4;
+                                }
+                                i += 1;
+                            }
+                            p90_add_entry("nsh");
+                            -5
+                        }
+                        4 | 5 => 42,
+                        _ => -5,
+                    }
+                }
+                2 => {
+                    if P90_MODE == 5 {
+                        return -20;
+                    }
+                    if P90_MODE == 4 {
+                        if P90_WAIT_RESULT == 0 {
+                            let mut i = 0usize;
+                            while i < 3 {
+                                if (P90_LAST_MASK & (1u32 << i)) != 0 && P90_STATES[i] == 0 {
+                                    P90_STATES[i] = 1;
+                                }
+                                i += 1;
+                            }
+                        }
+                        return P90_WAIT_RESULT;
+                    }
+                    0
+                }
+                3 => 0,
+                4 => 0,
+                5 => {
+                    let idx = b as usize;
+                    if idx >= P90_LEN || c == 0 || d < 20 {
+                        return 0;
+                    }
+                    let (name, st) = P90_ENTRIES[idx];
+                    let mut raw = [0u8; 20];
+                    raw[0..16].copy_from_slice(&name);
+                    raw[16] = st[0];
+                    raw[17] = st[1];
+                    raw[18] = st[2];
+                    copy_out(c, &raw);
+                    1
+                }
+                6 => {
+                    P90_LAST_REVOKE = [0; 16];
+                    if b != 0 && c > 0 {
+                        let n = (c as usize).min(15);
+                        copy_in(b, &mut P90_LAST_REVOKE[..n]);
+                    }
+                    let name = {
+                        let n = P90_LAST_REVOKE.iter().position(|&x| x == 0).unwrap_or(16);
+                        String::from_utf8_lossy(&P90_LAST_REVOKE[..n]).into_owned()
+                    };
+                    P90_STATES = [0; 3];
+                    if name == "*" {
+                        P90_LEN = 0;
+                    } else {
+                        let mut k = 0usize;
+                        while k < P90_LEN {
+                            let en = {
+                                let n = P90_ENTRIES[k].0.iter().position(|&x| x == 0).unwrap_or(16);
+                                String::from_utf8_lossy(&P90_ENTRIES[k].0[..n]).into_owned()
+                            };
+                            if en == name {
+                                let mut j = k;
+                                while j + 1 < P90_LEN {
+                                    P90_ENTRIES[j] = P90_ENTRIES[j + 1];
+                                    j += 1;
+                                }
+                                P90_LEN -= 1;
+                            } else {
+                                k += 1;
+                            }
+                        }
+                    }
+                    P90_REVOKE_RET as i64
+                }
+                7 => 0,
+                _ => -2,
+            }
+        }
 
         pub struct Node {
             pub name: String,
@@ -1101,6 +1333,7 @@ pub mod sys {
                         }
                     }
                     6 => -1,
+                    90 => unsafe { p90_dispatch(a, b, c, d) },
                     _ => -10,
                 }
             })
@@ -1609,6 +1842,7 @@ fn main() {
     test_shell_posix_688_awk_find_test_ps_return(&mut h);
     test_shell_posix_689_awk_flow_readonly_help(&mut h);
     test_shell_posix_690_export_readonly_awk_find_getconf(&mut h);
+    test_perm_dialog_and_cli(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -25635,4 +25869,177 @@ fn test_shell_posix_690_export_readonly_awk_find_getconf(h: &mut Harness) {
         "getconf: Unrecognized variable 'NOPE'\nrc=1\n");
     h.expect_out("n690.getconf.noargs", "getconf >/dev/null 2>&1; echo rc=$?", "rc=2\n");
     h.expect_out("n690.getconf.bad_opt", "getconf -x >/dev/null 2>&1; echo rc=$?", "rc=2\n");
+}
+
+/// Round 713: unified permission dialog model + `nsh perm` builtin.
+fn test_perm_dialog_and_cli(h: &mut Harness) {
+    use crate::perm_dialog as pd;
+    use crate::sys::vfs;
+
+    h.sh = Shell::new(0);
+
+    /* ---- pure dialog model ------------------------------------------ */
+    h.check("perm713.sizes",
+        core::mem::size_of::<crate::perm::Prompt>() == 96
+        && core::mem::size_of::<crate::perm::Status>() == 16
+        && core::mem::size_of::<crate::perm::Entry>() == 20,
+        "ABI struct sizes must match kernel/perm.h");
+    h.check("perm713.labels",
+        pd::decision_labels(pd::ALLOW_ONCE).0 == "仅本次允许"
+        && pd::decision_labels(pd::ALLOW_ALWAYS).1 == "Always allow"
+        && pd::decision_labels(pd::DENY_ONCE).0 == "拒绝"
+        && pd::decision_labels(pd::DENY_ALWAYS).1 == "Always deny"
+        && pd::decision_labels(99).0 == "拒绝",
+        "four button captions");
+    h.check("perm713.kinds",
+        pd::permission_title(pd::PERM_FILE).1 == "Files & storage"
+        && pd::permission_title(pd::PERM_NET).0 == "网络访问"
+        && pd::permission_title(pd::PERM_CAMERA).1 == "Camera"
+        && pd::permission_title(0).0 == "权限"
+        && pd::permission_desc(pd::PERM_FILE).0.contains("文档")
+        && pd::permission_desc(pd::PERM_NET).1.contains("network")
+        && pd::permission_desc(pd::PERM_CAMERA).0.contains("照片")
+        && pd::permission_tag(pd::PERM_FILE) == "F"
+        && pd::permission_tag(pd::PERM_NET) == "N"
+        && pd::permission_tag(pd::PERM_CAMERA) == "C"
+        && pd::permission_tag(0x40) == "?"
+        && pd::permission_color(pd::PERM_FILE) != pd::permission_color(pd::PERM_NET)
+        && pd::permission_color(pd::PERM_CAMERA) != 0,
+        "category titles/descriptions/tags/colors");
+    h.check("perm713.state_text",
+        pd::state_text(0, false).1 == "ask"
+        && pd::state_text(0, true).1 == "system"
+        && pd::state_text(1, false).1 == "allowed-session"
+        && pd::state_text(2, false).0 == "始终允许"
+        && pd::state_text(3, false).1 == "denied-once"
+        && pd::state_text(4, false).1 == "denied-always"
+        && pd::state_text(9, false).1 == "unknown"
+        && pd::state_text(2, false).0 == "始终允许",
+        "state labels");
+    h.check("perm713.mask_bits",
+        pd::bit_at(0) == 1 && pd::bit_at(1) == 2 && pd::bit_at(2) == 4
+        && pd::mask_bits(0) == 0 && pd::mask_bits(7) == 3 && pd::mask_bits(5) == 2
+        && pd::DEFAULT_SELECTED == 0,
+        "mask helpers and default focus");
+
+    let mut sel = 0usize;
+    h.check("perm713.key.init", pd::handle_key(pd::KEY_LEFT, 0, &mut sel) == None && sel == 3, "wrap left");
+    h.check("perm713.key.right", pd::handle_key(pd::KEY_RIGHT, 0, &mut sel) == None && sel == 0, "wrap right");
+    h.check("perm713.key.down", pd::handle_key(pd::KEY_DOWN, 0, &mut sel) == None && sel == 1, "down");
+    h.check("perm713.key.up", pd::handle_key(pd::KEY_UP, 0, &mut sel) == None && sel == 0, "up");
+    h.check("perm713.key.tab", pd::handle_key(pd::KEY_TAB, 0, &mut sel) == None && sel == 1, "tab");
+    h.check("perm713.key.shifttab", pd::handle_key(pd::KEY_TAB, pd::MOD_SHIFT, &mut sel) == None && sel == 0, "shift-tab");
+    h.check("perm713.key.enter", pd::handle_key(pd::KEY_ENTER, 0, &mut sel) == Some(0), "enter selects");
+    h.check("perm713.key.esc", pd::handle_key(pd::KEY_ESC, 0, &mut sel) == Some(pd::DENY_ONCE), "esc denies once");
+    h.check("perm713.key.digits",
+        pd::handle_key('1' as u32, 0, &mut sel) == Some(pd::ALLOW_ONCE)
+        && pd::handle_key('2' as u32, 0, &mut sel) == Some(pd::ALLOW_ALWAYS)
+        && pd::handle_key('3' as u32, 0, &mut sel) == Some(pd::DENY_ONCE)
+        && pd::handle_key('4' as u32, 0, &mut sel) == Some(pd::DENY_ALWAYS)
+        && pd::handle_key('y' as u32, 0, &mut sel) == Some(pd::ALLOW_ONCE)
+        && pd::handle_key('A' as u32, 0, &mut sel) == Some(pd::ALLOW_ALWAYS)
+        && pd::handle_key('n' as u32, 0, &mut sel) == Some(pd::DENY_ONCE)
+        && pd::handle_key('D' as u32, 0, &mut sel) == Some(pd::DENY_ALWAYS)
+        && pd::handle_key('z' as u32, 0, &mut sel) == None,
+        "shortcut keys");
+    sel = 9;
+    h.check("perm713.key.bad_sel", pd::handle_key(pd::KEY_RIGHT, 0, &mut sel) == None && sel == 1, "invalid selection resets");
+
+    let rects = [(20i16, 100i16, 120i16, 34i16), (148, 100, 120, 34), (276, 100, 120, 34), (404, 100, 120, 34)];
+    h.check("perm713.hit",
+        pd::hit_button(20, 100, &rects) == Some(0)
+        && pd::hit_button(139, 133, &rects) == Some(0)
+        && pd::hit_button(140, 100, &rects) == None
+        && pd::hit_button(147, 100, &rects) == None
+        && pd::hit_button(148, 100, &rects) == Some(1)
+        && pd::hit_button(148, 120, &rects) == Some(1)
+        && pd::hit_button(300, 110, &rects) == Some(2)
+        && pd::hit_button(523, 133, &rects) == Some(3)
+        && pd::hit_button(19, 100, &rects) == None
+        && pd::hit_button(524, 100, &rects) == None
+        && pd::hit_button(20, 99, &rects) == None
+        && pd::hit_button(20, 134, &rects) == None,
+        "button hit test bounds");
+
+    /* ---- nsh perm builtin ------------------------------------------- */
+    vfs::perm_mock_reset();
+    vfs::perm_mock_states([0, 1, 4]);
+    h.expect_out("perm713.status", "perm; echo rc=$?",
+        "Permissions for this session:\n  trusted : no\n  file    : ask\n  network : allowed-session\n  camera  : denied-always\nrc=0\n");
+    h.expect_out("perm713.status.sub", "perm status | head -n 2",
+        "Permissions for this session:\n  trusted : no\n");
+    vfs::perm_mock_trusted(1);
+    vfs::perm_mock_states([0, 0, 0]);
+    h.expect_out("perm713.status.trusted", "perm status",
+        "Permissions for this session:\n  trusted : yes (system component)\n  file    : system\n  network : system\n  camera  : system\n");
+    h.expect_out("perm713.alias", "permissions --version", "perm (Novus OS nsh) 1.0\n");
+    h.expect_out("perm713.version", "perm --version", "perm (Novus OS nsh) 1.0\n");
+    h.expect_out("perm713.help", "perm --help | head -n 1", "Usage: perm [status]\n");
+    h.expect_out("perm713.help.short", "perm -h | head -n 1", "Usage: perm [status]\n");
+    h.expect_out("perm713.topic", "help perm | head -n 1", "Usage: perm [status]\n");
+    h.expect_out("perm713.which", "which perm", "perm is a shell builtin\n");
+
+    /* request: allow once, allow always, deny once, deny always */
+    vfs::perm_mock_reset();
+    vfs::perm_mock_mode(0);
+    h.expect_out("perm713.req.once", "perm request camera scan document; echo rc=$?", "perm: granted camera\nrc=0\n");
+    h.check("perm713.req.once.mask", vfs::perm_mock_last_mask() == 4, "camera mask");
+    h.check("perm713.req.once.reason", vfs::perm_mock_last_reason() == "scan document", "joined reason");
+    h.check("perm713.req.once.state", vfs::perm_mock_state() == [0, 0, 1], "granted once state");
+    vfs::perm_mock_mode(1);
+    h.expect_out("perm713.req.always", "perm req file; echo rc=$?", "perm: granted file\nrc=0\n");
+    h.check("perm713.req.always.mask", vfs::perm_mock_last_mask() == 1, "file mask");
+    h.check("perm713.req.always.state", vfs::perm_mock_state()[0] == 2, "always state");
+    vfs::perm_mock_mode(2);
+    h.expect_out("perm713.req.deny", "perm request network; echo rc=$?", "perm: network request denied\nrc=1\n");
+    vfs::perm_mock_mode(3);
+    h.expect_out("perm713.req.deny_always", "perm request file; echo rc=$?", "perm: file request denied\nrc=1\n");
+    h.check("perm713.req.deny_always.state", vfs::perm_mock_state()[0] == 4, "denied always state");
+    vfs::perm_mock_mode(4);
+    vfs::perm_mock_wait_result(-5);
+    h.expect_out("perm713.req.wait_deny", "perm request camera; echo rc=$?", "perm: camera request denied\nrc=1\n");
+    vfs::perm_mock_wait_result(0);
+    vfs::perm_mock_states([0, 0, 0]);
+    h.expect_out("perm713.req.wait_allow", "perm request camera; echo rc=$?", "perm: granted camera\nrc=0\n");
+    h.check("perm713.req.wait_allow.state", vfs::perm_mock_state()[2] == 1, "wait allow state");
+    vfs::perm_mock_mode(5);
+    h.expect_out("perm713.req.timeout", "perm request camera; echo rc=$?", "perm: camera request timed out\nrc=1\n");
+    h.expect_out("perm713.req.bad_kind", "perm request bogus; echo rc=$?",
+        "perm: unknown permission (use file, network or camera)\nrc=2\n");
+    h.expect_out("perm713.req.no_kind", "perm request; echo rc=$?",
+        "perm: request needs a permission: file, network or camera\nrc=2\n");
+    vfs::perm_mock_mode(0);
+    h.expect_out("perm713.req.cn_kind", "perm request 网络; echo rc=$?", "perm: granted network\nrc=0\n");
+    h.check("perm713.req.cn_kind.mask", vfs::perm_mock_last_mask() == 2, "chinese kind name");
+
+    /* list */
+    vfs::perm_mock_reset();
+    vfs::perm_mock_entry("browser", [0, 2, 4]);
+    vfs::perm_mock_entry("editor", [2, 3, 0]);
+    h.expect_out("perm713.list",
+        "perm list",
+        "browser             file=ask net=allowed-always cam=denied-always\neditor              file=allowed-always net=denied-once cam=ask\n");
+    vfs::perm_mock_reset();
+    h.expect_out("perm713.list.empty", "perm list", "perm: no remembered permissions\n");
+
+    /* reset / revoke */
+    vfs::perm_mock_reset();
+    vfs::perm_mock_entry("browser", [2, 2, 2]);
+    vfs::perm_mock_entry("editor", [2, 0, 0]);
+    vfs::perm_mock_revoke_ret(1);
+    h.expect_out("perm713.reset.app", "perm reset browser; echo rc=$?", "perm: revoked 1 permission(s)\nrc=0\n");
+    h.check("perm713.reset.app.name", vfs::perm_mock_last_revoke() == "browser", "revoke name");
+    h.expect_out("perm713.list.after_reset",
+        "perm list",
+        "editor              file=allowed-always net=ask cam=ask\n");
+    vfs::perm_mock_revoke_ret(2);
+    h.expect_out("perm713.reset.all", "perm reset all; echo rc=$?", "perm: revoked 2 permission(s)\nrc=0\n");
+    h.check("perm713.reset.all.name", vfs::perm_mock_last_revoke() == "*", "all maps to *");
+    vfs::perm_mock_revoke_ret(0);
+    h.expect_out("perm713.reset.default", "perm reset; echo rc=$?", "perm: revoked 0 permission(s)\nrc=0\n");
+    h.check("perm713.reset.default.name", vfs::perm_mock_last_revoke() == "*", "default is *");
+    h.expect_out("perm713.list.after_all", "perm list", "perm: no remembered permissions\n");
+
+    h.expect_out("perm713.unknown", "perm frobnicate; echo rc=$?",
+        "perm: unknown subcommand (try perm --help)\nrc=2\n");
 }

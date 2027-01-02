@@ -9077,7 +9077,7 @@ pub fn help_list_builtins(out: &mut dyn Sink) {
         out,
         "Pipes (|), redirection (> >> < <<heredoc), command substitution $(...),\nand $VAR expansion are supported. Run `help <name>` or `man <name>` for detailed usage.\n",
     );
-    puts(out, "Topics: about licenses shortcuts software backup bsod feedback\n");
+    puts(out, "Topics: about licenses shortcuts software backup bsod feedback perm\n");
     puts(out, "Search with 'help -k WORD'.\n");
 }
 
@@ -18544,4 +18544,6 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("yes", super::applets::cmd_yes),
     ("test", super::applets::cmd_test),
     ("[", super::applets::cmd_test),
+    ("perm", super::perm_cli::cmd_perm),
+    ("permissions", super::perm_cli::cmd_perm),
 ];
