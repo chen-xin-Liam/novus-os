@@ -38,6 +38,8 @@ pub const RSP_TUNE: u16 = 0x032A;
 
 pub const REQ_DOCK: u16 = 0x0327;
 pub const RSP_DOCK: u16 = 0x0328;
+pub const REQ_HOTKEYS: u16 = 0x032B;
+pub const RSP_HOTKEYS: u16 = 0x032C;
 pub const REQ_MONITOR: u16 = 0x0325;
 pub const RSP_MONITOR: u16 = 0x0326;
 
@@ -410,6 +412,115 @@ pub fn set_dock(port: u64, id: u8, value: u32) -> Option<DockConfig> {
     };
 
     query(port, REQ_DOCK, ipc::bytes_of(&req), RSP_DOCK)?.read()
+}
+
+pub const HOTKEY_ACTIONS: usize = 7;
+pub const HOTKEY_SLOTS: usize = 8;
+pub const HOTKEY_OP_QUERY: u32 = 0;
+pub const HOTKEY_OP_SET: u32 = 1;
+pub const HOTKEY_OP_RESET_ACTION: u32 = 2;
+pub const HOTKEY_OP_RESET_ALL: u32 = 3;
+pub const HOTKEY_OP_CAPTURE: u32 = 4;
+pub const HOTKEY_OK: u32 = 0;
+pub const HOTKEY_EINVAL: u32 = 1;
+pub const HOTKEY_ECONFLICT: u32 = 2;
+pub const HOTKEY_EBADACTION: u32 = 3;
+pub const HOTKEY_NO_CONFLICT: u32 = 0xFFFF_FFFF;
+
+pub const HOTKEY_LAUNCHER: usize = 0;
+pub const HOTKEY_CLOSE_WINDOW: usize = 1;
+pub const HOTKEY_WINDOW_NEXT: usize = 2;
+pub const HOTKEY_WINDOW_PREV: usize = 3;
+pub const HOTKEY_SHOW_DESKTOP: usize = 4;
+pub const HOTKEY_PREVIEW: usize = 5;
+pub const HOTKEY_IME_TOGGLE: usize = 6;
+
+pub const MOD_SHIFT: u8 = 0x01;
+pub const MOD_CTRL: u8 = 0x02;
+pub const MOD_ALT: u8 = 0x04;
+
+/// Global hotkey table (sysinfo_hotkey_rsp_t).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Hotkeys {
+    pub status: u32,
+    pub conflict: u32,
+    pub version: u32,
+    pub capture: u32,
+    pub count: u32,
+    pub key: [u32; HOTKEY_SLOTS],
+    pub mods: [u32; HOTKEY_SLOTS],
+    pub enabled: [u32; HOTKEY_SLOTS],
+}
+
+const _: () = assert!(core::mem::size_of::<Hotkeys>() <= 128);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HotkeyReq {
+    op: u32,
+    action: u32,
+    key: u32,
+    mods: u32,
+    enabled: u32,
+}
+
+fn hotkey_query(port: u64, req: HotkeyReq) -> Option<Hotkeys> {
+    query(port, REQ_HOTKEYS, ipc::bytes_of(&req), RSP_HOTKEYS)?.read()
+}
+
+/// Current hotkey table.
+pub fn hotkeys(port: u64) -> Option<Hotkeys> {
+    hotkey_query(port, HotkeyReq {
+        op: HOTKEY_OP_QUERY,
+        action: 0,
+        key: 0,
+        mods: 0,
+        enabled: 0,
+    })
+}
+
+/// Rebind or disable one action. The reply status says HOTKEY_OK,
+/// HOTKEY_EINVAL or HOTKEY_ECONFLICT; on conflict `conflict` names the
+/// action that already owns the chord.
+pub fn hotkey_set(port: u64, action: u32, key: u32, mods: u8, enabled: bool) -> Option<Hotkeys> {
+    hotkey_query(port, HotkeyReq {
+        op: HOTKEY_OP_SET,
+        action,
+        key,
+        mods: mods as u32,
+        enabled: enabled as u32,
+    })
+}
+
+pub fn hotkey_reset(port: u64, action: u32) -> Option<Hotkeys> {
+    hotkey_query(port, HotkeyReq {
+        op: HOTKEY_OP_RESET_ACTION,
+        action,
+        key: 0,
+        mods: 0,
+        enabled: 0,
+    })
+}
+
+pub fn hotkey_reset_all(port: u64) -> Option<Hotkeys> {
+    hotkey_query(port, HotkeyReq {
+        op: HOTKEY_OP_RESET_ALL,
+        action: 0,
+        key: 0,
+        mods: 0,
+        enabled: 0,
+    })
+}
+
+pub fn hotkey_capture(port: u64, on: bool) -> Option<Hotkeys> {
+    hotkey_query(port, HotkeyReq {
+        op: HOTKEY_OP_CAPTURE,
+        action: 0,
+        key: 0,
+        mods: 0,
+        enabled: on as u32,
+    })
 }
 
 pub const MODE_LIGHT: u32 = 0;

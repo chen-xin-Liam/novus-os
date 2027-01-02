@@ -27,6 +27,8 @@
 #include "terms.h"
 #include "mountcfg.h"
 #include "install.h"
+#include "hotkey_cfg.h"
+#include "nd_hotkey.h"
 
 #if CONFIG_NOVUS_IPC && CONFIG_NOVUS_WM
 
@@ -333,6 +335,68 @@ static void req_dock(const ipc_msg_t *m) {
   r.show_clock = c->show_clock;
   r.show_dots = c->show_dots;
   answer(m, SYSINFO_RSP_DOCK, &r, sizeof(r));
+}
+
+/* Global hotkeys: query, rebind (with conflict detection), reset, and the
+ * capture flag that lets the settings page record a chord while the WM
+ * forwards keys to it instead of firing the shortcut. */
+static void req_hotkeys(const ipc_msg_t *m) {
+  sysinfo_hotkey_req_t q;
+  sysinfo_hotkey_rsp_t r;
+  UINT32 status = (UINT32)ND_HOTKEY_OK;
+  int    conflict = ND_HOTKEY_NO_CONFLICT;
+  UINT32 i;
+
+  memset(&q, 0, sizeof(q));
+  if (m->hdr.len >= sizeof(q)) {
+    memcpy(&q, m->payload, sizeof(q));
+  }
+  switch (q.op) {
+  case SYSINFO_HOTKEY_OP_SET:
+    status = (UINT32)nd_hotkey_set_binding((int)q.action, q.key,
+                                           (UINT8)q.mods, (int)q.enabled);
+    conflict = nd_hotkey_last_conflict();
+    if (status == (UINT32)ND_HOTKEY_OK) {
+      (void)hotkey_cfg_save();
+    }
+    break;
+  case SYSINFO_HOTKEY_OP_RESET_ACTION:
+    status = (UINT32)nd_hotkey_reset_action((int)q.action);
+    conflict = nd_hotkey_last_conflict();
+    if (status == (UINT32)ND_HOTKEY_OK) {
+      (void)hotkey_cfg_save();
+    }
+    break;
+  case SYSINFO_HOTKEY_OP_RESET_ALL:
+    nd_hotkey_reset_all();
+    (void)hotkey_cfg_save();
+    break;
+  case SYSINFO_HOTKEY_OP_CAPTURE:
+    (void)nd_hotkey_set_capture((q.enabled != 0u) ? 1 : 0);
+    break;
+  case SYSINFO_HOTKEY_OP_QUERY:
+  default:
+    break;
+  }
+  memset(&r, 0, sizeof(r));
+  r.status = status;
+  r.conflict = (status == (UINT32)ND_HOTKEY_ECONFLICT && conflict >= 0)
+                   ? (UINT32)conflict
+                   : SYSINFO_HOTKEY_NO_CONFLICT;
+  r.version = nd_hotkey_version();
+  r.capture = (UINT32)nd_hotkey_capture();
+  r.count = (UINT32)ND_HOTKEY_ACTION_COUNT;
+  for (i = 0u; i < (UINT32)ND_HOTKEY_ACTION_COUNT &&
+                i < SYSINFO_HOTKEY_SLOTS; i++) {
+    const nd_hotkey_binding_t *b = nd_hotkey_binding((int)i);
+
+    if (b != 0) {
+      r.key[i] = b->key;
+      r.mods[i] = b->mods;
+      r.enabled[i] = b->enabled;
+    }
+  }
+  answer(m, SYSINFO_RSP_HOTKEYS, &r, sizeof(r));
 }
 
 /* Kill: the reply says what happened, the client shows it. */
@@ -942,6 +1006,9 @@ static void handle(const ipc_msg_t *m) {
     break;
   case SYSINFO_REQ_DOCK:
     req_dock(m);
+    break;
+  case SYSINFO_REQ_HOTKEYS:
+    req_hotkeys(m);
     break;
   case SYSINFO_REQ_KILL:
     req_kill(m);

@@ -27,6 +27,7 @@
 #include "nd_wallpaper.h"
 #include "nd_input.h"
 #include "nd_shortcut.h"
+#include "nd_hotkey.h"
 #include "nd_ime.h"
 #include "nvgui.h"
 #include "nwm.h"
@@ -733,6 +734,12 @@ static void focus_set(int idx) {
 
   if (old == idx) {
     return;
+  }
+  /* Capture mode belongs to the focused window recording a shortcut. Any
+   * hand-over of the keyboard leaves it, so a closed settings page or a
+   * click on another window can never leave global shortcuts disabled. */
+  if (nd_hotkey_capture()) {
+    (void)nd_hotkey_set_capture(0);
   }
   if (old >= 0 && g_wins[old].used) {
     memset(&ev, 0, sizeof(ev));
@@ -1475,6 +1482,46 @@ static void alt_tab(int back) {
  * keyboard-only user had to reach for the mouse. Kept as its own predicate so
  * the self-test can pin the two conditions down without tearing a window
  * down. */
+/* Ctrl+Alt+D / Show desktop: minimize every normal window, and on the next
+ * press restore exactly the windows this action minimized (windows the user
+ * had already minimized stay minimized). Actions go through the same
+ * nwm_window_command path as the title-bar buttons so focus hand-over and
+ * damage are identical. */
+static UINT8 g_showdesk_mask[NWM_MAX_WINDOWS];
+static int   g_showdesk_on;
+
+static void show_desktop_toggle(void) {
+  UINT32 i;
+  int    any = 0;
+
+  if (g_showdesk_on != 0) {
+    for (i = 0u; i < NWM_MAX_WINDOWS; i++) {
+      nwm_window_t *w = &g_wins[i];
+
+      if (g_showdesk_mask[i] != 0u && w->used != 0u && w->state == 1u) {
+        nwm_window_command(w->id, 0u);
+      }
+      g_showdesk_mask[i] = 0u;
+    }
+    g_showdesk_on = 0;
+    return;
+  }
+  memset(g_showdesk_mask, 0, sizeof(g_showdesk_mask));
+  for (i = 0u; i < NWM_MAX_WINDOWS; i++) {
+    nwm_window_t *w = &g_wins[i];
+
+    if (w->used != 0u && w->state != 1u) {
+      g_showdesk_mask[i] = 1u;
+      nwm_window_command(w->id, 1u);
+      any = 1;
+    }
+  }
+  g_showdesk_on = any;
+}
+
+/* Kept as its own predicate so the self-test can pin the Alt+F4 chord down
+ * without tearing a window down; the dispatch path itself matches the
+ * configurable ND_HOTKEY_CLOSE_WINDOW binding (Alt+F4 by default). */
 static int is_alt_f4(const nd_event_t *ev) {
   return ev->type == ND_EV_KEY && ev->key == ND_KEY_F4 &&
          (ev->mods & ND_MOD_ALT) != 0u;
@@ -3436,46 +3483,60 @@ static void route(const nd_event_t *ev) {
      * card is the shell's, so it gets first refusal - and only while one is
      * open, so the browser's address-edit cancel and nsh's completion menu
      * still see Esc normally. */
-    if (ev->key == ND_KEY_ESC &&
+    if (!nd_hotkey_capture() && ev->key == ND_KEY_ESC &&
         (ev->mods & (ND_MOD_CTRL | ND_MOD_ALT)) == 0u && nd_demo_escape()) {
       break;
     }
-    /* KDE Plasma style global launcher (KRunner): Alt+Space opens the start
-     * menu with its search box focused and toggles it closed on a second
-     * press. Handled before nd_demo_wants_keys() so it works even while a
-     * client text field holds the keyboard; Ctrl+Space (IME) and Alt+F4 are
-     * deliberately excluded by nd_is_launcher_shortcut(). */
-    if (modal < 0 && nd_is_launcher_shortcut(ev) &&
-        nd_demo_launcher_toggle()) {
-      break;
-    }
-    /* Alt+Tab (Alt+Shift+Tab backwards) walks the window stack. It is the
-     * WM's own switch, so it is taken before any window or card sees it.
-     * Two things keep their keys: a modal sheet, because it is the only
-     * window the pointer can reach either, and a shell text field, where the
-     * letters belong to the box. An open card is dismissed first, the same way
-     * a press outside it would. */
-    if (ev->key == ND_KEY_TAB && (ev->mods & ND_MOD_ALT) != 0u &&
-        modal < 0 && !nd_demo_wants_keys()) {
-      nd_shell_menu_close();
-      alt_tab((ev->mods & ND_MOD_SHIFT) != 0u);
-      break;
-    }
-    /* Alt+F4 closes whatever holds the keyboard: a modal sheet while one is
-     * up, otherwise the focused window, through the same command the title-bar
-     * close box sends, so the owner still gets its NWM_EV_CLOSE first and can
-     * refuse by not tearing the frame down. The shell's card and its search
-     * box keep the keys for themselves, exactly the rule Alt+Tab follows:
-     * Alt+F4 typed into the search box must not kill the window behind it. */
-    if (is_alt_f4(ev) && !nd_demo_wants_keys()) {
-      int tgt = (modal >= 0) ? modal : g_focus;
+    /* Configurable global shortcuts. The table (graphics/nd_hotkey.c) owns
+     * every chord the WM used to hard-code: launcher, window close/walk,
+     * show desktop, the shortcut preview card and the input-method switch.
+     * Capture mode turns matching off entirely so the settings page can
+     * record Alt+F4 or Alt+Tab without the WM consuming them first. */
+    if (!nd_hotkey_capture()) {
+      int act = nd_hotkey_match(ev);
 
-      if (tgt >= 0 && g_wins[tgt].used != 0u) {
-        UINT32 id = g_wins[tgt].id;
+      if (act == ND_HOTKEY_LAUNCHER) {
+        if (modal < 0 && nd_demo_launcher_toggle()) {
+          break;
+        }
+      } else if (act == ND_HOTKEY_WINDOW_NEXT ||
+                 act == ND_HOTKEY_WINDOW_PREV) {
+        if (modal < 0 && !nd_demo_wants_keys()) {
+          nd_shell_menu_close();
+          alt_tab(act == ND_HOTKEY_WINDOW_PREV);
+          break;
+        }
+      } else if (act == ND_HOTKEY_CLOSE_WINDOW) {
+        if (!nd_demo_wants_keys()) {
+          int tgt = (modal >= 0) ? modal : g_focus;
 
-        nd_shell_menu_close();
-        nwm_window_command(id, 3u);
-        break;
+          if (tgt >= 0 && g_wins[tgt].used != 0u) {
+            UINT32 id = g_wins[tgt].id;
+
+            nd_shell_menu_close();
+            nwm_window_command(id, 3u);
+            break;
+          }
+        }
+      } else if (act == ND_HOTKEY_SHOW_DESKTOP) {
+        if (modal < 0 && !nd_demo_wants_keys()) {
+          nd_shell_menu_close();
+          show_desktop_toggle();
+          break;
+        }
+      } else if (act == ND_HOTKEY_PREVIEW) {
+        if (modal < 0 && nd_demo_hotkey_toggle()) {
+          break;
+        }
+      } else if (act == ND_HOTKEY_IME_TOGGLE) {
+        int ti = (modal >= 0) ? modal : g_focus;
+
+        if (ti >= 0 && g_wins[ti].used != 0u && g_wins[ti].state != 1u) {
+          g_ime_client = (g_ime_client == 0) ? 1 : 0;
+          nd_ime_set_en(!g_ime_client);
+          damage(g_wins[ti].rect);
+          break;
+        }
       }
     }
     /* The keyboard follows the modal sheet while one is up, so the window
@@ -3484,11 +3545,11 @@ static void route(const nd_event_t *ev) {
     if (idx >= 0 && g_wins[idx].used && g_wins[idx].state != 1u) {
       nwm_window_t *w = &g_wins[idx];
 
-      /* Ctrl+Space switches client input between English and pinyin. */
-      if (ev->key == ' ' && (ev->mods & ND_MOD_CTRL) != 0u) {
-        g_ime_client = (g_ime_client == 0) ? 1 : 0;
-        nd_ime_set_en(!g_ime_client);
-        damage(w->rect);
+      /* Recording a shortcut: deliver the raw chord to the focused window
+       * (the settings page) with no IME composition and no global matching,
+       * so Alt+F4 / Alt+Tab / Ctrl+Space reach the capture box intact. */
+      if (nd_hotkey_capture()) {
+        deliver_key(w, ev);
         break;
       }
       /* A Ctrl/Alt chord belongs to the application: never let it start a

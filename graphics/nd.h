@@ -621,6 +621,11 @@ int nd_demo_escape(void);
  * toggle (0 before the desktop is ready). */
 int nd_demo_launcher_toggle(void);
 
+/* Global shortcut preview card (Ctrl+Alt+K by default): opens the card that
+ * lists every action and its live key chord, or closes it when already up.
+ * Returns 1 when the shell handled the toggle. */
+int nd_demo_hotkey_toggle(void);
+
 /* Take the shell's pending damage rectangle, 1 when there is one. */
 int nd_demo_take_damage(nd_rect_t *out);
 /* Append the shell's damage to `out` instead of collapsing it into one box.

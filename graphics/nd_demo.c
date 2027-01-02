@@ -19,6 +19,7 @@
 #include "nvgui.h"
 #include "nd_theme.h"
 #include "nd_dock.h"
+#include "nd_hotkey.h"
 #include "nd_wallpaper.h"
 #include "nd_input.h"
 #include "nd_ime.h"
@@ -610,6 +611,10 @@ static ng_widget_t *g_win_demo;
 static ng_widget_t *g_win_widgets;
 static ng_widget_t *g_start_menu;
 static ng_widget_t *g_quick;
+static ng_widget_t *g_hotkey_card;
+static int          g_hotkey_open;
+static UINT32       g_hotkey_seen;
+static char         g_hotkey_chords[ND_HOTKEY_ACTION_COUNT][40];
 static ng_widget_t *g_menu;
 static UINT32       g_menu_win;       /* window the title-bar menu acts on */
 static ng_widget_t *g_menu_shell_win; /* shell demo window, not a WM one */
@@ -1186,6 +1191,8 @@ static void dock_autohide_tick(void) {
   target = dg.h;
   if ((g_start_menu != 0 && (g_start_menu->flags & NG_WF_VISIBLE) != 0u) ||
       (g_quick != 0 && (g_quick->flags & NG_WF_VISIBLE) != 0u) ||
+      (g_hotkey_card != 0 &&
+       (g_hotkey_card->flags & NG_WF_VISIBLE) != 0u) ||
       /* The cursor is clamped to h - cursor_height, so an 8 px band at the
        * very bottom is unreachable; use a finger-friendly edge zone. */
       py >= s->h - ng_ui_px(40) ||
@@ -1223,7 +1230,8 @@ void nd_demo_idle(void) {
    * from the settings panel or the quick-settings card. Either way the
    * static widget tree is rebuilt once, not repainted colour by colour. */
   (void)nd_theme_resolve();
-  if (nd_theme_version() != g_theme_seen || nd_dock_version() != g_dock_seen) {
+  if (nd_theme_version() != g_theme_seen || nd_dock_version() != g_dock_seen ||
+      nd_hotkey_version() != g_hotkey_seen) {
     nd_demo_theme_sync();
   }
   dock_autohide_tick();
@@ -1246,12 +1254,72 @@ void nd_demo_idle(void) {
   (void)ng_tick();
 }
 
+static const char *hotkey_action_label(int action) {
+  switch (action) {
+    case ND_HOTKEY_LAUNCHER:
+      return ND_L("打开启动器", "Open launcher");
+    case ND_HOTKEY_CLOSE_WINDOW:
+      return ND_L("关闭当前窗口", "Close window");
+    case ND_HOTKEY_WINDOW_NEXT:
+      return ND_L("切换下一个窗口", "Next window");
+    case ND_HOTKEY_WINDOW_PREV:
+      return ND_L("切换上一个窗口", "Previous window");
+    case ND_HOTKEY_SHOW_DESKTOP:
+      return ND_L("显示桌面", "Show desktop");
+    case ND_HOTKEY_PREVIEW:
+      return ND_L("快捷键预览", "Shortcut preview");
+    case ND_HOTKEY_IME_TOGGLE:
+      return ND_L("切换输入法", "Switch input method");
+    default:
+      return "";
+  }
+}
+
+static void hotkey_chord_text(int action, char *out, UINT32 cap) {
+  const nd_hotkey_binding_t *b = nd_hotkey_binding(action);
+  UINT32 n;
+  UINT32 i = 0u;
+
+  if (cap == 0u) {
+    return;
+  }
+  if (b != 0 && b->enabled != 0u) {
+    n = nd_hotkey_format(action, out, cap);
+    if (n > 0u) {
+      return;
+    }
+  }
+  out[0] = '\0';
+  {
+    const char *s = ND_L("未绑定", "Unbound");
+
+    while (s[i] != '\0' && i + 1u < cap) {
+      out[i] = s[i];
+      i++;
+    }
+    out[i] = '\0';
+  }
+}
+
+static void on_hotkey_close(ng_ctx_t *ctx, ng_widget_t *w) {
+  (void)ctx;
+  (void)w;
+  g_hotkey_open = 0;
+  if (g_hotkey_card != 0) {
+    ng_show(g_hotkey_card, 0);
+  }
+}
+
 static void overlays_close(void) {
   if (g_start_menu != 0) {
     ng_show(g_start_menu, 0);
   }
   if (g_quick != 0) {
     ng_show(g_quick, 0);
+  }
+  g_hotkey_open = 0;
+  if (g_hotkey_card != 0) {
+    ng_show(g_hotkey_card, 0);
   }
 }
 
@@ -1260,6 +1328,10 @@ static void on_start(ng_ctx_t *ctx, ng_widget_t *w) {
   (void)w;
   if (g_quick != 0) {
     ng_show(g_quick, 0);
+  }
+  g_hotkey_open = 0;
+  if (g_hotkey_card != 0) {
+    ng_show(g_hotkey_card, 0);
   }
   if (g_start_menu != 0) {
     ng_show(g_start_menu, (g_start_menu->flags & NG_WF_VISIBLE) == 0u);
@@ -1271,6 +1343,10 @@ static void on_quick(ng_ctx_t *ctx, ng_widget_t *w) {
   (void)w;
   if (g_start_menu != 0) {
     ng_show(g_start_menu, 0);
+  }
+  g_hotkey_open = 0;
+  if (g_hotkey_card != 0) {
+    ng_show(g_hotkey_card, 0);
   }
   if (g_quick != 0) {
     ng_show(g_quick, (g_quick->flags & NG_WF_VISIBLE) == 0u);
@@ -2424,6 +2500,61 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
     }
   }
 
+  /* Global shortcut preview card (Ctrl+Alt+K by default). Built hidden with
+   * the rest of the overlays and rebuilt whenever nd_hotkey_version()
+   * moves, so rebinding in Settings shows the new chord immediately. */
+  {
+    INT32 hkw = 470;
+    INT32 hkh = 356;
+    INT32 hx = (screen->w - hkw) / 2;
+    INT32 hy = (screen->h - hkh) / 2;
+    INT32 i;
+
+    if (hx < 8) hx = 8;
+    if (hy < 8) hy = 8;
+    g_hotkey_card = ng_panel(ng_create(ctx->root, NG_PANEL, hx, hy, hkw, hkh),
+                             ctx->theme.win_bg);
+    ng_panel_frame(g_hotkey_card, 1);
+    ng_set_overlay(g_hotkey_card, 1);
+    ng_label(ng_create(g_hotkey_card, NG_LABEL, 20, 14, 260, 22),
+             ND_L("全局快捷键", "Keyboard shortcuts"), ctx->theme.text,
+             NG_TEXT_SCALE);
+    {
+      ng_widget_t *hint = ng_label(
+          ng_create(g_hotkey_card, NG_LABEL, 250, 17, hkw - 270, 18),
+          ND_L("Settings → 快捷键", "Settings → Shortcuts"),
+          ctx->theme.text_dim, 1);
+
+      hint->u.label.align = 2;
+    }
+    for (i = 0; i < ND_HOTKEY_ACTION_COUNT; i++) {
+      INT32 y = 50 + i * 34;
+      const nd_hotkey_binding_t *hb = nd_hotkey_binding(i);
+      ng_widget_t *chord;
+
+      if (i > 0) {
+        ng_panel(ng_create(g_hotkey_card, NG_PANEL, 20, y - 7, hkw - 40, 1),
+                 ctx->theme.win_border);
+      }
+      ng_label(ng_create(g_hotkey_card, NG_LABEL, 20, y, 190, 20),
+               hotkey_action_label(i), ctx->theme.text, 1);
+      hotkey_chord_text(i, g_hotkey_chords[i], sizeof(g_hotkey_chords[i]));
+      chord = ng_label(ng_create(g_hotkey_card, NG_LABEL, 210, y, hkw - 230,
+                                 20),
+                       g_hotkey_chords[i],
+                       (hb != 0 && hb->enabled != 0u) ? ctx->theme.accent
+                                                      : ctx->theme.text_dim,
+                       1);
+      chord->u.label.align = 2;
+    }
+    ng_label(ng_create(g_hotkey_card, NG_LABEL, 20, 300, 300, 18),
+             ND_L("可在 设置 → 快捷键 中自定义与检测冲突",
+                  "Rebind and check conflicts in Settings → Shortcuts"),
+             ctx->theme.text_dim, 1);
+    ng_button(ng_create(g_hotkey_card, NG_BUTTON, hkw - 104, 318, 84, 24),
+              ND_L("关闭 (Esc)", "Close (Esc)"), on_hotkey_close);
+  }
+
   g_menu = ng_menu(ctx->root, on_menu_context, on_menu_select);
   ng_layout();
   clock_refresh();
@@ -2433,6 +2564,7 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
   ng_show(g_win_widgets, 0);
   ng_show(g_start_menu, 0);
   ng_show(g_quick, 0);
+  ng_show(g_hotkey_card, 0);
 }
 
 /* ---- dock, and the two transitions ------------------------------------ */
@@ -2488,6 +2620,10 @@ void nd_shell_close_overlays(void) {
   }
   if (g_quick != 0) {
     ng_show(g_quick, 0);
+  }
+  g_hotkey_open = 0;
+  if (g_hotkey_card != 0) {
+    ng_show(g_hotkey_card, 0);
   }
   /* The shutdown owns the screen from here: a context menu left open
    * would be composited above the fade, and a hovered or pressed tray
@@ -2641,6 +2777,7 @@ void nd_demo_init(void) {
 
   novus_timeline("demo init start");
   g_demo_ready = 0;
+  g_hotkey_open = 0;
   if (screen == 0) {
     return;
   }
@@ -2672,6 +2809,7 @@ void nd_demo_init(void) {
   g_theme_seen = nd_theme_version();
   g_lang_seen = nd_lang_version();
   g_dock_seen = nd_dock_version();
+  g_hotkey_seen = nd_hotkey_version();
   g_autohide_y = 0;
 
   /* The boot animation's last authored step: the rail reaches 100% and the
@@ -2769,6 +2907,7 @@ void nd_demo_theme_sync(void) {
   nd_surface_t *canvas = nd_canvas();
   ng_ctx_t     *ctx;
   int           reopen_quick = g_reopen_quick;
+  int           reopen_hotkey = g_hotkey_open;
 
   if (!g_demo_ready || canvas == 0) {
     return;
@@ -2778,6 +2917,7 @@ void nd_demo_theme_sync(void) {
   g_win_widgets = 0;
   g_start_menu = 0;
   g_quick = 0;
+  g_hotkey_card = 0;
   g_clock_label = 0;
   g_date_label = 0;
   g_status_label = 0;
@@ -2802,6 +2942,11 @@ void nd_demo_theme_sync(void) {
     ng_show(g_quick, 1);
     ng_raise(g_quick);
   }
+  if (reopen_hotkey && g_hotkey_card != 0) {
+    g_hotkey_open = 1;
+    ng_show(g_hotkey_card, 1);
+    ng_raise(g_hotkey_card);
+  }
   ng_render_all();
   /* ng_init() cleared the damage list, and ng_render_all() only drew into
    * the compositor buffer. Without this the new theme (and every dock
@@ -2811,6 +2956,7 @@ void nd_demo_theme_sync(void) {
   g_theme_seen = nd_theme_version();
   g_lang_seen = nd_lang_version();
   g_dock_seen = nd_dock_version();
+  g_hotkey_seen = nd_hotkey_version();
   g_autohide_y = 0;
   kputs("[ND] theme applied: ");
   kputs(nd_theme_is_dark() ? "dark\n" : "light\n");
@@ -2865,6 +3011,12 @@ void nd_demo_dispatch(const nd_event_t *ev) {
         !nd_rect_contains(g_quick->abs, ev->x, ev->y)) {
       ng_show(g_quick, 0);
     }
+    if (g_hotkey_card != 0 &&
+        (g_hotkey_card->flags & NG_WF_VISIBLE) != 0u &&
+        !nd_rect_contains(g_hotkey_card->abs, ev->x, ev->y)) {
+      g_hotkey_open = 0;
+      ng_show(g_hotkey_card, 0);
+    }
   }
   if (g_demo_ready) {
     ng_dispatch(ev);
@@ -2904,6 +3056,10 @@ int nd_demo_escape(void) {
   if (g_quick != 0 && (g_quick->flags & NG_WF_VISIBLE) != 0u) {
     open = 1;
   }
+  if (g_hotkey_card != 0 &&
+      (g_hotkey_card->flags & NG_WF_VISIBLE) != 0u) {
+    open = 1;
+  }
   /* A context menu is a card too: the desktop and a window caption both open
    * one, it is dismissed by a click anywhere else, and Esc is the key every
    * other desktop uses to leave it. Without this the only way out of a menu
@@ -2937,6 +3093,10 @@ int nd_demo_launcher_toggle(void) {
   if (g_quick != 0 && (g_quick->flags & NG_WF_VISIBLE) != 0u) {
     ng_show(g_quick, 0);
   }
+  g_hotkey_open = 0;
+  if (g_hotkey_card != 0) {
+    ng_show(g_hotkey_card, 0);
+  }
   was_open = (g_start_menu->flags & NG_WF_VISIBLE) != 0u;
   if (was_open != 0) {
     overlays_close();
@@ -2951,6 +3111,39 @@ int nd_demo_launcher_toggle(void) {
     kputs("[ND] launcher opened by shortcut\n");
   }
   ng_damage_widget(g_start_menu);
+  return 1;
+}
+
+/* Ctrl+Alt+K (configurable): toggle the shortcut preview card. It lists
+ * every action with its live binding from the hotkey framework, so the
+ * card reflects a rebind made in Settings as soon as the shell rebuilds on
+ * nd_hotkey_version(). Opening it dismisses the other cards, the same way
+ * the launcher does. */
+int nd_demo_hotkey_toggle(void) {
+  int was_open;
+
+  if (!g_demo_ready || g_hotkey_card == 0) {
+    return 0;
+  }
+  was_open = (g_hotkey_card->flags & NG_WF_VISIBLE) != 0u;
+  if (was_open != 0) {
+    g_hotkey_open = 0;
+    ng_show(g_hotkey_card, 0);
+    ng_damage_widget(g_hotkey_card);
+    return 1;
+  }
+  nd_shell_menu_close();
+  if (g_start_menu != 0) {
+    ng_show(g_start_menu, 0);
+  }
+  if (g_quick != 0) {
+    ng_show(g_quick, 0);
+  }
+  g_hotkey_open = 1;
+  ng_show(g_hotkey_card, 1);
+  ng_raise(g_hotkey_card);
+  ng_damage_widget(g_hotkey_card);
+  kputs("[ND] hotkey preview opened\n");
   return 1;
 }
 
