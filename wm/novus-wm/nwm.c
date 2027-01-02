@@ -34,6 +34,7 @@
 #include "novus/usb.h"
 #include "nwm_proto.h"
 #include "power.h"
+#include "mountcfg.h"
 #if CONFIG_NOVUS_DWM
 #include <stddef.h>
 #include "vidmem.h"
@@ -3891,6 +3892,7 @@ void nwm_tick(void) {
   if (++g_housekeeping_ticks >= NWM_HOUSEKEEPING_EVERY) {
     g_housekeeping_ticks = 0u;
     usb_housekeeping();
+    mountcfg_poll();
   }
   if (g_sh_req || g_sh_phase != 0u) {
     nd_event_t drop;

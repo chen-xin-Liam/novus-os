@@ -646,6 +646,11 @@ int nd_demo_take_damage_region(nd_damage_t *out);
  * on top of this). */
 void nd_demo_paint(nd_rect_t clip);
 
+/* Repaint shell overlays that must sit above client windows (the media
+ * hotplug mount/unplug toast). The WM calls this after ng_render_overlay()
+ * in its compositor; the bare display path calls it from nd_demo_paint(). */
+void nd_demo_paint_overlay(nd_rect_t clip);
+
 /* Replace the desktop's bottom-left status line. Used for a one-off pointer
  * verdict that has to survive the splash going away. */
 void nd_demo_status(const char *s);

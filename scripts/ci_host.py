@@ -371,6 +371,11 @@ OPTIONAL_SHELL = (
     "exfat-upcase-selftest.sh", "fat-chain-selftest.sh",
     "fat-capacity-selftest.sh", "fat-debug-write-selftest.sh",
     "sched-selftest.sh", "proc-selftest.sh", "time-selftest.sh", "iso9660-selftest.sh", "mountcfg-cycle-selftest.sh",
+    # A USB stick plugged in after boot must mount itself, honour the
+    # medium's write-protect bit, warn on unsafe removal and stop accepting
+    # writes the moment it is pulled. Exercises the real mountcfg poll loop
+    # and media_event queue against a fake block layer.
+    "usb-automount-selftest.sh",
     # ISO 9660 was the last back end without a statfs hook, so `df` on a
     # mounted disc - and on the live image itself - answered "unknown". The
     # size comes from the descriptor the mount used (Joliet, when present),

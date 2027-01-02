@@ -286,6 +286,8 @@ static usb_t *slot_owner(usb_t *u) {
 typedef struct {
   usb_t   *u;
   UINT8    lun;
+  UINT8    active;
+  UINT8    removed;
   blkdev_t dev;
   char     name[8];
 } usb_disk_t;
@@ -2679,12 +2681,65 @@ static int bot_retry(usb_t *u, const UINT8 *cb, UINT8 cb_len, int data_in,
   return -1;
 }
 
+/* Mark every LUN of a device as having lost its medium. The block layer
+ * rejects further I/O immediately, and the mount service forces the volume
+ * read-only and then detaches it. The registration itself stays until the
+ * mount service confirms no volume references it, so a pulled stick can
+ * never be confused with the next device that reuses the same usb_t slot. */
+static void usb_disk_mark_gone(usb_t *u) {
+  UINT32 i;
+
+  if (u == NULL) {
+    return;
+  }
+  for (i = 0; i < USB_MAX_DISKS; i++) {
+    usb_disk_t *d = &g_usb_disks_ctx[i];
+
+    if (d->active != 0u && d->u == u) {
+      d->removed = 1u;
+      d->dev.flags |= BLKDEV_FLAG_MEDIA_GONE;
+    }
+  }
+}
+
+/* Recycle disk slots whose block device has been unregistered by the mount
+ * layer. Called from attach and from usb_housekeeping so repeated plug
+ * cycles do not exhaust the 16 static slots. */
+static void usb_disk_reap(void) {
+  UINT32 i;
+
+  for (i = 0; i < USB_MAX_DISKS; i++) {
+    usb_disk_t *d = &g_usb_disks_ctx[i];
+
+    if (d->active != 0u && d->removed != 0u &&
+        !blkdev_registered(&d->dev)) {
+      memset(d, 0, sizeof(*d));
+      if (g_usb_disks > 0u) {
+        g_usb_disks--;
+      }
+    }
+  }
+}
+
+static usb_disk_t *usb_disk_alloc(void) {
+  UINT32 i;
+
+  usb_disk_reap();
+  for (i = 0; i < USB_MAX_DISKS; i++) {
+    if (g_usb_disks_ctx[i].active == 0u) {
+      return &g_usb_disks_ctx[i];
+    }
+  }
+  return NULL;
+}
+
 static int usb_read(void *ctx, UINT64 sector, UINTN count, void *buf) {
   usb_disk_t *d = (usb_disk_t *)ctx;
   usb_t *u = d->u;
   UINT8 *out = (UINT8 *)buf;
 
   if (u == NULL || u->slot == 0u || u->msc_dead != 0u ||
+      d->removed != 0u || (d->dev.flags & BLKDEV_FLAG_MEDIA_GONE) != 0u ||
       sector + count > u->sectors) {
     return -1;
   }
@@ -2735,6 +2790,7 @@ static int usb_write(void *ctx, UINT64 sector, UINTN count, const void *buf) {
   const UINT8 *in = (const UINT8 *)buf;
 
   if (u == NULL || u->slot == 0u || u->msc_dead != 0u ||
+      d->removed != 0u || (d->dev.flags & BLKDEV_FLAG_MEDIA_GONE) != 0u ||
       sector + count > u->sectors) {
     return -1;
   }
@@ -2791,7 +2847,8 @@ static int usb_flush(void *ctx) {
   usb_t *u = d->u;
   UINT8 cb[16];
 
-  if (u == NULL || u->slot == 0u) {
+  if (u == NULL || u->slot == 0u || d->removed != 0u ||
+      (d->dev.flags & BLKDEV_FLAG_MEDIA_GONE) != 0u) {
     return -1;
   }
   memset(cb, 0, sizeof(cb));
@@ -2805,7 +2862,8 @@ static int usb_powerdown(void *ctx) {
   usb_t *u = d->u;
   UINT8 cb[16];
 
-  if (u == NULL || u->slot == 0u) {
+  if (u == NULL || u->slot == 0u || d->removed != 0u ||
+      (d->dev.flags & BLKDEV_FLAG_MEDIA_GONE) != 0u) {
     return -1;
   }
   /* START STOP UNIT (0x1B) with START=0 and LOEJ=0: a rotating device
@@ -2850,6 +2908,29 @@ static int read_capacity(usb_t *u) {
   }
   u->sectors = (last + 1u) * (bs / 512u);
   u->dev.block_size = bs;
+  return 0;
+}
+
+/* Ask SCSI MODE SENSE(6) for the device-specific parameter header write
+ * protect bit (byte 2, bit 7). Many USB flash bridges and every SD card with
+ * the physical lock switch report it. A target that does not implement MODE
+ * SENSE is treated as writable rather than failing the whole disk attach;
+ * one failed query is recovered with a BOT reset so the next command is not
+ * left looking at a stalled endpoint. */
+static int usb_media_readonly(usb_t *u) {
+  UINT8 cb[6];
+
+  if (u == NULL || u->hc == NULL || u->hc->data == NULL) {
+    return 0;
+  }
+  memset(cb, 0, sizeof(cb));
+  cb[0] = 0x1a; /* MODE SENSE(6) */
+  cb[2] = 0x3f; /* all pages */
+  cb[4] = 4u;   /* mode parameter header */
+  if (bot_command(u, cb, 6u, 1, 4u, u->hc->data) == 0) {
+    return (u->hc->data[2] & 0x80u) != 0u;
+  }
+  bot_reset_recovery(u);
   return 0;
 }
 
@@ -3963,6 +4044,7 @@ void usb_hid_poll(void) {
 void usb_housekeeping(void) {
   UINT64 now = sched_ticks();
 
+  usb_disk_reap();
   if (now >= (UINT64)(USB_HK_MIN_MS / USB_HK_TICK_MS) &&
       now - g_hk_last < (UINT64)(USB_HK_MIN_MS / USB_HK_TICK_MS)) {
     return;
@@ -3998,6 +4080,10 @@ void usb_housekeeping(void) {
  * everything the controller owns goes away so a replug starts on a clean
  * slot instead of burning one of the 16 entries for every plug cycle. */
 static void xhci_dev_release(usb_t *u) {
+  /* Any storage LUN on this device loses its medium now. The block device
+   * stays registered until the mount service has detached its volume, so
+   * the disk slot is not reused under a stale mount. */
+  usb_disk_mark_gone(u);
   if (u->owner == NULL && u->hc != NULL && u->slot != 0u) {
     /* Nothing will ever come back to collect a completion parked for this
      * slot, and the slot number is handed to the next device that enumerates.
@@ -4911,28 +4997,35 @@ static int xhci_attach_port(xhci_t *hc, UINT32 port, UINT32 speed) {
 
           for (lun = 0; lun <= max_lun; lun++) {
             usb_disk_t *d;
+            UINT32      dslot;
+            int         readonly;
 
-            if (g_usb_disks >= USB_MAX_DISKS) {
-              break;
-            }
             u->lun = (UINT8)lun;
             if (read_capacity(u) != 0) {
               continue;
             }
-            d = &g_usb_disks_ctx[g_usb_disks];
+            d = usb_disk_alloc();
+            if (d == NULL) {
+              kputs("[USB] no free disk slot\n");
+              break;
+            }
+            dslot = (UINT32)(d - &g_usb_disks_ctx[0]);
             memset(d, 0, sizeof(*d));
             d->u = u;
             d->lun = (UINT8)lun;
+            d->active = 1u;
 
             d->name[0] = 'u'; d->name[1] = 's'; d->name[2] = 'b';
-            d->name[3] = (char)('0' + (g_usb_disks / 10));
-            d->name[4] = (char)('0' + (g_usb_disks % 10));
+            d->name[3] = (char)('0' + (dslot / 10u));
+            d->name[4] = (char)('0' + (dslot % 10u));
             d->name[5] = '\0';
 
+            readonly = usb_media_readonly(u);
             d->dev.name = d->name;
             d->dev.sector_count = u->sectors;
             d->dev.block_size = (u->dev.block_size == 0u) ? 512u : u->dev.block_size;
-            d->dev.flags = BLKDEV_FLAG_REMOVABLE;
+            d->dev.flags = BLKDEV_FLAG_REMOVABLE | BLKDEV_FLAG_USB |
+                           (readonly != 0 ? BLKDEV_FLAG_READONLY : 0u);
             /* The medium the system was booted from must never be a target.
              * The boot stage publishes the USB port it came from; the port
              * number in the device path and the xHCI root hub port can differ
@@ -4967,7 +5060,9 @@ static int xhci_attach_port(xhci_t *hc, UINT32 port, UINT32 speed) {
               kputs(d->name);
               kputs(" capacity ");
               kputs_hex(u->sectors);
-              kputs(" sectors\n");
+              kputs(readonly != 0 ? " sectors ro\n" : " sectors rw\n");
+            } else {
+              memset(d, 0, sizeof(*d));
             }
           }
         }
@@ -5261,6 +5356,28 @@ static void hub_child_step(void) {
                     NULL, 0u);
     }
     if ((st & HUB_ST_CONNECTION) == 0u) {
+      UINT32 route = hub->route | (idx << (4u * (hub->level - 1u)));
+      UINT32 sub_mask = (hub->level < 8u)
+                            ? ((1u << (4u * hub->level)) - 1u)
+                            : 0xFFFFFFFFu;
+      UINT32 d;
+
+      for (d = 0u; d < g_ndev; d++) {
+        /* Release the device on this port and anything behind it: a stick
+         * hanging off a downstream hub has extra route nibbles, and it must
+         * still see its medium disappear the moment the top hub port drops. */
+        if (g_dev[d].gone == 0u && g_dev[d].slot != 0u &&
+            g_dev[d].hc == hub->hc &&
+            (g_dev[d].route == route ||
+             (g_dev[d].level > hub->level &&
+              (g_dev[d].route & sub_mask) == route))) {
+          xhci_dev_release(&g_dev[d]);
+          g_dev[d].gone = 1u;
+          kputs("[USB] hotplug: hub port ");
+          kputs_hex(idx);
+          kputs(" disconnected\n");
+        }
+      }
       return;
     }
     if (route_in_use(hub->hc, hub->route |
@@ -5359,6 +5476,7 @@ int usb_init(void) {
   g_bn_scan = (n > 0) ? (UINT32)n : 0u;
   g_ndev = 0;
   g_usb_disks = 0;
+  memset(g_usb_disks_ctx, 0, sizeof(g_usb_disks_ctx));
   g_bn_xhci = 0u;
   g_bn_ports = 0u;
   g_bn_ccs = 0u;

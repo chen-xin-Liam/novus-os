@@ -19,6 +19,7 @@
 #include "nd_input.h"
 #include "serial.h"
 #include "novus/usb.h"
+#include "mountcfg.h"
 #include "con.h"
 
 #define CON_MAX_ROWS 300u
@@ -518,6 +519,7 @@ UINT32 con_in_read(UINT8 *buf, UINT32 len) {
      * gated on the scheduler tick inside usb_housekeeping(), so polling here
      * costs one clock read per key the shell asks for, not an enumeration. */
     usb_housekeeping();
+    mountcfg_poll();
     nd_input_poll();
     while (nd_input_pop(&ev)) {
       con_feed_event(&ev);

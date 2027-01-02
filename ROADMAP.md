@@ -451,6 +451,7 @@ tpd 后台启停/状态；回环 TCP 宿主机回归 35/35、make all 与 check_
 <<<<<<< integration
 <<<<<<< integration
 <<<<<<< integration
+<<<<<<< integration
 =======
 | v2.2 | 2027-01-02 | 第 703 批：系统自托管服务管理——kernel/service_mgr.c/.h 管理 ftpd/smbd/novusd 启停/重启/开机自启/状态查询，持久化 services.cfg，新增 SYS_SVCMGR=90、nsh svcmgr/service 与图形服务管理器操作；service-mgr-selftest 82 checks 0 failures，make all exit=0，check_svc_abi 17/17，ci_host 199 PASS/0 FAIL；本机无 QEMU 未做实机截图。 |
 >>>>>>> pr-136
@@ -466,3 +467,6 @@ tpd 后台启停/状态；回环 TCP 宿主机回归 35/35、make all 与 check_
 =======
 | v2.6 | 2027-01-02 | 第 707 批：通知中心——新增 nd_notify 核心（10 应用、32 条历史、4 弹窗、5s 过期、允许/静默/拒绝三档权限）、notify.cfg 20B 持久化（缺失/损坏回退全允许、Live 不落盘）、sysinfo 0x032D/0x032E 协议与 Rust sinfo 客户端、桌面铃铛未读角标/toast/通知中心 overlay（分页、已读、清空、右键菜单）与设置应用「通知」页；notify-selftest 192 checks、display-selftest PASS、make all exit=0、check_svc_abi 17/17、ci_host 200 PASS/0 FAIL；本机无 QEMU 未做实机 UI 截图。 |
 >>>>>>> pr-140
+=======
+| v2.7 | 2027-01-02 | 第 708 批：U 盘热插拔自动挂载——`kernel/media_event` 事件队列、块层 `USB/MEDIA_GONE` 防护与分区递归释放、`mountcfg_poll` 自动探测 MBR/GPT 分区挂载、xHCI/EHCI SCSI `MODE SENSE(6)` 写保护识别、桌面中英双语挂载/卸载/异常拔出 toast；`make all -j4` exit=0，全量宿主机回归 200 PASS/0 FAIL（新增 `usb-automount-selftest.sh` 70 checks、`blkdev-selftest.sh` 57 checks），`check_svc_abi` 17/17；本机无 QEMU/实体 U 盘未做实机验证。 |
+>>>>>>> pr-141

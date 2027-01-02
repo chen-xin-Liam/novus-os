@@ -254,6 +254,7 @@ kernel/sysapps.c \
        kernel/install.c \
        kernel/lang.c \
        kernel/mountcfg.c \
+       kernel/media_event.c \
        kernel/sysinfo.c \
        kernel/service_mgr.c \
        kernel/devtab.c \

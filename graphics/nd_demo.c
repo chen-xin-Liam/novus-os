@@ -27,6 +27,7 @@
 #include "apps.h"
 #include "session.h"
 #include "nd_lang.h"
+#include "media_event.h"
 #include "fbcon.h"
 #include "sched.h"
 #include "serial.h"
@@ -1767,6 +1768,239 @@ static void dock_autohide_tick(void) {
   nd_dock_shift(g_autohide_y);
 }
 
+/* ---- media hotplug toast ---------------------------------------------- */
+
+static char   g_media_title[64];
+static char   g_media_line1[128];
+static char   g_media_line2[128];
+static UINT32 g_media_tone; /* 0 normal, 1 warning, 2 error */
+static UINT64 g_media_until;
+static int    g_media_toast_visible;
+
+static UINTN media_txt(char *dst, UINTN n, UINTN cap, const char *s) {
+  if (s != NULL) {
+    while (*s != '\0' && n + 1u < cap) {
+      dst[n++] = *s++;
+    }
+  }
+  if (cap > 0u) {
+    dst[n] = '\0';
+  }
+  return n;
+}
+
+static void media_copy(char *dst, UINTN cap, const char *src) {
+  UINTN n = 0;
+
+  if (dst == NULL || cap == 0u) {
+    return;
+  }
+  if (src != NULL) {
+    while (n + 1u < cap && src[n] != '\0') {
+      dst[n] = src[n];
+      n++;
+    }
+  }
+  dst[n] = '\0';
+}
+
+static nd_rect_t media_toast_rect(nd_surface_t *s) {
+  INT32 w = 420;
+
+  if (s == NULL) {
+    return nd_rect(0, 0, 0, 0);
+  }
+  if (s->w < w + 36) {
+    w = s->w - 16;
+  }
+  if (w < 200) {
+    w = 200;
+  }
+  return nd_rect(s->w - w - 18, 18, w, 94);
+}
+
+static void media_toast_damage(void) {
+  nd_surface_t *s = nd_canvas();
+
+  if (s != NULL && g_demo_ready) {
+    ng_damage(media_toast_rect(s));
+  }
+}
+
+static void media_toast_set(const media_event_t *ev) {
+  UINTN n = 0;
+  UINT64 hold = 500u; /* 5 s at 100 Hz */
+
+  g_media_title[0] = '\0';
+  g_media_line1[0] = '\0';
+  g_media_line2[0] = '\0';
+  g_media_tone = 0u;
+  if (ev->kind == MEDIA_EVT_MOUNTED) {
+    if (ev->readonly != 0u) {
+      media_copy(g_media_title, sizeof(g_media_title),
+                 ND_L("存储设备已挂载（只读）", "Storage mounted (read-only)"));
+      g_media_tone = 1u;
+      n = media_txt(g_media_line1, n, sizeof(g_media_line1), ev->path);
+      if (ev->fstype[0] != '\0') {
+        n = media_txt(g_media_line1, n, sizeof(g_media_line1), " · ");
+        n = media_txt(g_media_line1, n, sizeof(g_media_line1), ev->fstype);
+      }
+      media_copy(g_media_line2, sizeof(g_media_line2),
+                 ND_L("介质写保护，已按只读挂载，不会写入数据",
+                      "Medium is write-protected; mounted read-only"));
+    } else {
+      media_copy(g_media_title, sizeof(g_media_title),
+                 ND_L("存储设备已挂载", "Storage mounted"));
+      n = media_txt(g_media_line1, n, sizeof(g_media_line1), ev->path);
+      if (ev->fstype[0] != '\0') {
+        n = media_txt(g_media_line1, n, sizeof(g_media_line1), " · ");
+        n = media_txt(g_media_line1, n, sizeof(g_media_line1), ev->fstype);
+      }
+      media_copy(g_media_line2, sizeof(g_media_line2),
+                 ND_L("可读写 · 每 2 秒自动刷新缓存",
+                      "Read/write · cache flushed every 2 s"));
+    }
+  } else if (ev->kind == MEDIA_EVT_UNMOUNTED) {
+    media_copy(g_media_title, sizeof(g_media_title),
+               ND_L("存储设备已卸载", "Storage unmounted"));
+    media_copy(g_media_line1, sizeof(g_media_line1), ev->path);
+    media_copy(g_media_line2, sizeof(g_media_line2),
+               ND_L("写入已刷新，可以安全拔出设备",
+                    "Writes flushed; safe to unplug"));
+    hold = 350u;
+  } else if (ev->kind == MEDIA_EVT_REMOVED) {
+    if (ev->busy != 0u) {
+      g_media_tone = 2u;
+      media_copy(g_media_title, sizeof(g_media_title),
+                 ND_L("设备已拔出 · 存在未关闭的文件",
+                      "Device removed while files were open"));
+      n = media_txt(g_media_line1, n, sizeof(g_media_line1), ev->path);
+      n = media_txt(g_media_line1, n, sizeof(g_media_line1),
+                    ND_L(" 已转为只读", " switched read-only"));
+      media_copy(g_media_line2, sizeof(g_media_line2),
+                 ND_L("请关闭占用文件的程序，随后将自动卸载",
+                      "Close programs using the volume; it will detach"));
+      hold = 800u;
+    } else {
+      g_media_tone = 1u;
+      media_copy(g_media_title, sizeof(g_media_title),
+                 ND_L("设备已拔出 · 已安全卸载",
+                      "Device removed · detached safely"));
+      n = media_txt(g_media_line1, n, sizeof(g_media_line1), ev->path);
+      if (ev->path[0] != '\0') {
+        n = media_txt(g_media_line1, n, sizeof(g_media_line1), " · ");
+      }
+      n = media_txt(g_media_line1, n, sizeof(g_media_line1),
+                    ND_L("写入已停止", "writes stopped"));
+      media_copy(g_media_line2, sizeof(g_media_line2),
+                 ND_L("卷已卸载，重新插入可再次自动挂载",
+                      "Volume detached; reinsert to mount again"));
+    }
+  } else if (ev->kind == MEDIA_EVT_FAILED) {
+    g_media_tone = 2u;
+    media_copy(g_media_title, sizeof(g_media_title),
+               ND_L("无法自动挂载存储设备", "Could not auto-mount device"));
+    n = media_txt(g_media_line1, n, sizeof(g_media_line1),
+                  ev->dev[0] != '\0' ? ev->dev : ev->path);
+    if (ev->path[0] != '\0' && ev->dev[0] != '\0') {
+      n = media_txt(g_media_line1, n, sizeof(g_media_line1), " · ");
+      n = media_txt(g_media_line1, n, sizeof(g_media_line1), ev->path);
+    }
+    if (ev->reason == MEDIA_REASON_UNRECOGNISED) {
+      media_copy(g_media_line2, sizeof(g_media_line2),
+                 ND_L("未识别的文件系统（支持 FAT/exFAT/NTFS/ext4/NovusFS/ISO）",
+                      "Unrecognised filesystem (FAT/exFAT/NTFS/ext4/NovusFS/ISO)"));
+    } else if (ev->reason == MEDIA_REASON_NO_SLOT) {
+      media_copy(g_media_line2, sizeof(g_media_line2),
+                 ND_L("没有可用的挂载槽位，请先卸载其他卷",
+                      "No free mount slot; unmount another volume"));
+    } else if (ev->reason == MEDIA_REASON_NO_POINT) {
+      media_copy(g_media_line2, sizeof(g_media_line2),
+                 ND_L("没有可用的挂载点（/media/usb0-3 或 cdrom0-1）",
+                      "No free mount point (/media/usb0-3 or cdrom0-1)"));
+    } else {
+      media_copy(g_media_line2, sizeof(g_media_line2),
+                 ND_L("文件系统拒绝挂载，请检查介质后重试",
+                      "Filesystem refused the mount; check the medium"));
+    }
+    hold = 700u;
+  } else {
+    return;
+  }
+  g_media_toast_visible = 1;
+  g_media_until = sched_ticks() + hold;
+  media_toast_damage();
+}
+
+/* Drain the mount events and expire the toast. Called once per desktop tick
+ * on both the WM and bare-display paths. */
+static void media_toast_service(void) {
+  media_event_t ev;
+  int got = 0;
+
+  if (!g_demo_ready) {
+    return;
+  }
+  while (media_event_next(&ev) != 0) {
+    media_toast_set(&ev);
+    got = 1;
+  }
+  if (g_media_toast_visible && sched_ticks() >= g_media_until) {
+    g_media_toast_visible = 0;
+    media_toast_damage();
+  }
+  (void)got;
+}
+
+static void media_toast_draw(nd_surface_t *s, const ng_theme_t *t,
+                             nd_rect_t clip) {
+  nd_rect_t r;
+  UINT32 bar;
+
+  if (!g_media_toast_visible || s == NULL || t == NULL) {
+    return;
+  }
+  r = media_toast_rect(s);
+  if (nd_rect_intersect(r, clip).w <= 0) {
+    return;
+  }
+  bar = (g_media_tone == 2u) ? ND_RGB(0xE6, 0x66, 0x66)
+        : (g_media_tone == 1u) ? ND_RGB(0xF0, 0xB0, 0x40) : t->accent;
+  nd_shadow_fluent(s, r, 3);
+  nd_round_rect(s, r, 10, t->win_bg);
+  nd_round_frame(s, r, 10, 1, t->win_border);
+  nd_round_rim(s, r, 10, 150u, 40u);
+  nd_round_rect(s, nd_rect(r.x + 1, r.y + 10, 4, r.h - 20), 2, bar);
+  nd_text_limit(s, r.x + 16, r.y + 11, g_media_title,
+                (UINT32)(r.w - 30), t->text, 1u);
+  nd_text_limit(s, r.x + 16, r.y + 37, g_media_line1,
+                (UINT32)(r.w - 30), t->text, 1u);
+  nd_text_limit(s, r.x + 16, r.y + 57, g_media_line2,
+                (UINT32)(r.w - 30), t->text_dim, 1u);
+}
+
+void nd_demo_paint_overlay(nd_rect_t clip) {
+  ng_ctx_t *ctx;
+  nd_surface_t *s;
+  nd_rect_t c;
+
+  if (!g_demo_ready) {
+    return;
+  }
+  ctx = ng_ctx_get();
+  if (ctx == NULL || ctx->surf == NULL) {
+    return;
+  }
+  s = ctx->surf;
+  c = nd_rect_intersect(clip, nd_rect(0, 0, s->w, s->h));
+  if (c.w <= 0 || c.h <= 0) {
+    return;
+  }
+  nd_surface_set_clip(s, c);
+  media_toast_draw(s, &ctx->theme, c);
+  nd_surface_reset_clip(s);
+}
+
 /* Called from the window manager's tick: the shell owns the clock, but the
  * WM owns the timer path once it is running. */
 void nd_demo_idle(void) {
@@ -1800,6 +2034,7 @@ void nd_demo_idle(void) {
   /* The search box writes into its own buffer; nothing else runs when it
    * changes, so the card reads it here, once per tick. */
   menu_search_apply();
+  media_toast_service();
   /* Advance the widget state animations one tick (hover fade, press).
    * This runs at the shell's 100 Hz tick, which is what NG_ANIM_*_TICKS
    * are counted in; changed widgets add their own damage. */
@@ -3868,6 +4103,7 @@ void nd_demo_tick(void) {
       nd_input_trace();
     }
   }
+  media_toast_service();
   (void)ng_tick();
   nd_damage_reset(&dmg);
   nd_demo_take_damage_region(&dmg);
@@ -3940,6 +4176,9 @@ void nd_demo_paint(nd_rect_t clip) { (void)clip; }
 
 void nd_demo_paint_overlay(nd_rect_t clip) { (void)clip; }
 
+<<<<<<< integration
 int nd_demo_overlay_hit(INT32 x, INT32 y) { (void)x; (void)y; return 0; }
 
+=======
+>>>>>>> pr-141
 #endif /* CONFIG_NOVUS_GUI */

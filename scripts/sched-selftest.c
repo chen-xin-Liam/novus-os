@@ -80,6 +80,7 @@ void bsod_hotkey_tick(void) {}
 void power_shutdown_tick(void) {}
 void power_button_poll(void) {}
 void usb_housekeeping(void) {}
+void mountcfg_poll(void) {}
 void usblog_flush(int force) { (void)force; }
 void klog_store_service(int force) { (void)force; }
 void serial_trickle_tick(void) {}
