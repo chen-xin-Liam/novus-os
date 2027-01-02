@@ -48,6 +48,7 @@
 #define SYSINFO_RSP_TUNE      0x032Au /* tuning snapshot (40 bytes) */
 #define SYSINFO_REQ_DOCK      0x0327u /* dock shell config, query or set */
 #define SYSINFO_REQ_MONITOR   0x0325u /* live CPU/memory/disk/network counters */
+#define SYSINFO_REQ_HOTKEYS   0x032Bu /* global hotkey table, query or modify */
 
 typedef struct {
   UINT32 lang;    /* 0 zh, 1 en */
@@ -100,6 +101,7 @@ typedef struct {
 #define SYSINFO_RSP_TERMS    0x0322u
 #define SYSINFO_RSP_COMPONENT 0x0324u
 #define SYSINFO_RSP_DOCK    0x0328u
+#define SYSINFO_RSP_HOTKEYS 0x032Cu
 #define SYSINFO_RSP_ERR    0x03FFu
 
 /* Directories the file manager can browse. */
@@ -199,6 +201,37 @@ typedef struct {
   UINT8  show_dots;
   UINT8  pad[4];
 } sysinfo_dock_rsp_t;
+
+/* Global hotkeys. op = SYSINFO_HOTKEY_OP_*; the reply always carries the
+ * full table (up to SYSINFO_HOTKEY_SLOTS actions) so a client can redraw
+ * in one round trip. status mirrors ND_HOTKEY_* and conflict is the
+ * conflicting action index or 0xFFFFFFFF when none. */
+#define SYSINFO_HOTKEY_OP_QUERY        0u
+#define SYSINFO_HOTKEY_OP_SET          1u
+#define SYSINFO_HOTKEY_OP_RESET_ACTION 2u
+#define SYSINFO_HOTKEY_OP_RESET_ALL    3u
+#define SYSINFO_HOTKEY_OP_CAPTURE      4u
+#define SYSINFO_HOTKEY_SLOTS           8u
+#define SYSINFO_HOTKEY_NO_CONFLICT     0xFFFFFFFFu
+
+typedef struct {
+  UINT32 op;
+  UINT32 action;
+  UINT32 key;
+  UINT32 mods;
+  UINT32 enabled;
+} sysinfo_hotkey_req_t;
+
+typedef struct {
+  UINT32 status;
+  UINT32 conflict;
+  UINT32 version;
+  UINT32 capture;
+  UINT32 count;
+  UINT32 key[SYSINFO_HOTKEY_SLOTS];
+  UINT32 mods[SYSINFO_HOTKEY_SLOTS];
+  UINT32 enabled[SYSINFO_HOTKEY_SLOTS];
+} sysinfo_hotkey_rsp_t;
 
 /* The graphics outputs the firmware offered: one entry per display, with
  * the mode in use, the mode the display would prefer, and whether the

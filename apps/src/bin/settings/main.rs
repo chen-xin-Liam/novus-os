@@ -78,24 +78,27 @@ enum Page {
     Time,
     Look,
     Apps,
+    Hotkeys,
     Update,
     About,
 }
 
-const PAGES: [Page; 6] = [
+const PAGES: [Page; 7] = [
     Page::System,
     Page::Time,
     Page::Look,
     Page::Apps,
+    Page::Hotkeys,
     Page::Update,
     Page::About,
 ];
-const PAGE_NAMES: [&str; 6] = ["系统", "时间", "个性化", "应用", "更新", "关于"];
-const PAGE_SUB: [&str; 6] = [
+const PAGE_NAMES: [&str; 7] = ["系统", "时间", "个性化", "应用", "快捷键", "更新", "关于"];
+const PAGE_SUB: [&str; 7] = [
     "设备信息与实时资源",
     "时钟、日期与时区",
     "颜色与应用外观",
     "内置应用的运行状态",
+    "自定义全局快捷键与冲突检测",
     "系统与应用更新",
     "版本与实现说明",
 ];
@@ -110,8 +113,9 @@ fn page_index(p: Page) -> usize {
         Page::Time => 1,
         Page::Look => 2,
         Page::Apps => 3,
-        Page::Update => 4,
-        Page::About => 5,
+        Page::Hotkeys => 4,
+        Page::Update => 5,
+        Page::About => 6,
     }
 }
 
@@ -148,6 +152,8 @@ struct State {
     updates: [sys::UpdateInfo; MAX_ROWS],
     n_updates: usize,
     pending_update: Option<UpdateAction>,
+    hk: Option<sinfo::Hotkeys>,
+    hk_capture: Option<u8>,
 }
 
 fn state_name(s: u8) -> &'static str {
@@ -240,6 +246,15 @@ fn nav_glyph(w: &mut wm::Win, x: i16, y: i16, page: Page, c: u32) {
             w.fill(x + s, y, t, t, c);
             w.fill(x, y + s, t, t, c);
             w.fill(x + s, y + s, t, t, c);
+        }
+        Page::Hotkeys => {
+            /* Keyboard: body outline, two keys and a space bar. */
+            let k = g / 6;
+
+            w.round_frame(x, y, g, at(7) - y, 1, c);
+            w.fill(x + g / 5, y + g / 4, k, k, c);
+            w.fill(x + g / 2, y + g / 4, k, k, c);
+            w.fill(x + g / 5, at(5), g * 2 / 5, k, c);
         }
         Page::Update => {
             /* Download arrow: a stem over a head that narrows to the point. */
@@ -841,15 +856,32 @@ fn page_about(w: &mut wm::Win, s: &State) {
            if shortcuts { ui::l("返回 (Esc)", "Back (Esc)") } else { ui::l("快捷鍵 (F1)", "Shortcuts (F1)") },
            s.accent, false, false);
     if shortcuts {
-        let keys = [
-            ("Alt+Space", ui::l("開啟啟動器", "Open the launcher")),
-            ("Alt+Tab", ui::l("切換視窗，按住 Shift 反向", "Switch windows, Shift reverses")),
-            ("Alt+F4", ui::l("關閉目前視窗", "Close the focused window")),
-            ("Ctrl+Space", ui::l("切換輸入法", "Switch input method")),
-            ("F1", ui::l("設定、瀏覽器及終端機說明", "Settings, browser and terminal help")),
+        let acts = [
+            sinfo::HOTKEY_LAUNCHER,
+            sinfo::HOTKEY_WINDOW_NEXT,
+            sinfo::HOTKEY_CLOSE_WINDOW,
+            sinfo::HOTKEY_PREVIEW,
+            sinfo::HOTKEY_IME_TOGGLE,
         ];
-        for (i, (key, action)) in keys.iter().enumerate() {
-            kv(w, x, ui::px(302 + i as i16 * 24), key, action);
+        let names = [
+            ui::l("開啟啟動器", "Open the launcher"),
+            ui::l("切換下一個視窗", "Next window"),
+            ui::l("關閉目前視窗", "Close the focused window"),
+            ui::l("快捷鍵預覽卡", "Shortcut preview card"),
+            ui::l("切換輸入法", "Switch input method"),
+        ];
+        for (i, (act, action)) in acts.iter().zip(names.iter()).enumerate() {
+            let key = match s.hk {
+                Some(h) if *act < h.count as usize && h.enabled[*act] != 0 => {
+                    chord_buf(h.key[*act], h.mods[*act])
+                }
+                _ => {
+                    let mut b = ui::Buf::new();
+                    b.s(ui::l("未綁定", "Unbound"));
+                    b
+                }
+            };
+            kv(w, x, ui::px(302 + i as i16 * 24), key.str(), action);
         }
     } else {
         w.text(x, ui::px(302), ui::text(), "M1–M3  引导 / 内核 / 内存与中断");
@@ -880,6 +912,232 @@ fn toggle_shortcuts(s: &mut State) {
     }
 }
 
+fn hotkey_name(i: usize) -> &'static str {
+    match i {
+        sinfo::HOTKEY_LAUNCHER => ui::l("打开启动器", "Open launcher"),
+        sinfo::HOTKEY_CLOSE_WINDOW => ui::l("关闭当前窗口", "Close window"),
+        sinfo::HOTKEY_WINDOW_NEXT => ui::l("切换下一个窗口", "Next window"),
+        sinfo::HOTKEY_WINDOW_PREV => ui::l("切换上一个窗口", "Previous window"),
+        sinfo::HOTKEY_SHOW_DESKTOP => ui::l("显示桌面", "Show desktop"),
+        sinfo::HOTKEY_PREVIEW => ui::l("快捷键预览", "Shortcut preview"),
+        sinfo::HOTKEY_IME_TOGGLE => ui::l("切换输入法", "Switch input method"),
+        _ => "",
+    }
+}
+
+fn chord_buf(key: u32, mods: u32) -> ui::Buf {
+    let mut b = ui::Buf::new();
+
+    if mods & sinfo::MOD_CTRL as u32 != 0 {
+        b.s("Ctrl+");
+    }
+    if mods & sinfo::MOD_ALT as u32 != 0 {
+        b.s("Alt+");
+    }
+    if mods & sinfo::MOD_SHIFT as u32 != 0 {
+        b.s("Shift+");
+    }
+    let name = match key {
+        wm::KEY_ESC => "Esc",
+        wm::KEY_UP => "Up",
+        wm::KEY_DOWN => "Down",
+        wm::KEY_LEFT => "Left",
+        wm::KEY_RIGHT => "Right",
+        wm::KEY_DELETE => "Delete",
+        wm::KEY_HOME => "Home",
+        wm::KEY_END => "End",
+        wm::KEY_TAB => "Tab",
+        wm::KEY_ENTER => "Enter",
+        wm::KEY_BACK => "Backspace",
+        wm::KEY_F1 => "F1",
+        wm::KEY_F2 => "F2",
+        wm::KEY_F3 => "F3",
+        wm::KEY_F4 => "F4",
+        wm::KEY_F5 => "F5",
+        wm::KEY_F6 => "F6",
+        wm::KEY_F7 => "F7",
+        wm::KEY_F8 => "F8",
+        wm::KEY_F9 => "F9",
+        wm::KEY_F10 => "F10",
+        wm::KEY_F11 => "F11",
+        wm::KEY_F12 => "F12",
+        wm::KEY_PGUP => "PgUp",
+        wm::KEY_PGDN => "PgDn",
+        _ if key == ' ' as u32 => "Space",
+        _ => "",
+    };
+    if !name.is_empty() {
+        b.s(name);
+    } else {
+        if let Some(c) = core::char::from_u32(key) {
+            let mut tmp = [0u8; 4];
+            let up = c.to_ascii_uppercase();
+            b.s(up.encode_utf8(&mut tmp));
+        }
+    }
+    b
+}
+
+fn hotkey_row_y(i: usize) -> i16 {
+    ui::px(140) + i as i16 * ui::px(44)
+}
+
+fn hotkey_edit_x() -> i16 {
+    ui::content_x() + ui::content_w() - ui::px(164)
+}
+
+fn hotkey_toggle_x() -> i16 {
+    hotkey_edit_x() + ui::px(52)
+}
+
+fn hotkey_reset_x() -> i16 {
+    hotkey_toggle_x() + ui::px(52)
+}
+
+fn hotkey_conflict_note(action: u32) -> &'static str {
+    match action as usize {
+        sinfo::HOTKEY_LAUNCHER => ui::l(
+            "冲突：该组合已用于「打开启动器」，未保存",
+            "Conflict: that chord opens the launcher; not saved",
+        ),
+        sinfo::HOTKEY_CLOSE_WINDOW => ui::l(
+            "冲突：该组合已用于「关闭当前窗口」，未保存",
+            "Conflict: that chord closes the window; not saved",
+        ),
+        sinfo::HOTKEY_WINDOW_NEXT => ui::l(
+            "冲突：该组合已用于「切换下一个窗口」，未保存",
+            "Conflict: that chord is Next window; not saved",
+        ),
+        sinfo::HOTKEY_WINDOW_PREV => ui::l(
+            "冲突：该组合已用于「切换上一个窗口」，未保存",
+            "Conflict: that chord is Previous window; not saved",
+        ),
+        sinfo::HOTKEY_SHOW_DESKTOP => ui::l(
+            "冲突：该组合已用于「显示桌面」，未保存",
+            "Conflict: that chord shows the desktop; not saved",
+        ),
+        sinfo::HOTKEY_PREVIEW => ui::l(
+            "冲突：该组合已用于「快捷键预览」，未保存",
+            "Conflict: that chord opens the preview; not saved",
+        ),
+        sinfo::HOTKEY_IME_TOGGLE => ui::l(
+            "冲突：该组合已用于「切换输入法」，未保存",
+            "Conflict: that chord switches input method; not saved",
+        ),
+        _ => ui::l("冲突：该组合已被其他动作占用，未保存",
+                   "Conflict: chord already in use; not saved"),
+    }
+}
+
+fn page_hotkeys(w: &mut wm::Win, s: &State) {
+    let cx = ui::content_x();
+    let cw = ui::content_w();
+    let top = ui::px(80);
+    let x = cx + 14;
+    let hk = s.hk;
+
+    card(w, cx, top, cw, ui::px(456), ui::l("全局快捷键", "Global shortcuts"));
+
+    if let Some(ci) = s.hk_capture {
+        let mut b = ui::Buf::new();
+        b.s(ui::l("正在录制：", "Recording: "))
+            .s(hotkey_name(ci as usize))
+            .s(ui::l(" — 请按下新的组合，Esc 取消", " — press a new chord, Esc cancels"));
+        w.text(x, top + ui::px(38), s.accent, b.str());
+    } else {
+        w.text(
+            x,
+            top + ui::px(38),
+            ui::dim(),
+            ui::l(
+                "点击「修改」后按下 Ctrl/Alt 组合键；冲突的组合会被拒绝。",
+                "Click Set then press a Ctrl/Alt chord; conflicts are refused.",
+            ),
+        );
+    }
+
+    for i in 0..sinfo::HOTKEY_ACTIONS {
+        let y = hotkey_row_y(i);
+        let active = s.hk_capture == Some(i as u8);
+        let (key, mods, enabled) = match hk {
+            Some(h) if i < h.count as usize => {
+                (h.key[i], h.mods[i], h.enabled[i] != 0)
+            }
+            _ => (0, 0, false),
+        };
+
+        if active {
+            w.round_fill(x, y - ui::px(4), cw - 28, ui::px(38), 6, ui::row_sel());
+        }
+        w.text(x + 10, y + ui::px(10), ui::text(), hotkey_name(i));
+        let chord = if enabled && key != 0 {
+            chord_buf(key, mods)
+        } else {
+            let mut b = ui::Buf::new();
+            b.s(ui::l("未绑定", "Unbound"));
+            b
+        };
+        w.text(
+            x + ui::px(150),
+            y + ui::px(10),
+            if enabled { s.accent } else { ui::dim() },
+            chord.str(),
+        );
+        button(
+            w,
+            hotkey_edit_x(),
+            y + ui::px(2),
+            ui::px(48),
+            ui::px(24),
+            if active { ui::l("按下…", "Press…") } else { ui::l("修改", "Set") },
+            s.accent,
+            active,
+            false,
+        );
+        button(
+            w,
+            hotkey_toggle_x(),
+            y + ui::px(2),
+            ui::px(48),
+            ui::px(24),
+            if enabled { ui::l("禁用", "Off") } else { ui::l("启用", "On") },
+            s.accent,
+            false,
+            false,
+        );
+        button(
+            w,
+            hotkey_reset_x(),
+            y + ui::px(2),
+            ui::px(48),
+            ui::px(24),
+            ui::l("重置", "Reset"),
+            s.accent,
+            false,
+            false,
+        );
+    }
+
+    w.text(
+        x,
+        top + ui::px(408),
+        ui::dim(),
+        ui::l(
+            "冲突的组合会被拒绝，并提示与哪个动作冲突。",
+            "A conflicting chord is refused and names the action using it.",
+        ),
+    );
+    w.text(
+        x,
+        top + ui::px(426),
+        ui::dim(),
+        ui::l(
+            "修改即时生效并写入 hotkeys.cfg（Live 仅本次运行）。",
+            "Changes apply immediately and save to hotkeys.cfg (RAM only on Live).",
+        ),
+    );
+}
+
 fn draw(w: &mut wm::Win, s: &State, menu: &ui::Menu) {
     w.clear();
     w.fill(0, 0, ui::cw(), ui::ch(), ui::bg());
@@ -897,6 +1155,7 @@ fn draw(w: &mut wm::Win, s: &State, menu: &ui::Menu) {
         Page::Time => page_time(w, s),
         Page::Look => page_look(w, s),
         Page::Apps => page_apps(w, s),
+        Page::Hotkeys => page_hotkeys(w, s),
         Page::Update => page_update(w, s),
         Page::About => page_about(w, s),
     }
@@ -957,8 +1216,9 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("时间", "Time"), 12, 0),
             ui::MenuItem::new(ui::l("个性化", "Personalization"), 13, 0),
             ui::MenuItem::new(ui::l("应用", "Apps"), 14, 0),
-            ui::MenuItem::new(ui::l("更新", "Update"), 15, 0),
-            ui::MenuItem::new(ui::l("关于", "About"), 16, 0),
+            ui::MenuItem::new(ui::l("快捷键", "Shortcuts"), 15, 0),
+            ui::MenuItem::new(ui::l("更新", "Update"), 16, 0),
+            ui::MenuItem::new(ui::l("关于", "About"), 17, 0),
         ]);
     } else if s.install_ok {
         menu.set(&[
@@ -969,7 +1229,8 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("时间", "Time"), 12, 0),
             ui::MenuItem::new(ui::l("个性化", "Personalization"), 13, 0),
             ui::MenuItem::new(ui::l("应用", "Apps"), 14, 0),
-            ui::MenuItem::new(ui::l("更新", "Update"), 15, 0),
+            ui::MenuItem::new(ui::l("快捷键", "Shortcuts"), 15, 0),
+            ui::MenuItem::new(ui::l("更新", "Update"), 16, 0),
         ]);
     } else {
         menu.set(&[
@@ -979,7 +1240,8 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("时间", "Time"), 12, 0),
             ui::MenuItem::new(ui::l("个性化", "Personalization"), 13, 0),
             ui::MenuItem::new(ui::l("应用", "Apps"), 14, 0),
-            ui::MenuItem::new(ui::l("更新", "Update"), 15, 0),
+            ui::MenuItem::new(ui::l("快捷键", "Shortcuts"), 15, 0),
+            ui::MenuItem::new(ui::l("更新", "Update"), 16, 0),
         ]);
     }
     menu.open(x, y, ui::cw(), ui::ch());
@@ -1008,13 +1270,57 @@ fn settings_action(action: u16, w: &mut wm::Win, s: &mut State, sys_port: u64) {
 
             handle_click(w, s, x as i32, y as i32, sys_port)
         }
-        11..=16 => {
+        11..=17 => {
             let i = (action - 11) as i16;
             let y = ui::px(62) + i * ui::px(42) + ui::px(20);
 
             handle_click(w, s, 12, y as i32, sys_port)
         }
         _ => {}
+    }
+}
+
+fn cancel_hotkey_capture(s: &mut State, sys_port: u64) {
+    if s.hk_capture.take().is_some() {
+        if let Some(r) = sinfo::hotkey_capture(sys_port, false) {
+            s.hk = Some(r);
+        }
+    }
+}
+
+fn handle_hotkey_key(s: &mut State, k: u32, mods: u8, sys_port: u64) {
+    let Some(ci) = s.hk_capture else {
+        return;
+    };
+
+    if k == wm::KEY_ESC {
+        cancel_hotkey_capture(s, sys_port);
+        s.note = "已取消录制快捷键";
+        return;
+    }
+    let Some(r) = sinfo::hotkey_set(sys_port, ci as u32, k, mods & 0x07, true) else {
+        s.note = "快捷键服务未响应";
+        return;
+    };
+    s.hk = Some(r);
+    match r.status {
+        sinfo::HOTKEY_OK => {
+            s.hk_capture = None;
+            let _ = sinfo::hotkey_capture(sys_port, false);
+            s.note = "快捷键已保存并立即生效";
+        }
+        sinfo::HOTKEY_ECONFLICT => {
+            s.note = hotkey_conflict_note(r.conflict);
+        }
+        sinfo::HOTKEY_EINVAL => {
+            s.note = ui::l(
+                "快捷键必须包含 Ctrl 或 Alt（空格、F1–F12 等特殊键也可绑定）",
+                "Chord needs Ctrl or Alt (Space, F1-F12 etc. also allowed)",
+            );
+        }
+        _ => {
+            s.note = "快捷键更新失败";
+        }
     }
 }
 
@@ -1087,6 +1393,8 @@ pub extern "C" fn _start() -> ! {
         updates: [sys::UpdateInfo::zeroed(); MAX_ROWS],
         n_updates: 0,
         pending_update: None,
+        hk: None,
+        hk_capture: None,
     };
 
     ui::set_layout(cw, ch, DESIGN_W, DESIGN_H);
@@ -1101,6 +1409,7 @@ pub extern "C" fn _start() -> ! {
     s.install_ok = sinfo::install_available(sys_port);
     load_stats(sys_port, &mut s.st);
     s.n_tasks = load_tasks(sys_port, &mut s.tasks);
+    s.hk = sinfo::hotkeys(sys_port);
     draw(&mut win, &s, &menu);
 
     let mut idle = 0u32;
@@ -1108,8 +1417,22 @@ pub extern "C" fn _start() -> ! {
         while let Some(ev) = win.next_event() {
             match ev {
                 wm::Ev::Close => {
+                    if s.hk_capture.is_some() {
+                        let _ = sinfo::hotkey_capture(sys_port, false);
+                    }
                     win.destroy();
                     sys::exit(0);
+                }
+                wm::Ev::Mouse(m)
+                    if s.hk_capture.is_some() && m.kind == wm::MOUSE_DOWN =>
+                {
+                    cancel_hotkey_capture(&mut s, sys_port);
+                    s.note = "已取消录制快捷键";
+                    draw(&mut win, &s, &menu);
+                }
+                wm::Ev::Key(k, m) if s.hk_capture.is_some() => {
+                    handle_hotkey_key(&mut s, k, m, sys_port);
+                    draw(&mut win, &s, &menu);
                 }
                 wm::Ev::Mouse(m)
                     if menu.is_open() && m.kind == wm::MOUSE_MOVE =>
@@ -1253,6 +1576,10 @@ pub extern "C" fn _start() -> ! {
 }
 
 fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
+    if s.hk_capture.is_some() {
+        cancel_hotkey_capture(s, sys_port);
+        s.note = "已取消录制快捷键";
+    }
     /* Navigation rail. */
     if x < ui::nav_w() as i32 {
         for (i, p) in PAGES.iter().enumerate() {
@@ -1265,6 +1592,9 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                 s.note = "";
                 if *p == Page::System {
                     s.install_ok = sinfo::install_available(sys_port);
+                }
+                if *p == Page::Hotkeys {
+                    s.hk = sinfo::hotkeys(sys_port);
                 }
                 if *p == Page::Update {
                     refresh_updates(s);
@@ -1476,6 +1806,67 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                         _ => "无法启动该应用",
                     };
                     return;
+                }
+            }
+        }
+        Page::Hotkeys => {
+            for i in 0..sinfo::HOTKEY_ACTIONS {
+                let row_y = hotkey_row_y(i);
+                let by = row_y + ui::px(2);
+                let in_row_y = (y as i16) >= by && (y as i16) < by + ui::px(24);
+                let (key, mods, enabled) = match s.hk {
+                    Some(h) if i < h.count as usize => {
+                        (h.key[i], h.mods[i], h.enabled[i] != 0)
+                    }
+                    _ => (0, 0, false),
+                };
+
+                if in_row_y {
+                    let edit_x = hotkey_edit_x();
+                    let toggle_x = hotkey_toggle_x();
+                    let reset_x = hotkey_reset_x();
+
+                    if (x as i16) >= edit_x && (x as i16) < edit_x + ui::px(48) {
+                        if let Some(r) = sinfo::hotkey_capture(sys_port, true) {
+                            s.hk = Some(r);
+                            s.hk_capture = Some(i as u8);
+                            s.note = "请按下新的快捷键组合，Esc 取消";
+                        } else {
+                            s.note = "无法进入快捷键录制";
+                        }
+                        return;
+                    }
+                    if (x as i16) >= toggle_x && (x as i16) < toggle_x + ui::px(48) {
+                        if key != 0 {
+                            if let Some(r) = sinfo::hotkey_set(
+                                sys_port, i as u32, key, mods as u8, !enabled,
+                            ) {
+                                s.hk = Some(r);
+                                s.note = match r.status {
+                                    sinfo::HOTKEY_OK if enabled => "已禁用该快捷键",
+                                    sinfo::HOTKEY_OK => "已启用该快捷键",
+                                    sinfo::HOTKEY_ECONFLICT => {
+                                        hotkey_conflict_note(r.conflict)
+                                    }
+                                    _ => "快捷键更新失败",
+                                };
+                            }
+                        }
+                        return;
+                    }
+                    if (x as i16) >= reset_x && (x as i16) < reset_x + ui::px(48) {
+                        if let Some(r) = sinfo::hotkey_reset(sys_port, i as u32) {
+                            s.hk = Some(r);
+                            s.note = match r.status {
+                                sinfo::HOTKEY_OK => "已恢复该动作的默认快捷键",
+                                sinfo::HOTKEY_ECONFLICT => {
+                                    hotkey_conflict_note(r.conflict)
+                                }
+                                _ => "重置快捷键失败",
+                            };
+                        }
+                        return;
+                    }
                 }
             }
         }

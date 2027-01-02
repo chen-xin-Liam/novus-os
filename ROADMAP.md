@@ -449,6 +449,7 @@ tpd 后台启停/状态；回环 TCP 宿主机回归 35/35、make all 与 check_
 | v2.2 | 2027-01-02 | 第 702 批：启动引导流程完善——引导菜单超时可配置（默认 3s，1..30s 持久化）、默认项记忆（桌面/仅命令行）、启动故障简易诊断（运行标记+阶段/失败计数，D/F1 诊断卡片，Live 不落盘）；新增 boot_cfg 模块与 boot-cfg-selftest 80 checks，make all exit=0、ci_host 199 PASS/0 FAIL；本机无 QEMU 未做实机截图。 |
 <<<<<<< integration
 <<<<<<< integration
+<<<<<<< integration
 =======
 | v2.2 | 2027-01-02 | 第 703 批：系统自托管服务管理——kernel/service_mgr.c/.h 管理 ftpd/smbd/novusd 启停/重启/开机自启/状态查询，持久化 services.cfg，新增 SYS_SVCMGR=90、nsh svcmgr/service 与图形服务管理器操作；service-mgr-selftest 82 checks 0 failures，make all exit=0，check_svc_abi 17/17，ci_host 199 PASS/0 FAIL；本机无 QEMU 未做实机截图。 |
 >>>>>>> pr-136
@@ -458,3 +459,6 @@ tpd 后台启停/状态；回环 TCP 宿主机回归 35/35、make all 与 check_
 =======
 | v2.4 | 2027-01-02 | 第 705 批：原生 PDF 查看器——新增纯字节 PDF 解析/内容提取模块 apps/src/pdf.rs 与内置应用 apps/src/bin/pdfview（缩放/跳页/拖选与整页文本复制/目录侧栏、旋转页与路径/图像/Unicode 位图文本渲染、内嵌 font_uni_index.z、6 MiB 静态 arena 分配器）；接入 openwith/fileman/help/control/taskbar/nsh/KNOWN_APPS/kernel/apps.c/Makefile；pdf-selftest 59 checks/0 failures，ci_host 200 PASS/0 FAIL，make all exit=0（NOVUS.EFI 14,002,148 B，pdfview.bin 242,300 B），check_svc_abi 17/17；本机无 QEMU 未做实机渲染/交互验证，PDF 支持子集与限制见批次文档。 |
 >>>>>>> pr-138
+=======
+| v2.5 | 2027-01-02 | 第 706 批：全局快捷键框架——7 个可配置动作（默认 Alt+Space/Alt+F4/Alt+Tab/Alt+Shift+Tab/Ctrl+Alt+D/Ctrl+Alt+K/Ctrl+Space）、自定义录制、精确修饰键匹配与冲突检测、单/全部重置、快捷键预览浮层卡、settings 快捷键页与关于页动态绑定、hotkeys.cfg 512B 持久化；sysinfo 0x032B/0x032C；hotkey-selftest 152 checks、make all exit=0、check_svc_abi 17/17、ci_host 200 PASS/0 FAIL；无 QEMU 实机/UI 截图验证。 |
+>>>>>>> pr-139
