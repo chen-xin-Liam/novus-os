@@ -411,6 +411,33 @@ pub fn sleep_ticks(ticks: u64) -> i64 {
     call(38, ticks, 0, 0, 0)
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Timespec {
+    pub sec: i64,
+    pub nsec: u32,
+    pub pad: u32,
+}
+
+pub const CLOCK_REALTIME: u64 = 0;
+pub const CLOCK_MONOTONIC: u64 = 1;
+
+/// Read a clock by id through SYS_CLOCK_GETTIME. Returns seconds + nanoseconds
+/// combined as microseconds.
+pub fn clock_gettime_us(id: u64) -> Option<u64> {
+    let mut ts = Timespec::default();
+    if call(52, id, &mut ts as *mut Timespec as u64, 0, 0) != 0 || ts.sec < 0 {
+        return None;
+    }
+    let sec = ts.sec as u64;
+    let nsec = if ts.nsec > 999_999_999 { 999_999_999 } else { ts.nsec } as u64;
+    Some(sec.saturating_mul(1_000_000).saturating_add(nsec / 1000))
+}
+
+pub fn monotonic_us() -> u64 {
+    clock_gettime_us(CLOCK_MONOTONIC).unwrap_or(0)
+}
+
 pub fn exit(code: u64) -> ! {
     call(60, code, 0, 0, 0);
     loop {

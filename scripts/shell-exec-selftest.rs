@@ -24,6 +24,10 @@ pub mod fs;
 pub mod ipc;
 #[path = "../apps/src/novusd_proto.rs"]
 pub mod novusd_proto;
+#[path = "../apps/src/netspeed.rs"]
+pub mod netspeed;
+#[path = "../apps/src/netspeed_fs.rs"]
+pub mod netspeed_fs;
 #[path = "../apps/src/sinfo.rs"]
 pub mod sinfo;
 #[path = "../apps/src/shell/mod.rs"]
@@ -244,8 +248,34 @@ pub mod sys {
     pub fn reboot() -> i64 {
         -1
     }
-    pub fn sleep_ticks(_ticks: u64) -> i64 {
+    pub fn sleep_ticks(ticks: u64) -> i64 {
+        vfs::advance_clock_us(ticks.saturating_mul(10_000));
         0
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Timespec {
+        pub sec: i64,
+        pub nsec: u32,
+        pub pad: u32,
+    }
+
+    pub const CLOCK_REALTIME: u64 = 0;
+    pub const CLOCK_MONOTONIC: u64 = 1;
+
+    pub fn clock_gettime_us(id: u64) -> Option<u64> {
+        let mut ts = Timespec::default();
+        if call(52, id, &mut ts as *mut Timespec as u64, 0, 0) != 0 || ts.sec < 0 {
+            return None;
+        }
+        let sec = ts.sec as u64;
+        let nsec = if ts.nsec > 999_999_999 { 999_999_999 } else { ts.nsec } as u64;
+        Some(sec.saturating_mul(1_000_000).saturating_add(nsec / 1000))
+    }
+
+    pub fn monotonic_us() -> u64 {
+        clock_gettime_us(CLOCK_MONOTONIC).unwrap_or(0)
     }
     pub fn fork() -> i64 {
         -1
@@ -421,8 +451,20 @@ pub mod sys {
 
     /// In-memory filesystem behind the service calls `fs.rs` issues.
     pub mod vfs {
-        use std::cell::RefCell;
+        use std::cell::{Cell, RefCell};
         use std::rc::Rc;
+
+        thread_local! {
+            static CLOCK_US: Cell<u64> = Cell::new(0);
+        }
+
+        pub fn advance_clock_us(delta: u64) {
+            CLOCK_US.with(|c| c.set(c.get().saturating_add(delta)));
+        }
+
+        pub fn reset_clock() {
+            CLOCK_US.with(|c| c.set(0));
+        }
 
         pub struct Node {
             pub name: String,
@@ -602,6 +644,62 @@ pub mod sys {
         }
 
         const PIPE_SIZE_MAX: usize = 4096;
+
+        fn netproto_mock(a: u64, b: u64, c: u64) -> i64 {
+            if a == 0 || b == 0 || c == 0 {
+                return -1;
+            }
+            let mode = unsafe { std::ptr::read_unaligned(a as *const u32) };
+            let port = unsafe { std::ptr::read_unaligned((a + 4) as *const u16) };
+            let tx_len = unsafe { std::ptr::read_unaligned((a + 12) as *const u32) } as usize;
+            if tx_len > 512 {
+                return -1;
+            }
+            let mut host = [0u8; 64];
+            unsafe { copy_in(a + 16, &mut host); }
+            let hl = host.iter().position(|&x| x == 0).unwrap_or(64);
+            if hl == 0 {
+                return -1;
+            }
+            let mut tx = vec![0u8; tx_len];
+            unsafe { copy_in(a + 80, &mut tx); }
+            let cap = (c as usize).min(8192);
+            if mode == 1 {
+                if port == 53 {
+                    let resp = b"\x4e\x53\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\
+                                 \xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04";
+                    advance_clock_us(12_000);
+                    let n = resp.len().min(cap);
+                    unsafe { copy_out(b, &resp[..n]); }
+                    return n as i64;
+                }
+                return -3;
+            }
+            if tx.starts_with(b"HEAD ") {
+                let resp = b"HTTP/1.0 200 OK\r\n\r\n";
+                advance_clock_us(20_000);
+                let n = resp.len().min(cap);
+                unsafe { copy_out(b, &resp[..n]); }
+                return n as i64;
+            }
+            if tx.starts_with(b"POST ") {
+                let resp = b"HTTP/1.0 200 OK\r\n\r\nOK";
+                advance_clock_us(100_000);
+                let n = resp.len().min(cap);
+                unsafe { copy_out(b, &resp[..n]); }
+                return n as i64;
+            }
+            if tx.starts_with(b"GET ") {
+                let mut resp = Vec::with_capacity(256 + 32);
+                resp.extend_from_slice(b"HTTP/1.0 200 OK\r\nContent-Length: 256\r\n\r\n");
+                resp.resize(resp.len() + 256, b'x');
+                advance_clock_us(100_000);
+                let n = resp.len().min(cap);
+                unsafe { copy_out(b, &resp[..n]); }
+                return n as i64;
+            }
+            -2
+        }
 
         pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             FS.with(|cell| {
@@ -1100,6 +1198,17 @@ pub mod sys {
                             _ => -18,
                         }
                     }
+                    52 => {
+                        let us = CLOCK_US.with(|clk| clk.get());
+                        let sec = (us / 1_000_000) as i64;
+                        let nsec = ((us % 1_000_000) * 1000) as u32;
+                        let mut raw = [0u8; 16];
+                        raw[0..8].copy_from_slice(&sec.to_le_bytes());
+                        raw[8..12].copy_from_slice(&nsec.to_le_bytes());
+                        unsafe { copy_out(b, &raw); }
+                        0
+                    }
+                    86 => netproto_mock(a, b, c),
                     6 => -1,
                     _ => -10,
                 }
@@ -1609,6 +1718,7 @@ fn main() {
     test_shell_posix_688_awk_find_test_ps_return(&mut h);
     test_shell_posix_689_awk_flow_readonly_help(&mut h);
     test_shell_posix_690_export_readonly_awk_find_getconf(&mut h);
+    test_shell_netspeed_711(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -25635,4 +25745,102 @@ fn test_shell_posix_690_export_readonly_awk_find_getconf(h: &mut Harness) {
         "getconf: Unrecognized variable 'NOPE'\nrc=1\n");
     h.expect_out("n690.getconf.noargs", "getconf >/dev/null 2>&1; echo rc=$?", "rc=2\n");
     h.expect_out("n690.getconf.bad_opt", "getconf -x >/dev/null 2>&1; echo rc=$?", "rc=2\n");
+}
+
+fn test_shell_netspeed_711(h: &mut Harness) {
+    // Clean persisted state and the fake clock used by SYS_CLOCK_GETTIME.
+    let _ = h.run("netspeed clear >/dev/null 2>&1");
+    crate::sys::vfs::reset_clock();
+
+    h.expect_out("ns711.which", "which netspeed", "netspeed is a shell builtin\n");
+    h.expect_out("ns711.version", "netspeed --version", "netspeed 1.0\n");
+    h.expect_out("ns711.help.head", "netspeed --help | head -n 1",
+        "Usage: netspeed COMMAND [OPTIONS]\n");
+    h.expect_out("ns711.ping.help.head", "netspeed ping --help | head -n 1",
+        "Usage: netspeed COMMAND [OPTIONS]\n");
+    h.expect_out("ns711.noargs", "netspeed >/dev/null 2>&1; echo rc=$?", "rc=2\n");
+    h.expect_out("ns711.unknown", "netspeed bogus 2>&1 | head -n 1",
+        "netspeed: unknown command 'bogus'\n");
+    h.expect_out("ns711.bad.count", "netspeed ping --count 0 2>&1; echo rc=$?",
+        "netspeed: count must be 1-20\nrc=2\n");
+    h.expect_out("ns711.bad.timeout", "netspeed ping --timeout 10 2>&1; echo rc=$?",
+        "netspeed: timeout must be 100-30000 ms\nrc=2\n");
+    h.expect_out("ns711.bad.host", "netspeed ping 'bad host' 2>&1; echo rc=$?",
+        "netspeed: invalid host (1-63 letters, digits, '.', '-', '_')\nrc=2\n");
+    h.expect_out("ns711.bad.port", "netspeed ping --port 70000 2>&1; echo rc=$?",
+        "netspeed: port must be 1-65535\nrc=2\n");
+    h.expect_out("ns711.option", "netspeed ping --bogus 2>&1; echo rc=$?",
+        "netspeed: unknown option for ping\nrc=2\n");
+    h.expect_out("ns711.lan.no_host", "netspeed lan 2>&1; echo rc=$?",
+        "netspeed: lan requires --host HOST (LAN/NAS HTTP peer)\nrc=2\n");
+    h.expect_out("ns711.lan.bad.path", "netspeed lan --host 1.1.1.1 --path '/a b' 2>&1; echo rc=$?",
+        "netspeed: invalid path (1-96 printable, non-space chars)\nrc=2\n");
+    h.expect_out("ns711.history.empty", "netspeed history", "netspeed: no saved records\n");
+    h.expect_out("ns711.clear.empty", "netspeed clear", "netspeed: no saved records\n");
+    h.expect_out("ns711.history.limit0", "netspeed history 0 2>&1; echo rc=$?",
+        "netspeed: history limit must be 1-32\nrc=2\n");
+    h.expect_out("ns711.history.limit33", "netspeed history 33 2>&1; echo rc=$?",
+        "netspeed: history limit must be 1-32\nrc=2\n");
+    h.expect_out("ns711.clear.arg", "netspeed clear x 2>&1; echo rc=$?",
+        "netspeed: clear takes no arguments\nrc=2\n");
+
+    // Public latency/packet-loss probe against the fake UDP DNS responder.
+    crate::sys::vfs::reset_clock();
+    h.expect_out("ns711.ping.head", "netspeed ping --count 2 223.5.5.5 | head -n 1",
+        "netspeed: target=223.5.5.5:53 proto=udp sent=2 received=2 loss=0.0% min=12.00ms avg=12.00ms max=12.00ms jitter=0.00ms\n");
+    h.expect_out("ns711.ping.rc", "netspeed ping --count 1 223.5.5.5 >/dev/null; echo rc=$?",
+        "rc=0\n");
+    h.expect_out("ns711.saved.line", "cat /Novus/var/netspeed/history.tsv | grep -c '^v1	latency	udp	2026-12-21 21:30:05	223.5.5.5	53	2	2	0	'",
+        "1\n");
+    h.expect_out("ns711.saved.count2",
+        "netspeed ping --count 1 223.5.5.5 >/dev/null; cat /Novus/var/netspeed/history.tsv | wc -l",
+        "3\n");
+
+    // Generic UDP port with no responder: 100% loss, rc=1, record still saved.
+    h.expect_out("ns711.loss.head", "netspeed ping --count 2 --port 1234 192.0.2.1 | head -n 1",
+        "netspeed: target=192.0.2.1:1234 proto=udp sent=2 received=0 loss=100.0% min=0.00ms avg=0.00ms max=0.00ms jitter=0.00ms\n");
+    h.expect_out("ns711.loss.rc", "netspeed ping --count 1 --port 1234 192.0.2.1 >/dev/null; echo rc=$?",
+        "rc=1\n");
+
+    // TCP HTTP HEAD latency probe (default port becomes 80).
+    h.expect_out("ns711.ping.tcp.head", "netspeed ping --tcp --count 1 1.1.1.1 | head -n 1",
+        "netspeed: target=1.1.1.1:80 proto=tcp sent=1 received=1 loss=0.0% min=20.00ms avg=20.00ms max=20.00ms jitter=0.00ms\n");
+
+    // LAN throughput: 10 x 256-byte GET bodies over one second.
+    crate::sys::vfs::reset_clock();
+    h.expect_out("ns711.lan.down.head", "netspeed lan 192.168.1.10 --seconds 1 | head -n 1",
+        "netspeed: target=192.168.1.10:80 direction=down bytes=2560 elapsed=1.00s rate=3KB/s 0.02Mbps requests=10 failures=0\n");
+    h.expect_out("ns711.lan.down.rc", "netspeed lan 192.168.1.10 --seconds 1 >/dev/null; echo rc=$?",
+        "rc=0\n");
+    // Upload counts accepted 256-byte POST bodies.
+    crate::sys::vfs::reset_clock();
+    h.expect_out("ns711.lan.up.head", "netspeed lan --host 192.168.1.10 --port 8080 --path /up --upload --seconds 1 | head -n 1",
+        "netspeed: target=192.168.1.10:8080 direction=up bytes=2560 elapsed=1.00s rate=3KB/s 0.02Mbps requests=10 failures=0\n");
+
+    // History newest-first view and compaction persistence.
+    h.expect_out("ns711.history.header", "netspeed history | head -n 1",
+        "netspeed: saved speed-test records (newest first):\n");
+    h.expect_out("ns711.history.newest", "netspeed history 1 | sed -n '2p' | grep -c '^2026-12-21 21:30:05 lan-up target=192.168.1.10:8080 direction=up bytes=2560'",
+        "1\n");
+    h.expect_out("ns711.history.count", "netspeed history 2 | grep -c 'target='", "2\n");
+    h.expect_out("ns711.clear.ok", "netspeed clear", "netspeed: history cleared\n");
+    h.expect_out("ns711.history.gone", "netspeed history", "netspeed: no saved records\n");
+
+    // Pure history compaction also covered in netspeed-selftest; check a
+    // direct save via the adapter persists and parses back.
+    let mut rec = crate::netspeed::SpeedRecord::zeroed();
+    rec.kind = crate::netspeed::KIND_LATENCY;
+    rec.proto = crate::netspeed::PROTO_UDP;
+    crate::netspeed::set_when(&mut rec, b"2027-01-02 20:00:00");
+    crate::netspeed::set_target(&mut rec, b"223.5.5.5");
+    rec.port = 53;
+    rec.sent = 1;
+    rec.received = 1;
+    rec.min_us = 12_000;
+    rec.avg_us = 12_000;
+    rec.max_us = 12_000;
+    h.check("ns711.adapter.save", crate::netspeed_fs::save_record(&rec).is_ok(), "save failed");
+    h.expect_out("ns711.adapter.line", "cat /Novus/var/netspeed/history.tsv | grep -c 'v1	latency	udp	2027-01-02 20:00:00	223.5.5.5	53	1	1	0	12000	12000	12000	0	0	0	0	0'",
+        "1\n");
+    let _ = h.run("netspeed clear >/dev/null 2>&1");
 }
