@@ -405,6 +405,60 @@ pub mod sys {
         )
     }
 
+    pub const SVCMGR_STATE_STOPPED: u32 = 0;
+    pub const SVCMGR_STATE_RUNNING: u32 = 1;
+    pub const SVCMGR_STATE_FAILED: u32 = 2;
+    pub const SVCMGR_OK: i64 = 0;
+    pub const SVCMGR_EFAIL: i64 = -1;
+    pub const SVCMGR_EINVAL: i64 = -2;
+    pub const SVCMGR_EBUSY: i64 = -9;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct SvcMgrStatus {
+        pub index: u32,
+        pub state: u32,
+        pub autostart: u32,
+        pub port: u32,
+        pub pid: u32,
+        pub starts: u32,
+        pub stops: u32,
+        pub failures: u32,
+        pub last_error: i32,
+        pub activity: u32,
+        pub name: [u8; 16],
+        pub desc: [u8; 48],
+    }
+
+    impl Default for SvcMgrStatus {
+        fn default() -> Self {
+            Self {
+                index: 0, state: 0, autostart: 0, port: 0, pid: 0,
+                starts: 0, stops: 0, failures: 0, last_error: 0, activity: 0,
+                name: [0u8; 16], desc: [0u8; 48],
+            }
+        }
+    }
+
+    impl SvcMgrStatus {
+        pub fn name_bytes(&self) -> &[u8] {
+            let n = self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len());
+            &self.name[..n]
+        }
+        pub fn desc_bytes(&self) -> &[u8] {
+            let n = self.desc.iter().position(|&b| b == 0).unwrap_or(self.desc.len());
+            &self.desc[..n]
+        }
+    }
+
+    pub fn svcmgr_count() -> i64 { 0 }
+    pub fn svcmgr_status(_index: u32, _status: &mut SvcMgrStatus) -> i64 { SVCMGR_EINVAL }
+    pub fn svcmgr_start(_index: u32, _port: u16) -> i64 { SVCMGR_EFAIL }
+    pub fn svcmgr_stop(_index: u32) -> i64 { SVCMGR_EFAIL }
+    pub fn svcmgr_set_autostart(_index: u32, _on: bool) -> i64 { SVCMGR_EFAIL }
+    pub fn svcmgr_set_port(_index: u32, _port: u16) -> i64 { SVCMGR_EFAIL }
+    pub fn svcmgr_restart(_index: u32, _port: u16) -> i64 { SVCMGR_EFAIL }
+
     pub fn write(bytes: &[u8]) -> i64 {
         bytes.len() as i64
     }

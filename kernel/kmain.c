@@ -85,6 +85,7 @@
 /* M6: kernel-assisted IPC and the Novus-WM window manager. */
 #include "ipc.h"
 #include "svc.h"
+#include "service_mgr.h"
 #include "uid.h"
 #include "nwm.h"
 #include "apps.h"
@@ -1631,11 +1632,15 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * survive the reboot that follows it: the taskbar clock, the calendar, the
    * browser date stamps and the automatic light/dark switch all read it. */
   rtc_tz_init();
+<<<<<<< integration
   /* Load the boot menu preferences (timeout/default item) and detect whether
    * the previous boot reached a usable session. A panic, hang or power cut
    * leaves the attempt marker set, so the next boot can show a one-line
    * diagnostic instead of guessing. */
   boot_cfg_init();
+=======
+  service_mgr_init();
+>>>>>>> pr-136
 
   /* M10: adopt the installer payloads staged by the boot stage before the
    * shell asks whether an install is possible. */
@@ -1700,6 +1705,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
       session_init();
       novus_timeline("session init");
       klog_emit(KLOG_INFO, "[BOOT] session started");
+      service_mgr_autostart();
       g_console_session = 1;
       {
         int rc = apps_launch_name("nsh");
@@ -1795,6 +1801,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
         devtab_refresh();
         novus_timeline("network probes done");
         klog_emit(KLOG_INFO, "[BOOT] session and network ready");
+        service_mgr_autostart();
 
 
         if (install_mode) {
@@ -1934,6 +1941,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
     novus_timeline("session init");
     vga_boot_status("session", "console");
     klog_emit(KLOG_INFO, "[BOOT] server edition: text console ready (VGA text + serial)");
+    service_mgr_autostart();
     if (session_live()) {
       klog_emit(KLOG_INFO, "[BOOT] session: live medium, shell runs as root");
     } else if (session_logged_in()) {

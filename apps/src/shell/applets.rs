@@ -1858,6 +1858,258 @@ pub fn cmd_smbd(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn
     2
 }
 
+fn svc_count() -> u32 {
+    let n = sys::svcmgr_count();
+    if n <= 0 || n > 64 { 0 } else { n as u32 }
+}
+
+fn svc_lookup(arg: &[u8]) -> Option<u32> {
+    let count = svc_count();
+    let mut st = sys::SvcMgrStatus::default();
+    for i in 0..count {
+        if sys::svcmgr_status(i, &mut st) == 0 && st.name_bytes() == arg {
+            return Some(i);
+        }
+    }
+    if arg.is_empty() { return None; }
+    let mut num: u32 = 0;
+    for &b in arg {
+        if b < b'0' || b > b'9' { return None; }
+        num = num.saturating_mul(10).saturating_add((b - b'0') as u32);
+        if num > 1024 { return None; }
+    }
+    if num < count { Some(num) } else { None }
+}
+
+fn svc_state_str(state: u32) -> &'static str {
+    if state == sys::SVCMGR_STATE_RUNNING { "running" }
+    else if state == sys::SVCMGR_STATE_FAILED { "failed" }
+    else { "stopped" }
+}
+
+fn svc_onoff(v: u32) -> &'static str {
+    if v != 0 { "on" } else { "off" }
+}
+
+fn svc_rc_msg(rc: i64) -> &'static str {
+    if rc == sys::SVCMGR_OK { "ok" }
+    else if rc == sys::SVCMGR_EBUSY { "busy (already running or port in use)" }
+    else if rc == sys::SVCMGR_EINVAL { "invalid argument" }
+    else { "operation failed" }
+}
+
+fn svc_print_status(out: &mut dyn Sink, st: &sys::SvcMgrStatus) {
+    puts(out, "  [");
+    put_dec(out, st.index as u64);
+    puts(out, "] ");
+    putb(out, st.name_bytes());
+    puts(out, ": ");
+    puts(out, svc_state_str(st.state));
+    puts(out, "  autostart=");
+    puts(out, svc_onoff(st.autostart));
+    puts(out, "  port=");
+    if st.port != 0 { put_dec(out, st.port as u64); } else { puts(out, "-"); }
+    puts(out, "  pid=");
+    if st.pid != 0 { put_dec(out, st.pid as u64); } else { puts(out, "-"); }
+    puts(out, "  starts=");
+    put_dec(out, st.starts as u64);
+    puts(out, "  stops=");
+    put_dec(out, st.stops as u64);
+    puts(out, "  failures=");
+    put_dec(out, st.failures as u64);
+    puts(out, "  activity=");
+    put_dec(out, st.activity as u64);
+    if st.last_error != 0 {
+        puts(out, "  last_error=");
+        put_i64(out, st.last_error as i64);
+    }
+    puts(out, "\n      ");
+    putb(out, st.desc_bytes());
+    puts(out, "\n");
+}
+
+fn svc_print_table(out: &mut dyn Sink) {
+    let count = svc_count();
+    if count == 0 {
+        puts(out, "svcmgr: service manager unavailable\n");
+        return;
+    }
+    puts(out, "ID  NAME     STATE    AUTO  PORT  PID  STARTS  FAIL  ACTIVITY  DESCRIPTION\n");
+    let mut st = sys::SvcMgrStatus::default();
+    for i in 0..count {
+        if sys::svcmgr_status(i, &mut st) != 0 {
+            puts(out, "svcmgr: status unavailable\n");
+            return;
+        }
+        put_dec(out, st.index as u64);
+        puts(out, "   ");
+        putb(out, st.name_bytes());
+        let nl = st.name_bytes().len();
+        for _ in nl..8 { putc(out, b' '); }
+        puts(out, svc_state_str(st.state));
+        let sl = svc_state_str(st.state).len();
+        for _ in sl..8 { putc(out, b' '); }
+        puts(out, "  ");
+        puts(out, svc_onoff(st.autostart));
+        puts(out, "    ");
+        if st.port != 0 { put_dec(out, st.port as u64); } else { putc(out, b'-'); }
+        puts(out, "    ");
+        if st.pid != 0 { put_dec(out, st.pid as u64); } else { putc(out, b'-'); }
+        puts(out, "    ");
+        put_dec(out, st.starts as u64);
+        puts(out, "      ");
+        put_dec(out, st.failures as u64);
+        puts(out, "     ");
+        put_dec(out, st.activity as u64);
+        puts(out, "         ");
+        putb(out, st.desc_bytes());
+        puts(out, "\n");
+    }
+}
+
+pub fn cmd_svcmgr(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc == 2 && (cmd.argv[1] == b"--help" || cmd.argv[1] == b"-h") {
+        super::cmds::help_print_topic(b"svcmgr", out);
+        return 0;
+    }
+    if cmd.argc == 1 || (cmd.argc == 2 && (cmd.argv[1] == b"list" || cmd.argv[1] == b"ls")) {
+        svc_print_table(out);
+        return 0;
+    }
+    let sub = cmd.argv[1];
+    if sub == b"status" {
+        if cmd.argc == 2 {
+            svc_print_table(out);
+            return 0;
+        }
+        if cmd.argc == 3 {
+            match svc_lookup(cmd.argv[2]) {
+                Some(i) => {
+                    let mut st = sys::SvcMgrStatus::default();
+                    if sys::svcmgr_status(i, &mut st) == 0 {
+                        svc_print_status(out, &st);
+                        return 0;
+                    }
+                    puts(out, "svcmgr: status unavailable\n");
+                    return 1;
+                }
+                None => {
+                    puts(out, "svcmgr: unknown service: ");
+                    putb(out, cmd.argv[2]);
+                    puts(out, "\n");
+                    return 2;
+                }
+            }
+        }
+        puts(out, "usage: svcmgr status [NAME]\n");
+        return 2;
+    }
+    let need_name = sub == b"start" || sub == b"stop" || sub == b"restart"
+        || sub == b"enable" || sub == b"disable" || sub == b"set-port"
+        || sub == b"port" || sub == b"autostart";
+    if need_name {
+        let min_argc = if sub == b"set-port" || sub == b"port" { 4 } else { 3 };
+        if cmd.argc < min_argc || cmd.argc > min_argc + 1 {
+            puts(out, "usage: svcmgr start|stop|restart|enable|disable|set-port NAME [PORT]\n");
+            return 2;
+        }
+        let idx = match svc_lookup(cmd.argv[2]) {
+            Some(i) => i,
+            None => {
+                puts(out, "svcmgr: unknown service: ");
+                putb(out, cmd.argv[2]);
+                puts(out, "\n");
+                return 2;
+            }
+        };
+        let mut st = sys::SvcMgrStatus::default();
+        let mut have_name = false;
+        if sys::svcmgr_status(idx, &mut st) == 0 {
+            have_name = st.name_bytes().len() > 0;
+        }
+        if sub == b"enable" || sub == b"disable" || (sub == b"autostart" && cmd.argc == 4) {
+            let on = if sub == b"enable" { true }
+                else if sub == b"disable" { false }
+                else { cmd.argv[3] == b"on" || cmd.argv[3] == b"1" || cmd.argv[3] == b"true" };
+            let rc = sys::svcmgr_set_autostart(idx, on);
+            if rc == 0 {
+                puts(out, "svcmgr: ");
+                if have_name { putb(out, st.name_bytes()); } else { put_dec(out, idx as u64); }
+                puts(out, " autostart ");
+                puts(out, if on { "enabled\n" } else { "disabled\n" });
+                return 0;
+            }
+            puts(out, "svcmgr: autostart: ");
+            puts(out, svc_rc_msg(rc));
+            puts(out, "\n");
+            return 1;
+        }
+        if sub == b"set-port" || sub == b"port" {
+            let port = match np_u16(cmd.argv[3]) {
+                Some(p) if p != 0 => p,
+                _ => {
+                    puts(out, "svcmgr: invalid port\n");
+                    return 2;
+                }
+            };
+            let rc = sys::svcmgr_set_port(idx, port);
+            if rc == 0 {
+                puts(out, "svcmgr: ");
+                if have_name { putb(out, st.name_bytes()); } else { put_dec(out, idx as u64); }
+                puts(out, " port set to ");
+                put_dec(out, port as u64);
+                puts(out, "\n");
+                return 0;
+            }
+            puts(out, "svcmgr: set-port: ");
+            puts(out, svc_rc_msg(rc));
+            puts(out, "\n");
+            return if rc == sys::SVCMGR_EBUSY { 1 } else { 2 };
+        }
+        if sub == b"start" || sub == b"restart" {
+            let mut port: u16 = 0;
+            if cmd.argc == 4 {
+                match np_u16(cmd.argv[3]) {
+                    Some(p) if p != 0 => port = p,
+                    _ => {
+                        puts(out, "svcmgr: invalid port\n");
+                        return 2;
+                    }
+                }
+            }
+            let rc = if sub == b"start" { sys::svcmgr_start(idx, port) }
+                     else { sys::svcmgr_restart(idx, port) };
+            if rc == 0 {
+                puts(out, "svcmgr: ");
+                if have_name { putb(out, st.name_bytes()); } else { put_dec(out, idx as u64); }
+                puts(out, if sub == b"start" { " started\n" } else { " restarted\n" });
+                return 0;
+            }
+            puts(out, "svcmgr: ");
+            if have_name { putb(out, st.name_bytes()); } else { put_dec(out, idx as u64); }
+            puts(out, if sub == b"start" { " start: " } else { " restart: " });
+            puts(out, svc_rc_msg(rc));
+            puts(out, "\n");
+            return 1;
+        }
+        if sub == b"stop" {
+            let rc = sys::svcmgr_stop(idx);
+            if rc == 0 {
+                puts(out, "svcmgr: ");
+                if have_name { putb(out, st.name_bytes()); } else { put_dec(out, idx as u64); }
+                puts(out, " stopped\n");
+                return 0;
+            }
+            puts(out, "svcmgr: stop: ");
+            puts(out, svc_rc_msg(rc));
+            puts(out, "\n");
+            return 1;
+        }
+    }
+    puts(out, "usage: svcmgr [list|status [NAME]|start NAME [PORT]|stop NAME|restart NAME [PORT]|enable NAME|disable NAME|set-port NAME PORT]\n");
+    2
+}
+
 /// Shareable, allow-listed counters only. No logs, paths, task names,
 /// identity, adapter identifiers, addresses or environment variables.
 pub fn cmd_health(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
