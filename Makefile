@@ -235,6 +235,7 @@ SRC := arch/x86_64/boot/main.c \
        graphics/nd_icon.c \
        graphics/nvgui.c \
        graphics/nd_theme.c \
+       graphics/nd_dock.c \
        graphics/nd_lang.c \
        graphics/nd_lang_dict.c \
        graphics/nd_demo.c \

@@ -20,6 +20,7 @@
 #include "net.h"
 #include "novus/block.h"
 #include "nd_theme.h"
+#include "nd_dock.h"
 #include "nd.h"
 #include "nd_lang.h"
 #include "lang.h"
@@ -304,6 +305,34 @@ static void req_theme(const ipc_msg_t *m) {
   r.resolved = (UINT32)(nd_theme_is_dark() ? 1 : 0);
   r.version = nd_theme_version();
   answer(m, SYSINFO_RSP_THEME, &r, sizeof(r));
+}
+
+/* Dock: same one-struct/two-ids shape as the theme request. */
+static void req_dock(const ipc_msg_t *m) {
+  sysinfo_dock_t     q;
+  sysinfo_dock_rsp_t r;
+  const nd_dock_cfg_t *c;
+
+  if (m->hdr.len >= sizeof(q)) {
+    memcpy(&q, m->payload, sizeof(q));
+    if (q.id == ND_DOCK_SET_RESET) {
+      nd_dock_reset();
+    } else if (q.id <= ND_DOCK_SET_SHOW_DOTS) {
+      (void)nd_dock_set((UINT32)q.id, q.value);
+    }
+  }
+  memset(&r, 0, sizeof(r));
+  c = nd_dock_cfg();
+  r.version = c->version;
+  r.align = c->align;
+  r.size = c->size;
+  r.opacity = c->opacity;
+  r.auto_hide = c->auto_hide;
+  r.show_search = c->show_search;
+  r.show_tray = c->show_tray;
+  r.show_clock = c->show_clock;
+  r.show_dots = c->show_dots;
+  answer(m, SYSINFO_RSP_DOCK, &r, sizeof(r));
 }
 
 /* Kill: the reply says what happened, the client shows it. */
@@ -910,6 +939,9 @@ static void handle(const ipc_msg_t *m) {
     break;
   case SYSINFO_REQ_THEME:
     req_theme(m);
+    break;
+  case SYSINFO_REQ_DOCK:
+    req_dock(m);
     break;
   case SYSINFO_REQ_KILL:
     req_kill(m);
