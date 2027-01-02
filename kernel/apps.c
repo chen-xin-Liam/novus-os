@@ -529,6 +529,10 @@ static const app_t g_win32[] = {
      * path helpers and CommandLineToArgvW. Prints PASS/FAIL to the console
      * and draws the same rows in a window for the QEMU screenshot. */
     {"compatdemo.exe", k_app_compatdemo_exe, &k_app_compatdemo_exe_len},
+    /* WPS Office compatibility self-test: Unicode window/message/GDI path,
+     * zh-CN/en-US locale info, shell known folders, OLE/IMM32/uxtheme/DWM/
+     * winmm and the Kingsoft registry layout. */
+    {"wpsdemo.exe", k_app_wpsdemo_exe, &k_app_wpsdemo_exe_len},
     /* Not runnable, and here to say so out loud: a real 32-bit PE image and a
      * 16-bit .COM. Opening either has to produce the loader's one honest
      * rejection line rather than a silent nothing. */
