@@ -603,6 +603,11 @@ int nd_demo_ready(void);
  * coordinates, as nd_input produced them). */
 void nd_demo_dispatch(const nd_event_t *ev);
 
+/* Shell custom overlay layer (notification toasts/center): painted above
+ * client windows, and hit-tested before windows so clicks reach the cards. */
+void nd_demo_paint_overlay(nd_rect_t clip);
+int nd_demo_overlay_hit(INT32 x, INT32 y);
+
 /* 1 while the shell's focused widget is a text field (the start menu's search
  * box). Keystrokes follow the focused window, and focus only ever moved when
  * another window was clicked, so a card opened over a terminal took the click,

@@ -19,7 +19,7 @@ build/tests/memory-selftest.exe
 "$HOSTCC" -DNOVUS_HOSTED_BUILD=1 "${flags[@]}" -DCONFIG_NOVUS_GUI=1 -DND_SELFTEST_ONLY=1 scripts/display-selftest.c \
     graphics/nd_core.c graphics/nd_liquid.c graphics/nd_font.c graphics/nd_font_uni.c \
     graphics/nd_lang.c graphics/nd_lang_dict.c graphics/nd_theme.c graphics/nd_dock.c \
-    graphics/nd_jpeg.c graphics/nd_demo.c \
+    graphics/nd_jpeg.c graphics/nd_demo.c graphics/nd_notify.c \
     graphics/nd_ime.c graphics/nd_ime_dict.c graphics/nd_ttf.c graphics/nd_icon.c scripts/display-hostshim.c scripts/host_stubs.c "${link[@]}" \
     -o build/tests/display-selftest.exe
 output=build/tests/wallpaper-selftest.raw

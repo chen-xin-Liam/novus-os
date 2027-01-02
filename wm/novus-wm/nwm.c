@@ -1263,6 +1263,7 @@ static void compose(nd_rect_t clip) {
   /* The shell's overlay layer (start menu, IME popup) goes above the
    * client windows, the way a start menu does on a real desktop. */
   ng_render_overlay(clip);
+  nd_demo_paint_overlay(clip);
   nd_surface_reset_clip(dst);
 
   /* Top-right HUD with the display-list totals the WM is holding. The status
@@ -3079,7 +3080,7 @@ static void route(const nd_event_t *ev) {
   if (modal < 0 && g_drag < 0 &&
       (ev->type == ND_EV_MOUSE_MOVE || ev->type == ND_EV_MOUSE_DOWN ||
        ev->type == ND_EV_MOUSE_UP || ev->type == ND_EV_WHEEL) &&
-      ng_overlay_hit(ev->x, ev->y)) {
+      (ng_overlay_hit(ev->x, ev->y) || nd_demo_overlay_hit(ev->x, ev->y))) {
     if (ev->type == ND_EV_MOUSE_DOWN) {
       caption_click_forget();
       shell_input(ev);
@@ -4034,6 +4035,7 @@ static void compose_shutdown_frame(UINT8 veil) {
     paint_window(&g_wins[g_z[i]], clip);
   }
   ng_render_overlay(clip);
+  nd_demo_paint_overlay(clip);
   if (veil != 0u) {
     nd_blend_rect(dst, clip, ND_RGB(0, 0, 0), veil);
   }

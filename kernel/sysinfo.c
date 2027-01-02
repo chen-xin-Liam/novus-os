@@ -21,6 +21,8 @@
 #include "novus/block.h"
 #include "nd_theme.h"
 #include "nd_dock.h"
+#include "nd_notify.h"
+#include "notify_cfg.h"
 #include "nd.h"
 #include "nd_lang.h"
 #include "lang.h"
@@ -333,6 +335,113 @@ static void req_dock(const ipc_msg_t *m) {
   r.show_clock = c->show_clock;
   r.show_dots = c->show_dots;
   answer(m, SYSINFO_RSP_DOCK, &r, sizeof(r));
+}
+
+/* Notification center: post a message, page history, or manage per-app
+ * permissions. The response is exactly one IPC payload (128 bytes): the
+ * header carries counters and `data` holds either one history record
+ * (116 bytes) or two permission records (2 * 56 bytes). */
+static void notify_rsp_sync(sysinfo_notify_rsp_t *r) {
+  r->version = nd_notify_version();
+  r->unread = nd_notify_unread();
+  r->total = (UINT8)nd_notify_history_count();
+}
+
+static void req_notify(const ipc_msg_t *m) {
+  sysinfo_notify_req_t q;
+  sysinfo_notify_rsp_t r;
+  UINT32 i;
+
+  if (m->hdr.len < sizeof(q)) {
+    rsp_err(m);
+    return;
+  }
+  memcpy(&q, m->payload, sizeof(q));
+  memset(&r, 0, sizeof(r));
+  r.kind = SYSINFO_NOTIFY_KIND_STATUS;
+
+  switch (q.op) {
+  case SYSINFO_NOTIFY_OP_POST:
+    /* The IPC payload is untrusted: a full 40-byte title or 60-byte body
+     * need not be NUL-terminated, so force terminators inside the copy
+     * before handing the strings to the core. */
+    q.title[sizeof(q.title) - 1u] = '\0';
+    q.body[sizeof(q.body) - 1u] = '\0';
+    r.status = nd_notify_post(q.app, q.title, q.body, q.time_hm,
+                              (UINT32)sched_ticks());
+    break;
+  case SYSINFO_NOTIFY_OP_HISTORY: {
+    const nd_notify_t *n = nd_notify_history_get(q.index);
+
+    r.kind = SYSINFO_NOTIFY_KIND_HIST;
+    if (n != 0) {
+      sysinfo_notify_rec_t rec;
+
+      memset(&rec, 0, sizeof(rec));
+      rec.id = n->id;
+      rec.app = n->app;
+      rec.flags = n->read != 0u ? 1u : 0u;
+      rec.time_hm = n->time_hm;
+      copy_str(rec.title, sizeof(rec.title), n->title);
+      copy_str(rec.body, sizeof(rec.body), n->body);
+      _Static_assert(sizeof(rec) <= sizeof(r.data), "notify rec fits");
+      memcpy(r.data, &rec, sizeof(rec));
+      r.n = 1u;
+    }
+    break;
+  }
+  case SYSINFO_NOTIFY_OP_APPS:
+    r.kind = SYSINFO_NOTIFY_KIND_APPS;
+    r.total = (UINT8)nd_notify_app_count();
+    for (i = 0u; i < 2u; i++) {
+      UINT32 app = (UINT32)q.index + i;
+      sysinfo_notify_perm_t p;
+
+      if (app >= nd_notify_app_count()) {
+        break;
+      }
+      memset(&p, 0, sizeof(p));
+      p.app = (UINT8)app;
+      p.mode = nd_notify_perm(app);
+      p.unread = (UINT16)nd_notify_unread_for_app(app);
+      copy_str(p.key, sizeof(p.key), nd_notify_app_key(app));
+      copy_str(p.zh, sizeof(p.zh), nd_notify_app_zh(app));
+      copy_str(p.en, sizeof(p.en), nd_notify_app_en(app));
+      _Static_assert(sizeof(p) * 2u <= sizeof(r.data), "notify perms fit");
+      memcpy(r.data + i * sizeof(p), &p, sizeof(p));
+      r.n = (UINT8)(i + 1u);
+    }
+    break;
+  case SYSINFO_NOTIFY_OP_SET_PERM: {
+    int rc = notify_cfg_set_perm(q.app, q.mode);
+
+    r.status = rc < 0 ? 1u : (rc > 0 ? 0u : 2u);
+    break;
+  }
+  case SYSINFO_NOTIFY_OP_MARK_READ:
+    r.status = nd_notify_mark_read(q.id) > 0 ? 0u : 1u;
+    break;
+  case SYSINFO_NOTIFY_OP_MARK_ALL:
+    (void)nd_notify_mark_all_read();
+    r.status = 0u;
+    break;
+  case SYSINFO_NOTIFY_OP_CLEAR:
+    nd_notify_clear_history();
+    r.status = 0u;
+    break;
+  case SYSINFO_NOTIFY_OP_RESET_PERMS:
+    (void)notify_cfg_reset_perms();
+    r.status = 0u;
+    break;
+  case SYSINFO_NOTIFY_OP_STATUS:
+  default:
+    if (q.op != SYSINFO_NOTIFY_OP_STATUS) {
+      r.status = 1u;
+    }
+    break;
+  }
+  notify_rsp_sync(&r);
+  answer(m, SYSINFO_RSP_NOTIFY, &r, sizeof(r));
 }
 
 /* Kill: the reply says what happened, the client shows it. */
@@ -942,6 +1051,9 @@ static void handle(const ipc_msg_t *m) {
     break;
   case SYSINFO_REQ_DOCK:
     req_dock(m);
+    break;
+  case SYSINFO_REQ_NOTIFY:
+    req_notify(m);
     break;
   case SYSINFO_REQ_KILL:
     req_kill(m);

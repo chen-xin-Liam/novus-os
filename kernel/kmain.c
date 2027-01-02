@@ -64,6 +64,7 @@
 #include "session.h"
 #include "boot_menu.h"
 #include "boot_cfg.h"
+#include "notify_cfg.h"
 #include "nksym.h"
 #include "nkm.h"
 #include "novu_verify.h"
@@ -1636,6 +1637,10 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * leaves the attempt marker set, so the next boot can show a one-line
    * diagnostic instead of guessing. */
   boot_cfg_init();
+
+  /* Notification center: reset runtime queues and load per-app permissions
+   * from /Novus/kernel/core/notify.cfg before any app or shell can post. */
+  notify_cfg_init();
 
   /* M10: adopt the installer payloads staged by the boot stage before the
    * shell asks whether an install is possible. */
