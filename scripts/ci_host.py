@@ -17,6 +17,7 @@ REQUIRED_SHELL = (
     "display-selftest.sh", "irq-selftest.sh", "dwm-selftest.sh", "blkdev-selftest.sh",
 )
 OPTIONAL_SHELL = (
+    "resmon-selftest.sh",
     "boot-cfg-selftest.sh",
     "nuc-selftest.sh", "novusfs-super-selftest.sh", "novusfs-wal-recovery-selftest.sh",
     "novusfs-trim-selftest.sh",
