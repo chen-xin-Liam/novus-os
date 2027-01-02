@@ -408,7 +408,7 @@ fn source_leaf(src: &[u8]) -> &[u8] {
 /// were copied here. Keep it in step with `g_apps`.
 const KNOWN_APPS: &[&str] = &[
     "fileman", "taskman", "settings", "netman", "session", "setup", "nsh", "devmgmt", "novusd",
-    "dwm", "hello", "imgview", "oobe", "browser",
+    "dwm", "hello", "imgview", "pdfview", "oobe", "browser",
     /* 应用套件：与 g_apps 表尾保持同步。 */
     "calc", "notepad", "paint", "charmap", "fontview", "clock", "perfmon", "eventvwr",
     "resmon", "services", "regedit", "diskmgmt", "cleandisk", "cmd", "control", "winver",
@@ -18512,6 +18512,8 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("netreq", super::applets::cmd_netreq),
     ("ftpd", super::applets::cmd_ftpd),
     ("smbd", super::applets::cmd_smbd),
+    ("svcmgr", super::applets::cmd_svcmgr),
+    ("service", super::applets::cmd_svcmgr),
     ("health", super::applets::cmd_health),
     ("getconf", cmd_getconf),
     /* BusyBox-style applets (apps/src/shell/applets.rs). */

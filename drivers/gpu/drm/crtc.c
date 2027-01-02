@@ -18,6 +18,8 @@ static crtc_t  g_crtc[CRTC_MAX_OUTPUTS];
 static UINT32  g_count;
 static UINT32  g_mode = CRTC_MODE_CLONE;
 
+static void crtc_sync_topology(void);
+
 void crtc_init(void) {
   const nd_output_t *outs;
   UINT32 count = 0u;
@@ -28,32 +30,86 @@ void crtc_init(void) {
   outs = nd_outputs(&count);
   for (i = 0; i < count && i < CRTC_MAX_OUTPUTS; i++) {
     crtc_t *c = &g_crtc[g_count];
-    c->index     = g_count;
-    c->available = outs[i].available;
-    c->primary   = outs[i].primary;
-    c->enabled   = outs[i].available;
-    c->width     = outs[i].width;
-    c->height    = outs[i].height;
+    c->index         = g_count;
+    c->available     = outs[i].available;
+    c->primary       = outs[i].primary;
+    c->enabled       = outs[i].primary ? 1u : 0u;
+    c->width         = outs[i].width;
+    c->height        = outs[i].height;
+    c->refresh_mhz   = outs[i].refresh_mhz;
+    c->phys_width    = outs[i].width;
+    c->phys_height   = outs[i].height;
+    c->x             = (g_count == 0u) ? 0 : (INT32)(g_crtc[g_count - 1].x +
+                                                    g_crtc[g_count - 1].width);
+    c->y             = 0;
     g_count++;
   }
+  g_mode = (nd_mm_topology() == ND_MM_MODE_EXTEND) ? CRTC_MODE_EXTEND
+                                                   : CRTC_MODE_CLONE;
+  crtc_sync_topology();
   kputs("[CRTC] outputs=");
   kputs_hex(g_count);
-  kputs(" mode=clone\n");
+  kputs(" mode=");
+  kputs(g_mode == CRTC_MODE_EXTEND ? "extend\n" : "clone\n");
+}
+
+/* Mirror the live topology module into the CRTC table. Display settings can
+ * change mode, enable flags, resolution/refresh or layout at any time; every
+ * syscall-visible read goes through this sync so the compositor never sees a
+ * stale geometry snapshot. */
+static void crtc_sync_topology(void) {
+  UINT32 n = nd_mm_count();
+  UINT32 i;
+
+  g_mode = (nd_mm_topology() == ND_MM_MODE_EXTEND) ? CRTC_MODE_EXTEND
+                                                   : CRTC_MODE_CLONE;
+  for (i = 0u; i < g_count && i < n; i++) {
+    const nd_mm_output_t *mo = nd_mm_output(i);
+    crtc_t               *c = &g_crtc[i];
+
+    if (mo == 0) {
+      continue;
+    }
+    c->available = mo->present;
+    c->primary = mo->primary;
+    c->enabled = (UINT8)(mo->present && mo->enabled ? 1u : 0u);
+    /* The CRTC's width/height are this output's logical mode, which is what
+     * a compositor sizes its per-output target to. nd_mm_view supplies the
+     * viewport origin inside an extended desktop. */
+    c->width = mo->width;
+    c->height = mo->height;
+    c->refresh_mhz = mo->refresh_mhz;
+    c->phys_width = mo->phys_width;
+    c->phys_height = mo->phys_height;
+    c->x = mo->x;
+    c->y = mo->y;
+  }
 }
 
 UINT32 crtc_count(void) { return g_count; }
 
 crtc_t *crtc_get(UINT32 index) {
+  crtc_sync_topology();
   return (index < g_count) ? &g_crtc[index] : 0;
 }
 
-UINT32 crtc_mode(void) { return g_mode; }
+UINT32 crtc_mode(void) {
+  crtc_sync_topology();
+  return g_mode;
+}
 
 void crtc_set_mode(UINT32 mode) {
-  g_mode = (mode == CRTC_MODE_EXTEND) ? CRTC_MODE_EXTEND : CRTC_MODE_CLONE;
+  UINT32 want = (mode == CRTC_MODE_EXTEND) ? ND_MM_MODE_EXTEND
+                                           : ND_MM_MODE_CLONE;
+
+  if (nd_display_set_topology(want) == 0) {
+    g_mode = (mode == CRTC_MODE_EXTEND) ? CRTC_MODE_EXTEND : CRTC_MODE_CLONE;
+  }
+  crtc_sync_topology();
 }
 
 int crtc_wait_vsync(UINT32 index) {
+  crtc_sync_topology();
   if (index >= g_count || !g_crtc[index].enabled) {
     return 0;
   }
@@ -101,6 +157,7 @@ int crtc_present(UINT32 index, UINT32 handle, UINT32 stride,
   int rc;
   crtc_t *c;
 
+  crtc_sync_topology();
   if (index >= g_count || handle == 0u) {
     return -1;
   }

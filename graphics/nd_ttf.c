@@ -19,6 +19,7 @@
 #define TTF_CACHE_N     192u
 #define TTF_MAX_FILE    (32u * 1024u * 1024u)
 #define TTF_MAX_DEPTH   4u
+#define TTF_HINT_MAX   24u /* grid-fit small text only */
 
 /* One cache slot per (codepoint, cell size). Each slot carries the 1bpp
  * cell the bitmap path expects plus a 4-bit antialiased coverage map, so
@@ -61,8 +62,12 @@ typedef struct {
   UINT16       index_loc;
   INT16        ascender;
   char         name[48];
+  UINT8        style;  /* TTF_STYLE_* */
   int          loaded;
 } ttf_face_t;
+
+#define TTF_STYLE_REGULAR 0u
+#define TTF_STYLE_BOLD    1u /* synthetic 1 px horizontal embolden */
 
 static ttf_face_t    g_face;
 static ttf_cache_t   g_cache[TTF_CACHE_N];
@@ -92,6 +97,8 @@ static UINT32 g_px = TTF_EM_PX;
 static UINT8 g_flags[TTF_MAX_POINTS];
 static INT32 g_vx[TTF_MAX_POINTS];
 static INT32 g_vy[TTF_MAX_POINTS];
+static UINT8 g_snapx[TTF_MAX_POINTS];
+static UINT8 g_snapy[TTF_MAX_POINTS];
 
 /* ---------------------------------------------------------------- read */
 
@@ -330,7 +337,11 @@ static UINT32 advance_px(UINT32 gid, UINT32 px) {
   if (aw == 0u) {
     aw = (UINT32)g_face.upem / 2u;
   }
-  return aw * px / g_face.upem;
+  /* Round to nearest pixel instead of truncating. Noto's Latin advances
+   * sit around 9.6 px at a 16 px em; truncating turned every one of them
+   * into 9 px and made Latin words visibly tighter next to 16 px hanzi
+   * whose advance is exact. */
+  return (aw * px + g_face.upem / 2u) / g_face.upem;
 }
 
 /* -------------------------------------------------------------- outline */
@@ -357,6 +368,96 @@ static INT32 map_x(INT16 v) { return to_16((INT32)v); }
 
 static INT32 map_y(INT16 v) {
   return to_16((INT32)g_face.ascender) - to_16((INT32)v);
+}
+
+/* Light autohint for small pixels. An unhinted 12-16 px outline puts the
+ * two edges of a one pixel vertical stem at fractional coordinates, so the
+ * stem arrives as two half-covered grey columns (small text looks washed
+ * out). Straight near-horizontal / near-vertical segments have their
+ * endpoints snapped to the pixel grid before curves are flattened; curves
+ * keep their fractional control points so round shapes stay smooth. This
+ * is the same idea as FreeType's light autohinter, reduced to the integer
+ * geometry this renderer has. */
+static INT32 snap_px16(INT32 v) {
+  if (v >= 0) {
+    return (v + 8) & ~15;
+  }
+  return -(((-v) + 8) & ~15);
+}
+
+static INT16 design_from_x16(INT32 x16) {
+  INT32 d = (x16 * (INT32)g_face.upem) / (INT32)(g_px * 16u);
+  if (d < -32768) d = -32768;
+  if (d > 32767) d = 32767;
+  return (INT16)d;
+}
+
+static INT16 design_from_y16(INT32 y16) {
+  INT32 a = to_16((INT32)g_face.ascender);
+  INT32 d = ((a - y16) * (INT32)g_face.upem) / (INT32)(g_px * 16u);
+  if (d < -32768) d = -32768;
+  if (d > 32767) d = 32767;
+  return (INT16)d;
+}
+
+static INT32 iabs32(INT32 v) { return v < 0 ? -v : v; }
+
+static void grid_fit_small(void) {
+  UINT32 cont;
+  UINT32 start = 0u;
+  INT32  min_len = (INT32)g_face.upem / 8;
+
+  if (g_px > TTF_HINT_MAX || g_face.upem < 64u) {
+    return;
+  }
+  for (cont = 0; cont < g_cont_n; cont++) {
+    UINT32 end = g_cont[cont];
+    UINT32 n;
+    UINT32 i;
+
+    if (start > end || end >= g_pts_n) {
+      break;
+    }
+    n = end - start + 1u;
+    for (i = 0; i < n; i++) {
+      g_snapx[start + i] = 0u;
+      g_snapy[start + i] = 0u;
+    }
+    for (i = 0; i < n; i++) {
+      UINT32 a = start + i;
+      UINT32 b = start + ((i + 1u) % n);
+      INT32  dx;
+      INT32  dy;
+
+      if (g_pts[a].on == 0u || g_pts[b].on == 0u) {
+        continue;
+      }
+      dx = (INT32)g_pts[b].x - (INT32)g_pts[a].x;
+      dy = (INT32)g_pts[b].y - (INT32)g_pts[a].y;
+      if (dx == 0 && dy == 0) {
+        continue;
+      }
+      if (iabs32(dx) * 4 <= iabs32(dy) && iabs32(dy) >= min_len) {
+        g_snapx[a] = 1u;
+        g_snapx[b] = 1u;
+      }
+      if (iabs32(dy) * 4 <= iabs32(dx) && iabs32(dx) >= min_len) {
+        g_snapy[a] = 1u;
+        g_snapy[b] = 1u;
+      }
+    }
+    for (i = 0; i < n; i++) {
+      UINT32 a = start + i;
+
+      if (g_snapx[a] != 0u) {
+        g_pts[a].x = design_from_x16(snap_px16(to_16((INT32)g_pts[a].x)));
+      }
+      if (g_snapy[a] != 0u) {
+        g_pts[a].y = design_from_y16(snap_px16(map_y(g_pts[a].y)));
+      }
+    }
+    start = end + 1u;
+  }
 }
 
 /* Build screen-space edges for one contour. The walk handles the on/off
@@ -835,6 +936,7 @@ static ttf_cache_t *glyph_build(UINT32 cp, UINT32 px, UINT32 *wide) {
     UINT32 gstride = px;      /* one byte of coverage per pixel */
     UINT32 cstride = px / 8u; /* one bit per pixel, MSB leftmost */
 
+    grid_fit_small();
     raster();
     for (row = 0; row < px; row++) {
       UINT32 col;
@@ -845,6 +947,13 @@ static ttf_cache_t *glyph_build(UINT32 cp, UINT32 px, UINT32 *wide) {
          * as the thresholded fallback (one third ink) for the monochrome
          * path. */
         UINT32 cov = g_cov[row][col];
+
+        if (g_face.style == TTF_STYLE_BOLD && col > 0u &&
+            g_cov[row][col - 1u] > cov) {
+          /* Synthetic bold: one extra pixel to the right, at the same
+           * coverage, the way a bold cut thickens a vertical stem. */
+          cov = g_cov[row][col - 1u];
+        }
         UINT32 lev = (cov * 255u + 64u) / 128u;
 
         if (lev != 0u) {
@@ -904,6 +1013,11 @@ UINT32 nd_ttf_glyph_count(void) { return g_face.num_glyphs; }
 /* --------------------------------------------------------------- loading */
 
 int nd_ttf_load_image(const UINT8 *data, UINT64 size, const char *name) {
+  return nd_ttf_load_image_style(data, size, name, ND_TTF_STYLE_REGULAR);
+}
+
+int nd_ttf_load_image_style(const UINT8 *data, UINT64 size, const char *name,
+                            UINT32 style) {
   UINT32 sfnt;
   UINT32 num_tables;
   UINT32 head;
@@ -915,25 +1029,31 @@ int nd_ttf_load_image(const UINT8 *data, UINT64 size, const char *name) {
   UINT32 glyf;
   UINT32 len;
   UINT32 i;
+  ttf_face_t prev;
+
+  /* Keep the previous face intact if this file turns out to be malformed:
+   * a bad drop-in font must never unload the working built-in face. */
+  prev = g_face;
+#define TTF_LOAD_FAIL(rc) do { g_face = prev; return (rc); } while (0)
 
   if (data == 0 || size < 64u || size > TTF_MAX_FILE) {
-    return -1;
+    TTF_LOAD_FAIL(-1);
   }
   sfnt = 0u;
   if ((data[0] == 't' && data[1] == 't' && data[2] == 'c' && data[3] == 'f')) {
     /* Collection: take the first face. */
     if (rd32(data + 4) < 1u) {
       kputs("[FONT] ttc collection is empty\n");
-      return -2;
+      TTF_LOAD_FAIL(-2);
     }
     sfnt = rd32(data + 12);
     if (sfnt + 12u > size) {
       kputs("[FONT] ttc offset outside the file\n");
-      return -2;
+      TTF_LOAD_FAIL(-2);
     }
   }
   if (sfnt + 12u > size) {
-    return -2;
+    TTF_LOAD_FAIL(-2);
   }
   {
     UINT32 tag = rd32(data + sfnt);
@@ -942,22 +1062,23 @@ int nd_ttf_load_image(const UINT8 *data, UINT64 size, const char *name) {
       kputs("[FONT] ");
       kputs(name);
       kputs(": OpenType/CFF outlines are not supported, use a TrueType (.ttf)\n");
-      return -3;
+      TTF_LOAD_FAIL(-3);
     }
     if (tag != 0x00010000u && tag != 0x74726675u /* 'true' */) {
       kputs("[FONT] ");
       kputs(name);
       kputs(": not a TrueType font\n");
-      return -2;
+      TTF_LOAD_FAIL(-2);
     }
   }
   num_tables = rd16(data + sfnt + 4u);
   if (num_tables == 0u || num_tables > 64u) {
-    return -2;
+    TTF_LOAD_FAIL(-2);
   }
   /* Point the lookup helper at this file before reading tables. */
   g_face.file = data;
   g_face.file_size = size;
+  g_face.style = (UINT8)style;
   {
     const UINT8 *dir = data + sfnt;
 
@@ -968,13 +1089,13 @@ int nd_ttf_load_image(const UINT8 *data, UINT64 size, const char *name) {
     kputs("[FONT] ");
     kputs(name);
     kputs(": missing head/maxp\n");
-    return -2;
+    TTF_LOAD_FAIL(-2);
   }
   {
     const UINT8 *h = at(head, 54);
 
     if (h == 0) {
-      return -2;
+      TTF_LOAD_FAIL(-2);
     }
     g_face.upem = rd16(h + 18);
     g_face.index_loc = rd16(h + 50);
@@ -983,18 +1104,18 @@ int nd_ttf_load_image(const UINT8 *data, UINT64 size, const char *name) {
       kputs("[FONT] ");
       kputs(name);
       kputs(": implausible unitsPerEm\n");
-      return -2;
+      TTF_LOAD_FAIL(-2);
     }
   }
   {
     const UINT8 *m = at(maxp, 6);
 
     if (m == 0) {
-      return -2;
+      TTF_LOAD_FAIL(-2);
     }
     g_face.num_glyphs = rd16(m + 4);
     if (g_face.num_glyphs == 0u) {
-      return -2;
+      TTF_LOAD_FAIL(-2);
     }
   }
   {
@@ -1010,13 +1131,13 @@ int nd_ttf_load_image(const UINT8 *data, UINT64 size, const char *name) {
     kputs("[FONT] ");
     kputs(name);
     kputs(": missing hhea/hmtx/cmap/loca/glyf\n");
-    return -2;
+    TTF_LOAD_FAIL(-2);
   }
   {
     const UINT8 *h = at(hhea, 36);
 
     if (h == 0) {
-      return -2;
+      TTF_LOAD_FAIL(-2);
     }
     g_face.ascender = rds16(h + 4);
     g_face.num_hm = rd16(h + 34);
@@ -1036,8 +1157,7 @@ int nd_ttf_load_image(const UINT8 *data, UINT64 size, const char *name) {
     kputs("[FONT] ");
     kputs(name);
     kputs(": no Unicode cmap (format 4 or 12)\n");
-    g_face.loaded = 0;
-    return -4;
+    TTF_LOAD_FAIL(-4);
   }
   for (i = 0; i < TTF_CACHE_N; i++) {
     g_cache[i].cp = 0u;
@@ -1054,5 +1174,6 @@ int nd_ttf_load_image(const UINT8 *data, UINT64 size, const char *name) {
     }
     g_face.name[n] = '\0';
   }
+#undef TTF_LOAD_FAIL
   return 0;
 }

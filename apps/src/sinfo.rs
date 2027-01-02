@@ -38,8 +38,37 @@ pub const RSP_TUNE: u16 = 0x032A;
 
 pub const REQ_DOCK: u16 = 0x0327;
 pub const RSP_DOCK: u16 = 0x0328;
+pub const REQ_HOTKEYS: u16 = 0x032B;
+pub const RSP_HOTKEYS: u16 = 0x032C;
+pub const REQ_DISPLAY_CFG: u16 = 0x032F;
+pub const RSP_DISPLAY_CFG: u16 = 0x0330;
+pub const REQ_DISPLAY_MODES: u16 = 0x0331;
+pub const RSP_DISPLAY_MODES: u16 = 0x0332;
+
+/* Multi-monitor control ops (kernel/sysinfo.h). */
+pub const DCFG_OP_QUERY: u32 = 0;
+pub const DCFG_OP_SET_TOPOLOGY: u32 = 1;
+pub const DCFG_OP_ENABLE: u32 = 2;
+pub const DCFG_OP_SET_PRIMARY: u32 = 3;
+pub const DCFG_OP_SET_RESOLUTION: u32 = 4;
+pub const DCFG_OP_SET_POSITION: u32 = 5;
+pub const DCFG_OP_PLACE: u32 = 6;
+pub const DCFG_OP_AUTO_LAYOUT: u32 = 7;
+pub const DCFG_OP_RESET: u32 = 8;
+pub const DTOP_CLONE: u32 = 0;
+pub const DTOP_EXTEND: u32 = 1;
+pub const DREL_RIGHT: u32 = 0;
+pub const DREL_LEFT: u32 = 1;
+pub const DREL_ABOVE: u32 = 2;
+pub const DREL_BELOW: u32 = 3;
+pub const DFLAG_DIGITAL: u16 = 0x0001;
+pub const DFLAG_PRIMARY: u16 = 0x0002;
+pub const DFLAG_ENABLED: u16 = 0x0004;
+pub const DFLAG_AVAILABLE: u16 = 0x0008;
 pub const REQ_MONITOR: u16 = 0x0325;
 pub const RSP_MONITOR: u16 = 0x0326;
+pub const REQ_NOTIFY: u16 = 0x032D;
+pub const RSP_NOTIFY: u16 = 0x032E;
 
 pub const MONITOR_CPUS: usize = 4;
 
@@ -122,6 +151,94 @@ impl DisplayOut {
 
 pub fn display(port: u64) -> Option<Display> {
     query(port, REQ_DISPLAY, &[], RSP_DISPLAY)?.read::<Display>()
+}
+
+/* ---- multi-monitor configuration ------------------------------------- */
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DisplayCfgOut {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+    pub mode_count: u32,
+    pub x: i16,
+    pub y: i16,
+    pub flags: u16,
+    pub pad: u16,
+}
+
+impl DisplayCfgOut {
+    pub fn digital(&self) -> bool { self.flags & DFLAG_DIGITAL != 0 }
+    pub fn primary(&self) -> bool { self.flags & DFLAG_PRIMARY != 0 }
+    pub fn enabled(&self) -> bool { self.flags & DFLAG_ENABLED != 0 }
+    pub fn available(&self) -> bool { self.flags & DFLAG_AVAILABLE != 0 }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DisplayCfg {
+    pub status: u32,
+    pub topology: u32,
+    pub count: u32,
+    pub desktop_width: u32,
+    pub desktop_height: u32,
+    pub out: [DisplayCfgOut; 4],
+}
+
+#[repr(C)]
+struct DisplayCfgReq {
+    op: u32,
+    index: u32,
+    a: u32,
+    b: u32,
+    c: u32,
+}
+
+#[repr(C)]
+struct DisplayModesReq {
+    index: u32,
+    offset: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+}
+
+pub const DISPLAY_MODE_PAGE: usize = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DisplayModes {
+    pub status: u32,
+    pub index: u32,
+    pub total: u32,
+    pub selected_width: u32,
+    pub selected_height: u32,
+    pub selected_refresh_mhz: u32,
+    pub modes: [DisplayMode; DISPLAY_MODE_PAGE],
+}
+
+const _: () = assert!(core::mem::size_of::<DisplayCfg>() <= 128);
+const _: () = assert!(core::mem::size_of::<DisplayModes>() <= 128);
+
+/// Query or mutate the display topology. `op` is DCFG_OP_*, the rest are
+/// op-specific integers (output index, width/height/refresh, x/y or rel).
+pub fn display_cfg(port: u64, op: u32, index: u32, a: u32, b: u32, c: u32)
+    -> Option<DisplayCfg> {
+    let req = DisplayCfgReq { op, index, a, b, c };
+    query(port, REQ_DISPLAY_CFG, ipc::bytes_of(&req), RSP_DISPLAY_CFG)?
+        .read::<DisplayCfg>()
+}
+
+/// Fetch one page (8 entries) of the mode list of output `index`.
+pub fn display_modes(port: u64, index: u32, offset: u32) -> Option<DisplayModes> {
+    let req = DisplayModesReq { index, offset };
+    query(port, REQ_DISPLAY_MODES, ipc::bytes_of(&req), RSP_DISPLAY_MODES)?
+        .read::<DisplayModes>()
 }
 
 /* ---- device manager --------------------------------------------------- */
@@ -410,6 +527,115 @@ pub fn set_dock(port: u64, id: u8, value: u32) -> Option<DockConfig> {
     };
 
     query(port, REQ_DOCK, ipc::bytes_of(&req), RSP_DOCK)?.read()
+}
+
+pub const HOTKEY_ACTIONS: usize = 7;
+pub const HOTKEY_SLOTS: usize = 8;
+pub const HOTKEY_OP_QUERY: u32 = 0;
+pub const HOTKEY_OP_SET: u32 = 1;
+pub const HOTKEY_OP_RESET_ACTION: u32 = 2;
+pub const HOTKEY_OP_RESET_ALL: u32 = 3;
+pub const HOTKEY_OP_CAPTURE: u32 = 4;
+pub const HOTKEY_OK: u32 = 0;
+pub const HOTKEY_EINVAL: u32 = 1;
+pub const HOTKEY_ECONFLICT: u32 = 2;
+pub const HOTKEY_EBADACTION: u32 = 3;
+pub const HOTKEY_NO_CONFLICT: u32 = 0xFFFF_FFFF;
+
+pub const HOTKEY_LAUNCHER: usize = 0;
+pub const HOTKEY_CLOSE_WINDOW: usize = 1;
+pub const HOTKEY_WINDOW_NEXT: usize = 2;
+pub const HOTKEY_WINDOW_PREV: usize = 3;
+pub const HOTKEY_SHOW_DESKTOP: usize = 4;
+pub const HOTKEY_PREVIEW: usize = 5;
+pub const HOTKEY_IME_TOGGLE: usize = 6;
+
+pub const MOD_SHIFT: u8 = 0x01;
+pub const MOD_CTRL: u8 = 0x02;
+pub const MOD_ALT: u8 = 0x04;
+
+/// Global hotkey table (sysinfo_hotkey_rsp_t).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Hotkeys {
+    pub status: u32,
+    pub conflict: u32,
+    pub version: u32,
+    pub capture: u32,
+    pub count: u32,
+    pub key: [u32; HOTKEY_SLOTS],
+    pub mods: [u32; HOTKEY_SLOTS],
+    pub enabled: [u32; HOTKEY_SLOTS],
+}
+
+const _: () = assert!(core::mem::size_of::<Hotkeys>() <= 128);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HotkeyReq {
+    op: u32,
+    action: u32,
+    key: u32,
+    mods: u32,
+    enabled: u32,
+}
+
+fn hotkey_query(port: u64, req: HotkeyReq) -> Option<Hotkeys> {
+    query(port, REQ_HOTKEYS, ipc::bytes_of(&req), RSP_HOTKEYS)?.read()
+}
+
+/// Current hotkey table.
+pub fn hotkeys(port: u64) -> Option<Hotkeys> {
+    hotkey_query(port, HotkeyReq {
+        op: HOTKEY_OP_QUERY,
+        action: 0,
+        key: 0,
+        mods: 0,
+        enabled: 0,
+    })
+}
+
+/// Rebind or disable one action. The reply status says HOTKEY_OK,
+/// HOTKEY_EINVAL or HOTKEY_ECONFLICT; on conflict `conflict` names the
+/// action that already owns the chord.
+pub fn hotkey_set(port: u64, action: u32, key: u32, mods: u8, enabled: bool) -> Option<Hotkeys> {
+    hotkey_query(port, HotkeyReq {
+        op: HOTKEY_OP_SET,
+        action,
+        key,
+        mods: mods as u32,
+        enabled: enabled as u32,
+    })
+}
+
+pub fn hotkey_reset(port: u64, action: u32) -> Option<Hotkeys> {
+    hotkey_query(port, HotkeyReq {
+        op: HOTKEY_OP_RESET_ACTION,
+        action,
+        key: 0,
+        mods: 0,
+        enabled: 0,
+    })
+}
+
+pub fn hotkey_reset_all(port: u64) -> Option<Hotkeys> {
+    hotkey_query(port, HotkeyReq {
+        op: HOTKEY_OP_RESET_ALL,
+        action: 0,
+        key: 0,
+        mods: 0,
+        enabled: 0,
+    })
+}
+
+pub fn hotkey_capture(port: u64, on: bool) -> Option<Hotkeys> {
+    hotkey_query(port, HotkeyReq {
+        op: HOTKEY_OP_CAPTURE,
+        action: 0,
+        key: 0,
+        mods: 0,
+        enabled: on as u32,
+    })
 }
 
 pub const MODE_LIGHT: u32 = 0;
@@ -938,4 +1164,313 @@ fn tune_req(port: u64, pid: u64, id: u8, set: u8, value: u16) -> Option<TuneRsp>
     p[9] = set;
     p[10..12].copy_from_slice(&value.to_le_bytes());
     query(port, REQ_TUNE, &p, RSP_TUNE)?.read::<TuneRsp>()
+}
+
+/* ---- notification center ---------------------------------------------- */
+
+pub const NOTIFY_APP_MAX: usize = 10;
+pub const NOTIFY_OP_POST: u8 = 0;
+pub const NOTIFY_OP_HISTORY: u8 = 1;
+pub const NOTIFY_OP_APPS: u8 = 2;
+pub const NOTIFY_OP_SET_PERM: u8 = 3;
+pub const NOTIFY_OP_MARK_READ: u8 = 4;
+pub const NOTIFY_OP_MARK_ALL: u8 = 5;
+pub const NOTIFY_OP_CLEAR: u8 = 6;
+pub const NOTIFY_OP_RESET_PERMS: u8 = 7;
+pub const NOTIFY_OP_STATUS: u8 = 8;
+pub const NOTIFY_KIND_STATUS: u8 = 0;
+pub const NOTIFY_KIND_HIST: u8 = 1;
+pub const NOTIFY_KIND_APPS: u8 = 2;
+pub const NOTIFY_PERM_ALLOW: u8 = 0;
+pub const NOTIFY_PERM_SILENT: u8 = 1;
+pub const NOTIFY_PERM_DENY: u8 = 2;
+
+pub const NOTIFY_APP_SYSTEM: u8 = 0;
+pub const NOTIFY_APP_FILEMAN: u8 = 1;
+pub const NOTIFY_APP_TASKMAN: u8 = 2;
+pub const NOTIFY_APP_SETTINGS: u8 = 3;
+pub const NOTIFY_APP_NETMAN: u8 = 4;
+pub const NOTIFY_APP_NSH: u8 = 5;
+pub const NOTIFY_APP_DEVGMNT: u8 = 6;
+pub const NOTIFY_APP_BROWSER: u8 = 7;
+pub const NOTIFY_APP_INSTALL: u8 = 8;
+pub const NOTIFY_APP_SECURITY: u8 = 9;
+
+/// One app's notification permission (sysinfo_notify_perm_t, 56 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NotifyPerm {
+    pub app: u8,
+    pub mode: u8,
+    pub unread: u16,
+    pub key: [u8; 12],
+    pub zh: [u8; 20],
+    pub en: [u8; 20],
+}
+
+impl NotifyPerm {
+    pub const EMPTY: NotifyPerm = NotifyPerm {
+        app: 0,
+        mode: 0,
+        unread: 0,
+        key: [0; 12],
+        zh: [0; 20],
+        en: [0; 20],
+    };
+
+    pub fn key(&self) -> &str {
+        named(&self.key)
+    }
+
+    pub fn zh(&self) -> &str {
+        named(&self.zh)
+    }
+
+    pub fn en(&self) -> &str {
+        named(&self.en)
+    }
+
+    pub fn label(&self, zh: bool) -> &str {
+        if zh {
+            named(&self.zh)
+        } else {
+            named(&self.en)
+        }
+    }
+}
+
+/// One history record (sysinfo_notify_rec_t, 116 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NotifyRec {
+    pub id: u16,
+    pub app: u8,
+    pub flags: u8,
+    pub time_hm: u16,
+    pub pad: u16,
+    pub title: [u8; 44],
+    pub body: [u8; 64],
+}
+
+impl NotifyRec {
+    pub fn empty() -> NotifyRec {
+        NotifyRec {
+            id: 0,
+            app: 0,
+            flags: 0,
+            time_hm: 0xFFFF,
+            pad: 0,
+            title: [0; 44],
+            body: [0; 64],
+        }
+    }
+
+    pub fn read(&self) -> bool {
+        (self.flags & 1) != 0
+    }
+
+    pub fn title(&self) -> &str {
+        named(&self.title)
+    }
+
+    pub fn body(&self) -> &str {
+        named(&self.body)
+    }
+}
+
+#[repr(C)]
+struct NotifyReq {
+    op: u8,
+    app: u8,
+    mode: u8,
+    pad: u8,
+    index: u16,
+    id: u16,
+    time_hm: u16,
+    pad2: u16,
+    title: [u8; 40],
+    body: [u8; 60],
+}
+
+const _: () = assert!(core::mem::size_of::<NotifyReq>() == 112);
+
+/// Reply to one notification request (128 bytes). `data` holds one
+/// NotifyRec when kind == HIST, or up to two packed permission records when
+/// kind == APPS.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NotifyRsp {
+    pub kind: u8,
+    pub status: u8,
+    pub total: u8,
+    pub n: u8,
+    pub version: u32,
+    pub unread: u32,
+    pub data: [u8; 116],
+}
+
+const _: () = assert!(core::mem::size_of::<NotifyRsp>() == 128);
+
+impl NotifyRsp {
+    pub fn rec(&self) -> Option<NotifyRec> {
+        if self.kind != NOTIFY_KIND_HIST || self.n == 0 {
+            return None;
+        }
+        let d = &self.data;
+
+        Some(NotifyRec {
+            id: u16::from_le_bytes([d[0], d[1]]),
+            app: d[2],
+            flags: d[3],
+            time_hm: u16::from_le_bytes([d[4], d[5]]),
+            pad: 0,
+            title: copy_arr::<44>(d, 8),
+            body: copy_arr::<64>(d, 52),
+        })
+    }
+
+    pub fn perm(&self, i: usize) -> Option<NotifyPerm> {
+        if self.kind != NOTIFY_KIND_APPS || i >= self.n as usize || i >= 2 {
+            return None;
+        }
+        let off = i * 56;
+        if off + 56 > self.data.len() {
+            return None;
+        }
+        let d = &self.data[off..off + 56];
+
+        Some(NotifyPerm {
+            app: d[0],
+            mode: d[1],
+            unread: u16::from_le_bytes([d[2], d[3]]),
+            key: copy_arr::<12>(d, 4),
+            zh: copy_arr::<20>(d, 16),
+            en: copy_arr::<20>(d, 36),
+        })
+    }
+}
+
+fn copy_arr<const N: usize>(src: &[u8], off: usize) -> [u8; N] {
+    let mut out = [0u8; N];
+
+    if off < src.len() {
+        let n = core::cmp::min(N, src.len() - off);
+
+        out[..n].copy_from_slice(&src[off..off + n]);
+    }
+    out
+}
+
+fn put_text(dst: &mut [u8], src: &str) {
+    let mut n = 0usize;
+
+    for i in 0..dst.len() {
+        dst[i] = 0;
+    }
+    if dst.is_empty() {
+        return;
+    }
+    for ch in src.chars() {
+        let l = ch.len_utf8();
+
+        if n + l >= dst.len() {
+            break;
+        }
+        let mut b = [0u8; 4];
+
+        ch.encode_utf8(&mut b);
+        dst[n..n + l].copy_from_slice(&b[..l]);
+        n += l;
+    }
+}
+
+fn notify_req(port: u64, req: &NotifyReq) -> Option<NotifyRsp> {
+    query(port, REQ_NOTIFY, ipc::bytes_of(req), RSP_NOTIFY)?.read::<NotifyRsp>()
+}
+
+fn notify_empty_req(op: u8) -> NotifyReq {
+    NotifyReq {
+        op,
+        app: 0,
+        mode: 0,
+        pad: 0,
+        index: 0,
+        id: 0,
+        time_hm: 0xFFFF,
+        pad2: 0,
+        title: [0; 40],
+        body: [0; 60],
+    }
+}
+
+/// Post a notification to the center. `time_hm` is hours * 60 + minutes
+/// (0xFFFF when no RTC is available). `status` mirrors ND_NOTIFY_*:
+/// 0 popup+history, 1 silent history, 2 denied, 3 invalid.
+pub fn notify_post(
+    port: u64,
+    app: u8,
+    title: &str,
+    body: &str,
+    time_hm: u16,
+) -> Option<NotifyRsp> {
+    let mut req = notify_empty_req(NOTIFY_OP_POST);
+
+    req.app = app;
+    req.time_hm = time_hm;
+    put_text(&mut req.title, title);
+    put_text(&mut req.body, body);
+    notify_req(port, &req)
+}
+
+pub fn notify_history(port: u64, index: u16) -> Option<NotifyRsp> {
+    let mut req = notify_empty_req(NOTIFY_OP_HISTORY);
+
+    req.index = index;
+    notify_req(port, &req)
+}
+
+pub fn notify_apps(port: u64, index: u16) -> Option<NotifyRsp> {
+    let mut req = notify_empty_req(NOTIFY_OP_APPS);
+
+    req.index = index;
+    notify_req(port, &req)
+}
+
+pub fn notify_set_perm(port: u64, app: u8, mode: u8) -> Option<NotifyRsp> {
+    let mut req = notify_empty_req(NOTIFY_OP_SET_PERM);
+
+    req.app = app;
+    req.mode = mode;
+    notify_req(port, &req)
+}
+
+pub fn notify_mark_read(port: u64, id: u16) -> Option<NotifyRsp> {
+    let mut req = notify_empty_req(NOTIFY_OP_MARK_READ);
+
+    req.id = id;
+    notify_req(port, &req)
+}
+
+pub fn notify_mark_all_read(port: u64) -> Option<NotifyRsp> {
+    let req = notify_empty_req(NOTIFY_OP_MARK_ALL);
+
+    notify_req(port, &req)
+}
+
+pub fn notify_clear_history(port: u64) -> Option<NotifyRsp> {
+    let req = notify_empty_req(NOTIFY_OP_CLEAR);
+
+    notify_req(port, &req)
+}
+
+pub fn notify_reset_perms(port: u64) -> Option<NotifyRsp> {
+    let req = notify_empty_req(NOTIFY_OP_RESET_PERMS);
+
+    notify_req(port, &req)
+}
+
+pub fn notify_status(port: u64) -> Option<NotifyRsp> {
+    let req = notify_empty_req(NOTIFY_OP_STATUS);
+
+    notify_req(port, &req)
 }

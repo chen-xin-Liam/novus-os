@@ -587,6 +587,18 @@ impl State {
              * already up it drains the slot on its next idle poll and swaps the
              * picture, so the second double-click is not a no-op. */
             if let Some(app) = openwith::app_for(row.name()) {
+                if app == openwith::PDFVIEWER {
+                    self.status = if !launch::put(app, text.as_bytes()) {
+                        "无法把路径交给 PDF 查看器"
+                    } else {
+                        match sinfo::spawn_name(port, app) {
+                            Some(0) => "已用 PDF 查看器打开",
+                            Some(-100) => "PDF 查看器已在运行，正在换页",
+                            _ => "无法启动 PDF 查看器",
+                        }
+                    };
+                    return;
+                }
                 self.status = if !launch::put(app, text.as_bytes()) {
                     "无法把路径交给看图"
                 } else {
@@ -1599,6 +1611,8 @@ fn kind_label(st: &State, r: &Row) -> &'static str {
             ui::l("文件夹", "Folder")
         } else if openwith::is_exe(r.name()) {
             ui::l("应用程序", "Application")
+        } else if openwith::ext_is(r.name(), "pdf") {
+            ui::l("PDF 文档", "PDF document")
         } else if openwith::app_for(r.name()).is_some() {
             if is_video_name(r.name()) {
                 ui::l("视频", "Video")
@@ -1645,6 +1659,9 @@ fn short_tag(st: &State, r: &Row) -> &'static str {
         if openwith::is_exe(r.name()) {
             return "EXE";
         }
+        if openwith::ext_is(r.name(), "pdf") {
+            return "PDF";
+        }
         if openwith::app_for(r.name()).is_some() {
             return if is_video_name(r.name()) { "VID" } else { "IMG" };
         }
@@ -1674,6 +1691,8 @@ fn icon_color(st: &State, r: &Row) -> u32 {
             ui::warn()
         } else if openwith::is_exe(r.name()) {
             ui::accent()
+        } else if openwith::ext_is(r.name(), "pdf") {
+            ui::danger()
         } else if openwith::app_for(r.name()).is_some() {
             ui::good()
         } else if ext_in(r.name(), &["zip", "gz", "tar", "xz", "7z", "rar"]) {

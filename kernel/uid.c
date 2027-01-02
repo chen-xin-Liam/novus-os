@@ -86,6 +86,13 @@ UINT32 uid_caps_for(const char *name) {
      * only unlocks the console path. */
     return caps | UID_CAP_GPU | UID_CAP_DIAG | UID_CAP_TIME | UID_CAP_SESSION;
   }
+  /* The service manager controls background services through SYS_SVCMGR,
+   * which is capability-gated by DIAG. */
+  if (name[0] == 's' && name[1] == 'e' && name[2] == 'r' && name[3] == 'v' &&
+      name[4] == 'i' && name[5] == 'c' && name[6] == 'e' && name[7] == 's' &&
+      name[8] == '\0') {
+    return caps | UID_CAP_DIAG;
+  }
   /* The JPEG viewer decodes into its own vmem objects: the pixel buffer and
    * the decoder scratch both come from SYS_VMEM_ALLOC / SYS_VMEM_MAP, and
    * svc.c serves those only to a UID holding the graphics capability (see

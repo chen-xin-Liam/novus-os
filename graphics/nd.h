@@ -24,6 +24,7 @@
 
 #include "uefi.h"
 #include "nd_input.h"
+#include "nd_multimon.h"
 
 /* ---- colours ---------------------------------------------------------- */
 
@@ -174,6 +175,10 @@ typedef struct {
   UINT32 pref_height;
   UINT64 fb_phys;
   UINT64 fb_size;
+  UINT32 refresh_mhz;      /* current timing refresh, 0 unknown (GOP has none) */
+  UINT32 pref_refresh_mhz; /* EDID preferred timing refresh */
+  UINT32 mode_count;       /* selectable timings captured at boot */
+  nd_mode_t modes[ND_MM_MAX_MODES];
 } nd_output_t;
 
 /* The outputs the firmware offered, primary first. */
@@ -183,6 +188,23 @@ const nd_output_t *nd_outputs(UINT32 *count);
  * converted when the two framebuffers use a different byte order, and the
  * copy is clipped to the smaller output. */
 void nd_mirror_rect(nd_rect_t r);
+
+/* ---- multi-monitor topology ------------------------------------------ */
+/* Query the live topology/modes with the nd_mm_* functions in
+ * nd_multimon.h. These wrappers apply a change to the HAL: they update the
+ * topology module, resize the logical desktop canvas when needed (extend
+ * mode / primary resolution change), bind secondary scanouts on first enable,
+ * and force a full present. Each returns 0 on success, -1 when the request is
+ * rejected or a framebuffer cannot be bound. */
+int nd_display_set_topology(UINT32 mode);          /* ND_MM_MODE_CLONE/EXTEND */
+int nd_display_enable_output(UINT32 index, int enabled);
+int nd_display_set_primary(UINT32 index);
+int nd_display_set_resolution(UINT32 index, UINT32 w, UINT32 h,
+                              UINT32 refresh_mhz);
+int nd_display_set_position(UINT32 index, INT32 x, INT32 y);
+int nd_display_place_output(UINT32 index, UINT32 rel); /* ND_MM_REL_* */
+int nd_display_auto_layout(void);
+int nd_display_reset_topology(void); /* primary only, clone, native modes */
 
 /* Boot stage, before ExitBootServices: read the current GOP mode and keep
  * the numbers. Returns 1 when a usable linear framebuffer was found. */
@@ -521,6 +543,11 @@ void nd_blit_alpha(nd_surface_t *dst, INT32 x, INT32 y,
 #define ND_GLYPH_H 7
 #define ND_FONT_ADV 6
 #define ND_FONT_LINE 9
+/* Row where the 5x7 ASCII bitmap starts inside the shared 16-row text
+ * cell. Row 13 is the cap bottom, the same baseline Unifont's 8x16 Latin
+ * uses; the old flush-bottom placement (row 15) made mixed text look
+ * like the Latin half had slipped downwards. */
+#define ND_BITMAP_ASCII_TOP 7u
 
 /* Everything outside ASCII is a 16x16 (full width) or 8x16 (half width)
  * bitmap from the generated Unicode table: one height, independent of the
@@ -603,6 +630,11 @@ int nd_demo_ready(void);
  * coordinates, as nd_input produced them). */
 void nd_demo_dispatch(const nd_event_t *ev);
 
+/* Shell custom overlay layer (notification toasts/center): painted above
+ * client windows, and hit-tested before windows so clicks reach the cards. */
+void nd_demo_paint_overlay(nd_rect_t clip);
+int nd_demo_overlay_hit(INT32 x, INT32 y);
+
 /* 1 while the shell's focused widget is a text field (the start menu's search
  * box). Keystrokes follow the focused window, and focus only ever moved when
  * another window was clicked, so a card opened over a terminal took the click,
@@ -621,6 +653,11 @@ int nd_demo_escape(void);
  * toggle (0 before the desktop is ready). */
 int nd_demo_launcher_toggle(void);
 
+/* Global shortcut preview card (Ctrl+Alt+K by default): opens the card that
+ * lists every action and its live key chord, or closes it when already up.
+ * Returns 1 when the shell handled the toggle. */
+int nd_demo_hotkey_toggle(void);
+
 /* Take the shell's pending damage rectangle, 1 when there is one. */
 int nd_demo_take_damage(nd_rect_t *out);
 /* Append the shell's damage to `out` instead of collapsing it into one box.
@@ -634,7 +671,6 @@ void nd_demo_paint(nd_rect_t clip);
 /* Repaint shell overlays that must sit above client windows (the media
  * hotplug mount/unplug toast). The WM calls this after ng_render_overlay()
  * in its compositor; the bare display path calls it from nd_demo_paint(). */
-void nd_demo_paint_overlay(nd_rect_t clip);
 
 /* Replace the desktop's bottom-left status line. Used for a one-off pointer
  * verdict that has to survive the splash going away. */

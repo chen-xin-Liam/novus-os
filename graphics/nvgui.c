@@ -1755,6 +1755,16 @@ static void icon_glyph(nd_surface_t *s, INT32 cx, INT32 cy, INT32 b,
       nd_hline(s, cx - 1, cx + 1, cy + h + 1, c);
     }
     break;
+  case NG_ICON_NOTIFY:
+    /* A bell: top knob, dome body, flared rim and clapper. Filled so it
+     * stays legible at the dock's small tray size; the unread count badge
+     * is painted by the shell overlay next to it. */
+    nd_fill_circle(s, cx, cy - h + 2, 2, c);
+    nd_fill_ellipse(s, cx, cy - 1, h - 3, h - 2, c);
+    nd_fill_rect(s, nd_rect(cx - h + 1, cy + h - 6, b - 2, 3), c);
+    nd_fill_circle(s, cx, cy + h - 9, 2, c);
+    nd_hline(s, cx - h + 3, cx + h - 3, cy + h - 3, c);
+    break;
   default:
     break;
   }

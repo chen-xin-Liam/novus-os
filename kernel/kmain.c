@@ -64,6 +64,8 @@
 #include "session.h"
 #include "boot_menu.h"
 #include "boot_cfg.h"
+#include "hotkey_cfg.h"
+#include "notify_cfg.h"
 #include "nksym.h"
 #include "nkm.h"
 #include "novu_verify.h"
@@ -77,6 +79,9 @@
 #include "pe.h"
 /* M5: NovusDisplay and the GUI widget library. */
 #include "nd.h"
+/* Embedded default outline face, provided by graphics/nd_font_builtin.S. */
+extern const UINT8 g_nd_builtin_sans[];
+extern const UINT8 g_nd_builtin_sans_end[];
 #include "nd_input.h"
 #include "con.h"
 #include "fbcon.h"
@@ -85,6 +90,7 @@
 /* M6: kernel-assisted IPC and the Novus-WM window manager. */
 #include "ipc.h"
 #include "svc.h"
+#include "service_mgr.h"
 #include "uid.h"
 #include "nwm.h"
 #include "apps.h"
@@ -823,8 +829,12 @@ static int adopt_live_root(void) {
         : status == NOVUSFS_MERKLE_MISMATCH ? "MISMATCH\n"
         : status == NOVUSFS_MERKLE_NOT_BUILT ? "NOT BUILT\n"
                                              : "UNREADABLE\n");
+  nd_font_set_builtin_face(g_nd_builtin_sans,
+                           (UINT64)(g_nd_builtin_sans_end -
+                                    g_nd_builtin_sans));
   nd_font_load_from(&g_livefs);
   (void)nd_font_load_ttf(&g_livefs);
+  nd_font_init_builtin(&g_livefs);
   nd_icon_init(&g_livefs);
   novusfs_set_root(&g_livefs);
   novus_timeline("live root");
@@ -1421,8 +1431,12 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * Then look for an outline face in /Novus/font: when one is present it
    * takes over drawing, and the bitmap table stays as the fallback for
    * codepoints that face does not cover. */
+  nd_font_set_builtin_face(g_nd_builtin_sans,
+                           (UINT64)(g_nd_builtin_sans_end -
+                                    g_nd_builtin_sans));
   nd_font_load_from(novusfs_root());
   (void)nd_font_load_ttf(novusfs_root());
+  nd_font_init_builtin(novusfs_root());
   /* Shell icons: the built-in ICO set is in the loader already; telling
    * the decoder where the system partition is lets a user icon dropped
    * into /Novus/icons override one of them. */
@@ -1636,6 +1650,14 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * leaves the attempt marker set, so the next boot can show a one-line
    * diagnostic instead of guessing. */
   boot_cfg_init();
+  service_mgr_init();
+  /* Load persisted global hotkey bindings before the WM and shell start
+   * matching keys against them. */
+  hotkey_cfg_init();
+
+  /* Notification center: reset runtime queues and load per-app permissions
+   * from /Novus/kernel/core/notify.cfg before any app or shell can post. */
+  notify_cfg_init();
 
   /* M10: adopt the installer payloads staged by the boot stage before the
    * shell asks whether an install is possible. */
@@ -1700,6 +1722,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
       session_init();
       novus_timeline("session init");
       klog_emit(KLOG_INFO, "[BOOT] session started");
+      service_mgr_autostart();
       g_console_session = 1;
       {
         int rc = apps_launch_name("nsh");
@@ -1795,6 +1818,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
         devtab_refresh();
         novus_timeline("network probes done");
         klog_emit(KLOG_INFO, "[BOOT] session and network ready");
+        service_mgr_autostart();
 
 
         if (install_mode) {
@@ -1934,6 +1958,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
     novus_timeline("session init");
     vga_boot_status("session", "console");
     klog_emit(KLOG_INFO, "[BOOT] server edition: text console ready (VGA text + serial)");
+    service_mgr_autostart();
     if (session_live()) {
       klog_emit(KLOG_INFO, "[BOOT] session: live medium, shell runs as root");
     } else if (session_logged_in()) {

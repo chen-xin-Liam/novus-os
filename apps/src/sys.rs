@@ -119,7 +119,7 @@ pub fn transport_call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
 pub fn is_transport(nr: u64) -> bool {
     matches!(nr, 1 | 2 | 4 | 5 | 6 | 7 | 27 | 38 | 40 |
                  44 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 59 |
-                 60 | 66 | 67 | 83 | 84 | 85 | 86 | 87 | 88)
+                 60 | 66 | 67 | 83 | 84 | 85 | 86 | 87 | 88 | 90)
 }
 
 /// One operation, by whichever path it travels on.
@@ -254,6 +254,98 @@ pub fn smbd_status(status: &mut SmbdStatus) -> i64 {
     )
 }
 
+/* ---- self-hosted service manager (SYS_SVCMGR) ---- */
+pub const SVCMGR_STATE_STOPPED: u32 = 0;
+pub const SVCMGR_STATE_RUNNING: u32 = 1;
+pub const SVCMGR_STATE_FAILED: u32 = 2;
+pub const SVCMGR_OK: i64 = 0;
+pub const SVCMGR_EFAIL: i64 = -1;
+pub const SVCMGR_EINVAL: i64 = -2;
+pub const SVCMGR_EBUSY: i64 = -9;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SvcMgrStatus {
+    pub index: u32,
+    pub state: u32,
+    pub autostart: u32,
+    pub port: u32,
+    pub pid: u32,
+    pub starts: u32,
+    pub stops: u32,
+    pub failures: u32,
+    pub last_error: i32,
+    pub activity: u32,
+    pub name: [u8; 16],
+    pub desc: [u8; 48],
+}
+
+impl Default for SvcMgrStatus {
+    fn default() -> Self {
+        Self {
+            index: 0,
+            state: 0,
+            autostart: 0,
+            port: 0,
+            pid: 0,
+            starts: 0,
+            stops: 0,
+            failures: 0,
+            last_error: 0,
+            activity: 0,
+            name: [0u8; 16],
+            desc: [0u8; 48],
+        }
+    }
+}
+
+const _: [(); 104] = [(); core::mem::size_of::<SvcMgrStatus>()];
+
+impl SvcMgrStatus {
+    pub fn name_bytes(&self) -> &[u8] {
+        let n = self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len());
+        &self.name[..n]
+    }
+    pub fn desc_bytes(&self) -> &[u8] {
+        let n = self.desc.iter().position(|&b| b == 0).unwrap_or(self.desc.len());
+        &self.desc[..n]
+    }
+}
+
+pub fn svcmgr_count() -> i64 {
+    call(90, 0, 0, 0, 0)
+}
+
+pub fn svcmgr_status(index: u32, status: &mut SvcMgrStatus) -> i64 {
+    call(
+        90,
+        1,
+        index as u64,
+        status as *mut SvcMgrStatus as u64,
+        core::mem::size_of::<SvcMgrStatus>() as u64,
+    )
+}
+
+pub fn svcmgr_start(index: u32, port: u16) -> i64 {
+    call(90, 2, index as u64, port as u64, 0)
+}
+
+pub fn svcmgr_stop(index: u32) -> i64 {
+    call(90, 3, index as u64, 0, 0)
+}
+
+pub fn svcmgr_set_autostart(index: u32, on: bool) -> i64 {
+    call(90, 4, index as u64, if on { 1 } else { 0 }, 0)
+}
+
+pub fn svcmgr_set_port(index: u32, port: u16) -> i64 {
+    call(90, 5, index as u64, port as u64, 0)
+}
+
+pub fn svcmgr_restart(index: u32, port: u16) -> i64 {
+    call(90, 6, index as u64, port as u64, 0)
+}
+
 pub fn write(bytes: &[u8]) -> i64 {
     call(2, 1, bytes.as_ptr() as u64, bytes.len() as u64, 0)
 }
@@ -282,7 +374,7 @@ pub fn tune(id: u64, set: bool, value: u64) -> i64 {
     call(89, id, set as u64, value, 0)
 }
 
-/* ---- HDA PCM playback ring (SYS_AUDIO = 90) ---- */
+/* ---- HDA PCM playback ring (SYS_AUDIO = 91) ---- */
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -300,20 +392,20 @@ pub struct AudioStatus {
 
 const _: [(); 40] = [(); core::mem::size_of::<AudioStatus>()];
 
-pub fn audio_open() -> i64 { call(90, 0, 0, 0, 0) }
+pub fn audio_open() -> i64 { call(91, 0, 0, 0, 0) }
 
 /// Queue interleaved 48 kHz stereo s16 PCM; returns accepted bytes (0 when
 /// the ring is full, negative when the user buffer cannot be read).
 pub fn audio_write(samples: &[i16]) -> i64 {
-    call(90, 1, samples.as_ptr() as u64, (samples.len() * 2) as u64, 0)
+    call(91, 1, samples.as_ptr() as u64, (samples.len() * 2) as u64, 0)
 }
 
-pub fn audio_close() -> i64 { call(90, 2, 0, 0, 0) }
+pub fn audio_close() -> i64 { call(91, 2, 0, 0, 0) }
 
-pub fn audio_pause(paused: bool) -> i64 { call(90, 3, paused as u64, 0, 0) }
+pub fn audio_pause(paused: bool) -> i64 { call(91, 3, paused as u64, 0, 0) }
 
 pub fn audio_status(status: &mut AudioStatus) -> i64 {
-    call(90, 4, status as *mut AudioStatus as u64,
+    call(91, 4, status as *mut AudioStatus as u64,
          core::mem::size_of::<AudioStatus>() as u64, 0)
 }
 
@@ -720,6 +812,8 @@ impl DwmLayer {
 pub struct DwmQuery {
     pub mode: u32,
     pub count: u32,
+    pub desktop_width: u32,
+    pub desktop_height: u32,
     pub out: [DwmOutput; 4],
 }
 
@@ -731,6 +825,13 @@ pub struct DwmOutput {
     pub primary: u8,
     pub available: u8,
     pub pad: [u8; 2],
+    pub refresh_mhz: u32,
+    pub x: i32,
+    pub y: i32,
+    pub phys_width: u32,
+    pub phys_height: u32,
+    pub enabled: u8,
+    pub pad2: [u8; 3],
 }
 
 /// Allocate a shared video-memory object; returns a non-zero handle or 0.
