@@ -635,6 +635,7 @@ static UINT32       g_lang_seen;
 static UINT32       g_dock_seen;
 static INT32        g_autohide_y;    /* current downward shift, 0 = shown */
 static int          g_reopen_quick;  /* keep quick card open across dock rebuild */
+static int          g_session_pending; /* 1 lock, 2 switch user, 3 logout */
 static char         g_clock[8] = "00:00";
 static char         g_date[12] = "----/--/--";
 static char         g_search[48];
@@ -663,12 +664,13 @@ static const char *const g_app_names[7] = {"fileman", "taskman", "settings",
 #define ND_DOCK_GAP     10   /* gap between the pill and the bottom edge */
 #define ND_TRAY_W       220  /* net + volume + clock cluster, right aligned */
 #define ND_QUICK_W      340
-#define ND_QUICK_H      548
+#define ND_QUICK_H      596
 #define ND_QUICK_GAP    8    /* gap between the card and the pill */
 #define ND_QUICK_DOCK_Y 306  /* "Dock 栏" section caption */
 #define ND_QUICK_ROW_Y  326  /* first dock option row; rows are 36 px apart */
 #define ND_QUICK_ROW_GAP 36
-#define ND_QUICK_BTN_Y  508
+#define ND_QUICK_SESSION_Y 510 /* lock / switch / logout row */
+#define ND_QUICK_BTN_Y  552  /* power row below the session actions */
 #define ND_QUICK_BTN_W  100
 #define ND_QUICK_BTN_H  32
 #define ND_QUICK_POWER  32   /* the round power icon shares the button row */
@@ -2006,6 +2008,14 @@ void nd_demo_paint_overlay(nd_rect_t clip) {
 /* Called from the window manager's tick: the shell owns the clock, but the
  * WM owns the timer path once it is running. */
 void nd_demo_idle(void) {
+  if (g_session_pending != 0) {
+    int act = g_session_pending;
+
+    g_session_pending = 0;
+    if (act == 1) (void)session_lock_request();
+    else if (act == 2) (void)session_switch_request();
+    else if (act == 3) (void)session_logout_request();
+  }
   clock_refresh();
   running_refresh();
   status_refresh();
@@ -2371,6 +2381,37 @@ static void on_reboot(ng_ctx_t *c, ng_widget_t *w) {
   power_reboot();
 }
 
+/* Session actions from the quick-settings card and desktop context menu.
+ * The actual lock/logout runs on the next shell tick so this callback never
+ * kills desktop tasks in the middle of a widget dispatch. */
+static void session_action_request(int act) {
+  if (session_live()) {
+    nd_demo_status(ND_L("Live 会话不支持锁定或注销",
+                        "Live session cannot lock or log out"));
+    return;
+  }
+  overlays_close();
+  g_session_pending = act;
+}
+
+static void on_session_lock(ng_ctx_t *c, ng_widget_t *w) {
+  (void)c;
+  (void)w;
+  session_action_request(1);
+}
+
+static void on_session_switch(ng_ctx_t *c, ng_widget_t *w) {
+  (void)c;
+  (void)w;
+  session_action_request(2);
+}
+
+static void on_session_logout(ng_ctx_t *c, ng_widget_t *w) {
+  (void)c;
+  (void)w;
+  session_action_request(3);
+}
+
 /* ---- desktop context menu --------------------------------------------- */
 
 enum {
@@ -2413,7 +2454,10 @@ enum {
   CM_CMD,
   CM_NOTIFY_OPEN,
   CM_NOTIFY_READ_ALL,
-  CM_NOTIFY_CLEAR
+  CM_NOTIFY_CLEAR,
+  CM_LOCK,
+  CM_SWITCH,
+  CM_LOGOUT
 };
 
 static void on_menu_select(ng_ctx_t *c, ng_widget_t *w, INT32 value) {
@@ -2486,6 +2530,9 @@ static void on_menu_select(ng_ctx_t *c, ng_widget_t *w, INT32 value) {
     g_notify_scroll = 0u;
     notify_damage_all();
     break;
+  case CM_LOCK: on_session_lock(0, 0); break;
+  case CM_SWITCH: on_session_switch(0, 0); break;
+  case CM_LOGOUT: on_session_logout(0, 0); break;
   default: break;
   }
 }
@@ -2544,15 +2591,18 @@ static void on_menu_context(ng_ctx_t *c, ng_widget_t *w) {
       "下一张壁纸", "浅色", "深色", "跟随时间", "",
       "文件管理器", "终端", "任务管理器", "设置", "设备管理器", "网络管理",
       "浏览器", "",
-      "开始菜单", "快速设置", "关于本系统"};
+      "开始菜单", "快速设置", "关于本系统", "",
+      "锁定", "切换用户", "注销"};
   static const INT32 desktop_ids[] = {
       CM_REFRESH, 0,
       CM_WALL_NEXT, CM_LIGHT, CM_DARK, CM_AUTO, 0,
       CM_FILES, CM_TERMINAL, CM_TASKS, CM_SETTINGS, CM_DEVMGR, CM_NET,
       CM_BROWSER, 0,
-      CM_START, CM_QUICK, CM_ABOUT};
+      CM_START, CM_QUICK, CM_ABOUT, 0,
+      CM_LOCK, CM_SWITCH, CM_LOGOUT};
   static const UINT8 desktop_flags[] = {0, NG_MENU_SEPARATOR, 0, 0, 0, 0,
-      NG_MENU_SEPARATOR, 0, 0, 0, 0, 0, 0, 0, NG_MENU_SEPARATOR, 0, 0, 0};
+      NG_MENU_SEPARATOR, 0, 0, 0, 0, 0, 0, 0, NG_MENU_SEPARATOR, 0, 0, 0,
+      NG_MENU_SEPARATOR, 0, 0, NG_MENU_DANGER};
   static const char *start_text[] = {"文件管理器", "终端", "设备管理器", "设置",
                                      "", "关闭开始菜单"};
   static const INT32 start_ids[] = {CM_FILES, CM_TERMINAL, CM_DEVMGR,
@@ -2636,7 +2686,7 @@ static void on_menu_context(ng_ctx_t *c, ng_widget_t *w) {
   const char **texts = desktop_text;
   const INT32 *values = desktop_ids;
   const UINT8 *bits = desktop_flags;
-  UINT32 count = 18u;
+  UINT32 count = 22u;
   nd_surface_t *s;
   INT32 W;
   INT32 H;
@@ -2738,7 +2788,7 @@ static void on_menu_context(ng_ctx_t *c, ng_widget_t *w) {
   }
   if (!have) {
     texts = desktop_text; values = desktop_ids; bits = desktop_flags;
-    count = 18u;
+    count = 22u;
   }
   menu_entries(labels, ids, flags, texts, values, bits, count);
   {
@@ -3200,6 +3250,12 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
                 comp_lbl[i], comp_act[i]);
     }
   }
+  ng_button(ng_create(g_quick, NG_BUTTON, 20, ND_QUICK_SESSION_Y, 78,
+                      ND_QUICK_BTN_H), ND_L("锁定", "Lock"), on_session_lock);
+  ng_button(ng_create(g_quick, NG_BUTTON, 102, ND_QUICK_SESSION_Y, 78,
+                      ND_QUICK_BTN_H), ND_L("切换", "Switch"), on_session_switch);
+  ng_button(ng_create(g_quick, NG_BUTTON, 184, ND_QUICK_SESSION_Y, 78,
+                      ND_QUICK_BTN_H), ND_L("注销", "Logout"), on_session_logout);
   ng_button(ng_create(g_quick, NG_BUTTON, 20, ND_QUICK_BTN_Y, ND_QUICK_BTN_W,
                       ND_QUICK_BTN_H), "重启", on_reboot);
   ng_button(ng_create(g_quick, NG_BUTTON, 120, ND_QUICK_BTN_Y, ND_QUICK_BTN_W,
@@ -3830,6 +3886,11 @@ void nd_demo_dispatch(const nd_event_t *ev) {
     kputs(ev->type == ND_EV_MOUSE_DOWN ? " btn=" : " held=");
     kputs_hex((UINT64)ev->button);
     kputs("\n");
+  }
+  /* The lock screen (Rust session window) owns every interaction while the
+   * session is locked; shell overlays and desktop widgets stay inert. */
+  if (session_locked()) {
+    return;
   }
   /* The notification center and its toast are custom overlay surfaces: a
    * press inside either is consumed here before widgets underneath see it. */

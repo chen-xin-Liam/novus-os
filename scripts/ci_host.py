@@ -518,6 +518,9 @@ OPTIONAL_SHELL = (
     # Multi-monitor topology state: mode lists, clone/extend canvas, relative
     # and free layout, overlap rejection, primary switching.
     "multimon-selftest.sh",
+    # Session manager: v2 multi-account database, lock/unlock, user switch,
+    # logout, lockout counter and legacy v1 record migration.
+    "session-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",
