@@ -174,8 +174,12 @@ fn main_loop() -> ! {
     let mut q = sys::DwmQuery {
         mode: 0,
         count: 0,
+        desktop_width: 0,
+        desktop_height: 0,
         out: [sys::DwmOutput {
             width: 0, height: 0, primary: 0, available: 0, pad: [0, 0],
+            refresh_mhz: 0, x: 0, y: 0, phys_width: 0, phys_height: 0,
+            enabled: 0, pad2: [0; 3],
         }; 4],
     };
     if sys::dwm_query(&mut q) < 0 || q.count == 0 {

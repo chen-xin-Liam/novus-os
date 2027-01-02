@@ -452,6 +452,7 @@ tpd 后台启停/状态；回环 TCP 宿主机回归 35/35、make all 与 check_
 <<<<<<< integration
 <<<<<<< integration
 <<<<<<< integration
+<<<<<<< integration
 =======
 | v2.2 | 2027-01-02 | 第 703 批：系统自托管服务管理——kernel/service_mgr.c/.h 管理 ftpd/smbd/novusd 启停/重启/开机自启/状态查询，持久化 services.cfg，新增 SYS_SVCMGR=90、nsh svcmgr/service 与图形服务管理器操作；service-mgr-selftest 82 checks 0 failures，make all exit=0，check_svc_abi 17/17，ci_host 199 PASS/0 FAIL；本机无 QEMU 未做实机截图。 |
 >>>>>>> pr-136
@@ -470,3 +471,6 @@ tpd 后台启停/状态；回环 TCP 宿主机回归 35/35、make all 与 check_
 =======
 | v2.7 | 2027-01-02 | 第 708 批：U 盘热插拔自动挂载——`kernel/media_event` 事件队列、块层 `USB/MEDIA_GONE` 防护与分区递归释放、`mountcfg_poll` 自动探测 MBR/GPT 分区挂载、xHCI/EHCI SCSI `MODE SENSE(6)` 写保护识别、桌面中英双语挂载/卸载/异常拔出 toast；`make all -j4` exit=0，全量宿主机回归 200 PASS/0 FAIL（新增 `usb-automount-selftest.sh` 70 checks、`blkdev-selftest.sh` 57 checks），`check_svc_abi` 17/17；本机无 QEMU/实体 U 盘未做实机验证。 |
 >>>>>>> pr-141
+=======
+| v2.8 | 2027-01-02 | 第 709 批：图形栈多显示器支持——新增 nd_multimon 拓扑状态模块（4 输出×12 模式、克隆/扩展画布、左右/上下/自由位置、重叠拒绝、主屏切换），HAL 采集 EDID DTD/标准/established 与 GOP 模式并解析刷新率、懒绑定副屏、软件合成缩放/letterbox 与多输出光标，CRTC/DWM 查询 ABI 扩展每输出刷新率/位置/物理尺寸/启用标志，sysinfo 新增 0x032F–0x0332 拓扑控制与模式分页协议，sinfo Rust 客户端与 display 控制面板重写，gfxstub 补无显示桩；multimon-selftest 143 checks，make all exit=0（NOVUS.EFI 13,778,796B）、check_svc_abi 17/17、宿主机 ci_host 200 PASS/0 FAIL；本机无 QEMU/双屏硬件未做实机验证，桌面/Dock 动态重排与硬件刷新切换未做。 |
+>>>>>>> pr-142

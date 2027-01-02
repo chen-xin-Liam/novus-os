@@ -840,6 +840,149 @@ static void req_display(const ipc_msg_t *m) {
   answer(m, SYSINFO_RSP_DISPLAY, &r, sizeof(r));
 }
 
+/* ---- multi-monitor configuration ------------------------------------- */
+static void fill_display_cfg(sysinfo_display_cfg_rsp_t *r) {
+  UINT32 i;
+  UINT32 n;
+  UINT32 dw = 0u, dh = 0u;
+
+  memset(r, 0, sizeof(*r));
+  n = nd_mm_count();
+  if (n == 0u) {
+    r->status = 2u; /* no display stack on this build/machine */
+    return;
+  }
+  r->status = 0u;
+  r->topology = nd_mm_topology();
+  if (nd_mm_canvas_size(&dw, &dh) == 0) {
+    r->desktop_width = dw;
+    r->desktop_height = dh;
+  }
+  if (n > SYSINFO_DISPLAY_MAX) {
+    n = SYSINFO_DISPLAY_MAX;
+  }
+  r->count = n;
+  for (i = 0u; i < n; i++) {
+    const nd_mm_output_t *o = nd_mm_output(i);
+    sysinfo_display_cfg_out_t *d = &r->out[i];
+    UINT16 flags = 0u;
+
+    if (o == 0) {
+      continue;
+    }
+    d->width = o->width;
+    d->height = o->height;
+    d->refresh_mhz = o->refresh_mhz;
+    d->mode_count = o->mode_count;
+    d->x = (INT16)o->x;
+    d->y = (INT16)o->y;
+    if (o->digital) flags |= SYSINFO_DISPLAY_FLAG_DIGITAL;
+    if (o->primary) flags |= SYSINFO_DISPLAY_FLAG_PRIMARY;
+    if (o->enabled) flags |= SYSINFO_DISPLAY_FLAG_ENABLED;
+    if (o->present) flags |= SYSINFO_DISPLAY_FLAG_AVAILABLE;
+    d->flags = flags;
+  }
+}
+
+static void req_display_cfg(const ipc_msg_t *m) {
+#if CONFIG_NOVUS_DISPLAY
+  sysinfo_display_cfg_req_t req;
+  sysinfo_display_cfg_rsp_t r;
+  int rc = 0;
+
+  memset(&req, 0, sizeof(req));
+  if (m->hdr.len >= sizeof(req)) {
+    memcpy(&req, m->payload, sizeof(req));
+  } else if (m->hdr.len >= sizeof(UINT32)) {
+    memcpy(&req, m->payload, m->hdr.len < sizeof(req) ? m->hdr.len : sizeof(req));
+  }
+  /* Query only needs to look at live state; every other op goes through the
+   * display HAL, which validates and applies the new topology immediately. */
+  switch (req.op) {
+  case SYSINFO_DCFG_QUERY:
+    rc = 0;
+    break;
+  case SYSINFO_DCFG_SET_TOPOLOGY:
+    rc = nd_display_set_topology(req.a == ND_MM_MODE_EXTEND ? ND_MM_MODE_EXTEND
+                                                            : ND_MM_MODE_CLONE);
+    break;
+  case SYSINFO_DCFG_ENABLE:
+    rc = nd_display_enable_output(req.index, req.a != 0u);
+    break;
+  case SYSINFO_DCFG_SET_PRIMARY:
+    rc = nd_display_set_primary(req.index);
+    break;
+  case SYSINFO_DCFG_SET_RESOLUTION:
+    rc = nd_display_set_resolution(req.index, req.a, req.b, req.c);
+    break;
+  case SYSINFO_DCFG_SET_POSITION:
+    rc = nd_display_set_position(req.index, (INT32)req.a, (INT32)req.b);
+    break;
+  case SYSINFO_DCFG_PLACE:
+    rc = nd_display_place_output(req.index, req.a);
+    break;
+  case SYSINFO_DCFG_AUTO_LAYOUT:
+    rc = nd_display_auto_layout();
+    break;
+  case SYSINFO_DCFG_RESET:
+    rc = nd_display_reset_topology();
+    break;
+  default:
+    fill_display_cfg(&r);
+    r.status = (r.status == 0u) ? 1u : r.status;
+    answer(m, SYSINFO_RSP_DISPLAY_CFG, &r, sizeof(r));
+    return;
+  }
+  fill_display_cfg(&r);
+  if (r.status == 0u && rc != 0) {
+    r.status = 1u;
+  }
+  answer(m, SYSINFO_RSP_DISPLAY_CFG, &r, sizeof(r));
+#else
+  sysinfo_display_cfg_rsp_t r;
+  memset(&r, 0, sizeof(r));
+  r.status = 2u;
+  answer(m, SYSINFO_RSP_DISPLAY_CFG, &r, sizeof(r));
+#endif
+}
+
+static void req_display_modes(const ipc_msg_t *m) {
+  sysinfo_display_modes_rsp_t r;
+  sysinfo_display_modes_req_t req;
+  UINT32 i;
+
+  memset(&r, 0, sizeof(r));
+  memset(&req, 0, sizeof(req));
+  if (m->hdr.len >= sizeof(req)) {
+    memcpy(&req, m->payload, sizeof(req));
+  }
+  r.status = 2u;
+  r.index = req.index;
+#if CONFIG_NOVUS_DISPLAY
+  {
+    const nd_mm_output_t *o = nd_mm_output(req.index);
+
+    if (o != 0) {
+      r.status = 0u;
+      r.total = o->mode_count;
+      r.selected_width = o->width;
+      r.selected_height = o->height;
+      r.selected_refresh_mhz = o->refresh_mhz;
+      for (i = 0u; i < SYSINFO_DISPLAY_MODE_PAGE; i++) {
+        UINT32 k = req.offset + i;
+        if (k >= o->mode_count) {
+          break;
+        }
+        r.modes[i].width = o->modes[k].width;
+        r.modes[i].height = o->modes[k].height;
+        r.modes[i].refresh_mhz = o->modes[k].refresh_mhz;
+      }
+    }
+  }
+#endif
+  answer(m, SYSINFO_RSP_DISPLAY_MODES, &r, sizeof(r));
+}
+
 /* Name-based launch: the wire format is the task name, zero padded. Kept
  * alongside the M8 index request so adding an app cannot change what an
  * old caller meant. */
@@ -1104,6 +1247,12 @@ static void handle(const ipc_msg_t *m) {
     break;
   case SYSINFO_REQ_DISPLAY:
     req_display(m);
+    break;
+  case SYSINFO_REQ_DISPLAY_CFG:
+    req_display_cfg(m);
+    break;
+  case SYSINFO_REQ_DISPLAY_MODES:
+    req_display_modes(m);
     break;
   case SYSINFO_REQ_DEVLIST:
     req_devlist(m);

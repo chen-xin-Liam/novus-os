@@ -38,8 +38,36 @@ pub const RSP_TUNE: u16 = 0x032A;
 
 pub const REQ_DOCK: u16 = 0x0327;
 pub const RSP_DOCK: u16 = 0x0328;
+<<<<<<< integration
 pub const REQ_HOTKEYS: u16 = 0x032B;
 pub const RSP_HOTKEYS: u16 = 0x032C;
+=======
+pub const REQ_DISPLAY_CFG: u16 = 0x032F;
+pub const RSP_DISPLAY_CFG: u16 = 0x0330;
+pub const REQ_DISPLAY_MODES: u16 = 0x0331;
+pub const RSP_DISPLAY_MODES: u16 = 0x0332;
+
+/* Multi-monitor control ops (kernel/sysinfo.h). */
+pub const DCFG_OP_QUERY: u32 = 0;
+pub const DCFG_OP_SET_TOPOLOGY: u32 = 1;
+pub const DCFG_OP_ENABLE: u32 = 2;
+pub const DCFG_OP_SET_PRIMARY: u32 = 3;
+pub const DCFG_OP_SET_RESOLUTION: u32 = 4;
+pub const DCFG_OP_SET_POSITION: u32 = 5;
+pub const DCFG_OP_PLACE: u32 = 6;
+pub const DCFG_OP_AUTO_LAYOUT: u32 = 7;
+pub const DCFG_OP_RESET: u32 = 8;
+pub const DTOP_CLONE: u32 = 0;
+pub const DTOP_EXTEND: u32 = 1;
+pub const DREL_RIGHT: u32 = 0;
+pub const DREL_LEFT: u32 = 1;
+pub const DREL_ABOVE: u32 = 2;
+pub const DREL_BELOW: u32 = 3;
+pub const DFLAG_DIGITAL: u16 = 0x0001;
+pub const DFLAG_PRIMARY: u16 = 0x0002;
+pub const DFLAG_ENABLED: u16 = 0x0004;
+pub const DFLAG_AVAILABLE: u16 = 0x0008;
+>>>>>>> pr-142
 pub const REQ_MONITOR: u16 = 0x0325;
 pub const RSP_MONITOR: u16 = 0x0326;
 pub const REQ_NOTIFY: u16 = 0x032D;
@@ -126,6 +154,94 @@ impl DisplayOut {
 
 pub fn display(port: u64) -> Option<Display> {
     query(port, REQ_DISPLAY, &[], RSP_DISPLAY)?.read::<Display>()
+}
+
+/* ---- multi-monitor configuration ------------------------------------- */
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DisplayCfgOut {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+    pub mode_count: u32,
+    pub x: i16,
+    pub y: i16,
+    pub flags: u16,
+    pub pad: u16,
+}
+
+impl DisplayCfgOut {
+    pub fn digital(&self) -> bool { self.flags & DFLAG_DIGITAL != 0 }
+    pub fn primary(&self) -> bool { self.flags & DFLAG_PRIMARY != 0 }
+    pub fn enabled(&self) -> bool { self.flags & DFLAG_ENABLED != 0 }
+    pub fn available(&self) -> bool { self.flags & DFLAG_AVAILABLE != 0 }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DisplayCfg {
+    pub status: u32,
+    pub topology: u32,
+    pub count: u32,
+    pub desktop_width: u32,
+    pub desktop_height: u32,
+    pub out: [DisplayCfgOut; 4],
+}
+
+#[repr(C)]
+struct DisplayCfgReq {
+    op: u32,
+    index: u32,
+    a: u32,
+    b: u32,
+    c: u32,
+}
+
+#[repr(C)]
+struct DisplayModesReq {
+    index: u32,
+    offset: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+}
+
+pub const DISPLAY_MODE_PAGE: usize = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DisplayModes {
+    pub status: u32,
+    pub index: u32,
+    pub total: u32,
+    pub selected_width: u32,
+    pub selected_height: u32,
+    pub selected_refresh_mhz: u32,
+    pub modes: [DisplayMode; DISPLAY_MODE_PAGE],
+}
+
+const _: () = assert!(core::mem::size_of::<DisplayCfg>() <= 128);
+const _: () = assert!(core::mem::size_of::<DisplayModes>() <= 128);
+
+/// Query or mutate the display topology. `op` is DCFG_OP_*, the rest are
+/// op-specific integers (output index, width/height/refresh, x/y or rel).
+pub fn display_cfg(port: u64, op: u32, index: u32, a: u32, b: u32, c: u32)
+    -> Option<DisplayCfg> {
+    let req = DisplayCfgReq { op, index, a, b, c };
+    query(port, REQ_DISPLAY_CFG, ipc::bytes_of(&req), RSP_DISPLAY_CFG)?
+        .read::<DisplayCfg>()
+}
+
+/// Fetch one page (8 entries) of the mode list of output `index`.
+pub fn display_modes(port: u64, index: u32, offset: u32) -> Option<DisplayModes> {
+    let req = DisplayModesReq { index, offset };
+    query(port, REQ_DISPLAY_MODES, ipc::bytes_of(&req), RSP_DISPLAY_MODES)?
+        .read::<DisplayModes>()
 }
 
 /* ---- device manager --------------------------------------------------- */

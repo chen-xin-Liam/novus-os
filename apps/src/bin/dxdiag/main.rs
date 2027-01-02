@@ -151,9 +151,12 @@ fn draw(win: &mut wm::Win, accent: u32, tab: u32, sys_port: u64) {
         }
         1 => {
             let mut q = sys::DwmQuery {
-                mode: 0, count: 0,
+                mode: 0, count: 0, desktop_width: 0, desktop_height: 0,
                 out: [sys::DwmOutput { width: 0, height: 0, primary: 0,
-                                       available: 0, pad: [0; 2] }; 4],
+                                       available: 0, pad: [0; 2],
+                                       refresh_mhz: 0, x: 0, y: 0,
+                                       phys_width: 0, phys_height: 0,
+                                       enabled: 0, pad2: [0; 3] }; 4],
             };
             if sys::dwm_query(&mut q) == 0 {
                 let mut b = ui::Buf::new();

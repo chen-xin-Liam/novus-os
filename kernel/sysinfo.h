@@ -38,6 +38,10 @@
 #define SYSINFO_REQ_SPAWN_NAME 0x030Eu /* start a built-in app by name */
 #define SYSINFO_REQ_LANG      0x030Fu /* get / set the UI language */
 #define SYSINFO_REQ_DISPLAY   0x0318u /* the graphics outputs of the machine */
+#define SYSINFO_REQ_DISPLAY_CFG   0x032Fu /* multi-monitor topology/mode control */
+#define SYSINFO_RSP_DISPLAY_CFG   0x0330u
+#define SYSINFO_REQ_DISPLAY_MODES 0x0331u /* paged mode list of one output */
+#define SYSINFO_RSP_DISPLAY_MODES 0x0332u
 #define SYSINFO_REQ_NCSI      0x031Au /* start an NCSI connectivity probe */
 #define SYSINFO_REQ_DEVLIST   0x031Bu /* the device manager's device tree */
 #define SYSINFO_REQ_DEVFIELD  0x031Du /* one page of a device's properties */
@@ -261,6 +265,72 @@ typedef struct {
    * bytes): 4 + 4 * 20 + 24 = 108. */
   char                    gpu[24];
 } sysinfo_display_rsp_t;
+
+/* ---- multi-monitor configuration (0x032F/0x0330) --------------------- */
+#define SYSINFO_DISPLAY_FLAG_DIGITAL   0x0001u
+#define SYSINFO_DISPLAY_FLAG_PRIMARY   0x0002u
+#define SYSINFO_DISPLAY_FLAG_ENABLED   0x0004u
+#define SYSINFO_DISPLAY_FLAG_AVAILABLE 0x0008u
+
+#define SYSINFO_DCFG_QUERY          0u
+#define SYSINFO_DCFG_SET_TOPOLOGY   1u /* a = 0 clone / 1 extend */
+#define SYSINFO_DCFG_ENABLE         2u /* index, a = 0/1 */
+#define SYSINFO_DCFG_SET_PRIMARY    3u /* index */
+#define SYSINFO_DCFG_SET_RESOLUTION 4u /* index, a=w, b=h, c=refresh_mhz (0=best) */
+#define SYSINFO_DCFG_SET_POSITION   5u /* index, a=x (INT32), b=y (INT32) */
+#define SYSINFO_DCFG_PLACE          6u /* index, a=rel (0 right,1 left,2 above,3 below) */
+#define SYSINFO_DCFG_AUTO_LAYOUT    7u
+#define SYSINFO_DCFG_RESET          8u
+
+typedef struct {
+  UINT32 op;
+  UINT32 index;
+  UINT32 a;
+  UINT32 b;
+  UINT32 c;
+} sysinfo_display_cfg_req_t; /* 20 bytes */
+
+typedef struct {
+  UINT32 width;
+  UINT32 height;
+  UINT32 refresh_mhz;
+  UINT32 mode_count;
+  INT16  x;
+  INT16  y;
+  UINT16 flags; /* SYSINFO_DISPLAY_FLAG_* */
+  UINT16 pad;
+} sysinfo_display_cfg_out_t; /* 24 bytes */
+
+typedef struct {
+  UINT32                     status; /* 0 = ok, 1 rejected, 2 no display, 3 apply failed */
+  UINT32                     topology; /* 0 clone, 1 extend */
+  UINT32                     count;
+  UINT32                     desktop_width;
+  UINT32                     desktop_height;
+  sysinfo_display_cfg_out_t  out[SYSINFO_DISPLAY_MAX];
+} sysinfo_display_cfg_rsp_t; /* 20 + 4*24 = 116 bytes */
+
+#define SYSINFO_DISPLAY_MODE_PAGE 8u
+typedef struct {
+  UINT32 index;
+  UINT32 offset;
+} sysinfo_display_modes_req_t; /* 8 bytes */
+
+typedef struct {
+  UINT32 width;
+  UINT32 height;
+  UINT32 refresh_mhz;
+} sysinfo_display_mode_t; /* 12 bytes */
+
+typedef struct {
+  UINT32 status;
+  UINT32 index;
+  UINT32 total;
+  UINT32 selected_width;
+  UINT32 selected_height;
+  UINT32 selected_refresh_mhz;
+  sysinfo_display_mode_t modes[SYSINFO_DISPLAY_MODE_PAGE];
+} sysinfo_display_modes_rsp_t; /* 24 + 8*12 = 120 bytes */
 
 /* Kill: the pid to end. Reply is an INT32 status through RSP_OK. */
 typedef struct {

@@ -13,6 +13,7 @@
 #include "vm.h"
 #include "vidmem.h"
 #include "crtc.h"
+#include "nd.h"
 #include "dwmsys.h"
 
 #define DWM_MAX_LAYERS 32u
@@ -185,13 +186,27 @@ void dwm_sys_query(trap_frame_t *f) {
   if (q.count > DWM_QUERY_MAX_OUTPUTS) {
     q.count = DWM_QUERY_MAX_OUTPUTS;
   }
+  {
+    UINT32 dw = 0u, dh = 0u;
+
+    if (nd_mm_canvas_size(&dw, &dh) == 0) {
+      q.desktop_width = dw;
+      q.desktop_height = dh;
+    }
+  }
   for (i = 0; i < q.count; i++) {
     crtc_t *c = crtc_get(i);
 
-    q.out[i].width     = c->width;
-    q.out[i].height    = c->height;
-    q.out[i].primary   = c->primary;
-    q.out[i].available = c->available;
+    q.out[i].width        = c->width;
+    q.out[i].height       = c->height;
+    q.out[i].primary      = c->primary;
+    q.out[i].available    = c->available;
+    q.out[i].refresh_mhz  = c->refresh_mhz;
+    q.out[i].x            = c->x;
+    q.out[i].y            = c->y;
+    q.out[i].phys_width   = c->phys_width;
+    q.out[i].phys_height  = c->phys_height;
+    q.out[i].enabled      = c->enabled;
   }
   n = sizeof(q);
   if (cap < n) {

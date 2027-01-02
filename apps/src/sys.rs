@@ -758,6 +758,8 @@ impl DwmLayer {
 pub struct DwmQuery {
     pub mode: u32,
     pub count: u32,
+    pub desktop_width: u32,
+    pub desktop_height: u32,
     pub out: [DwmOutput; 4],
 }
 
@@ -769,6 +771,13 @@ pub struct DwmOutput {
     pub primary: u8,
     pub available: u8,
     pub pad: [u8; 2],
+    pub refresh_mhz: u32,
+    pub x: i32,
+    pub y: i32,
+    pub phys_width: u32,
+    pub phys_height: u32,
+    pub enabled: u8,
+    pub pad2: [u8; 3],
 }
 
 /// Allocate a shared video-memory object; returns a non-zero handle or 0.

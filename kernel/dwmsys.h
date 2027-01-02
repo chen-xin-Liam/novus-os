@@ -67,12 +67,21 @@ typedef struct {
 typedef struct {
   UINT32 mode;                       /* CRTC_MODE_CLONE / EXTEND */
   UINT32 count;                      /* number of valid entries below */
+  UINT32 desktop_width;              /* logical desktop bounds (extend/clone) */
+  UINT32 desktop_height;
   struct {
-    UINT32 width;
+    UINT32 width;                    /* selected logical resolution */
     UINT32 height;
     UINT8  primary;
     UINT8  available;
     UINT8  pad[2];
+    UINT32 refresh_mhz;              /* selected refresh, 0 unknown */
+    INT32  x;                        /* extended-desktop layout position */
+    INT32  y;
+    UINT32 phys_width;               /* firmware scanout pixels */
+    UINT32 phys_height;
+    UINT8  enabled;                  /* compositor drives this output */
+    UINT8  pad2[3];
   } out[DWM_QUERY_MAX_OUTPUTS];
 } dwm_query_t;
 
