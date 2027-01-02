@@ -73,8 +73,9 @@ $(error unsupported ARCH=$(ARCH); expected x86_64, arm64, riscv64 or loongarch)
 endif
 
 # Server edition: an image with no graphics stack at all (NovusDisplay, GUI,
-# Novus-WM, DWM and Win32 are compiled out), text-only boot on the serial
-# console, and the text installer available over serial.
+# Novus-WM, DWM and Win32 are compiled out). The console is the VGA text
+# mode plane (80x25, 0xB8000, pure text - no fonts, no framebuffer) with the
+# serial line mirrored, and a PS/2 keyboard for input.
 #   make server        -> out/novus-server.iso
 SERVER ?= 0
 ifeq ($(SERVER),1)
@@ -652,6 +653,14 @@ $(ICON_BLOB_H): $(ICON_IMGS) | build
 ifeq ($(ENABLE_graphics),1)
 build/graphics_nd_icon.o: $(ICON_BLOB_H)
 endif
+
+# VGA text-mode character generator (8x16 ASCII) for the pure-text server
+# console: baked into a C array that drivers/gpu/drm/vga.c loads into plane 2.
+VGA_FONT_BIN := assets/vga_font_8x16.bin
+VGA_FONT_H   := build/vga_font.h
+$(VGA_FONT_H): $(VGA_FONT_BIN) tools/gen_cblob.py | build
+	python3 tools/gen_cblob.py k_vga_font $(VGA_FONT_BIN) > $@
+build/drivers_gpu_drm_vga.o: $(VGA_FONT_H)
 
 # Boot logo: the splash runs before the heap and before any image decoder, so
 # boot.png is baked into a plain ARGB blob that nd_boot.c can blit directly.
