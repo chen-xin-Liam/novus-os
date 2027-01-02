@@ -243,6 +243,8 @@ SRC := arch/x86_64/boot/main.c \
        graphics/nvgui.c \
        graphics/nd_theme.c \
        graphics/nd_dock.c \
+       graphics/nd_anim.c \
+       graphics/nd_anim_cfg.c \
        graphics/nd_hotkey.c \
        graphics/nd_lang.c \
        graphics/nd_lang_dict.c \

@@ -905,6 +905,87 @@ static void check_state_animation(nd_surface_t *s) {
   ng_shutdown();
 }
 
+static void check_anim_profile(nd_surface_t *s) {
+  nd_event_t   ev;
+  ng_ctx_t    *ctx = ng_init(s);
+  ng_widget_t *overlay;
+  ng_widget_t *btn;
+  UINT32       i;
+  INT32        final_y;
+  const nd_anim_stats_t *st;
+
+  REQUIRE(ctx != NULL);
+  nd_anim_init();
+  REQUIRE(nd_anim_cfg()->level == ND_ANIM_LEVEL_STANDARD);
+
+  /* Overlay panels enter through the transition scheduler: appear_p starts
+   * at 0, advances with nd_anim_tick()+ng_tick() and settles at 1000. The
+   * temporary slide offset must not leak into the layout after a render. */
+  overlay = ng_panel(ng_create(ctx->root, NG_PANEL, 80, 80, 240, 140),
+                     ND_RGB(40, 44, 52));
+  REQUIRE(overlay != NULL);
+  overlay->flags |= NG_WF_OVERLAY;
+  overlay->flags &= ~NG_WF_VISIBLE;
+  ng_layout();
+  final_y = overlay->abs.y;
+  REQUIRE(overlay->appear_p == 1000u);
+  ng_show(overlay, 1);
+  REQUIRE(overlay->appear_p == 0u);
+  REQUIRE(nd_anim_active() == 1u);
+  REQUIRE(nd_anim_progress(ND_ANIM_ID_WIDGET_BASE +
+                           (UINT32)(overlay - g_pool)) == 0u);
+  for (i = 0u; i < 16u; i++) {
+    (void)nd_anim_tick();
+    REQUIRE(ng_tick() == 1);
+    if (i == 7u) {
+      REQUIRE(overlay->appear_p > 0u && overlay->appear_p < 1000u);
+      ng_render_all();
+      REQUIRE(overlay->abs.y == final_y);
+    }
+  }
+  REQUIRE(overlay->appear_p == 1000u);
+  REQUIRE(nd_anim_active() == 0u);
+  REQUIRE(ng_tick() == 0);
+  REQUIRE(nd_anim_stats()->completed >= 1u);
+
+  /* Turning the master tier OFF makes a newly shown overlay appear on the
+   * final frame immediately, with no live job and one skipped start. */
+  REQUIRE(nd_anim_set_level(ND_ANIM_LEVEL_OFF) == 1);
+  ng_show(overlay, 0);
+  st = nd_anim_stats();
+  i = st->skipped;
+  ng_show(overlay, 1);
+  REQUIRE(overlay->appear_p == 1000u);
+  REQUIRE(nd_anim_active() == 0u);
+  REQUIRE(nd_anim_stats()->skipped == i + 1u);
+
+  /* Widget hover under OFF snaps to the target in a single tick instead of
+   * fading over NG_ANIM_HOVER_TICKS. */
+  btn = ng_button(ng_create(ctx->root, NG_BUTTON, 40, 40, 160, 36), "OK", 0);
+  REQUIRE(btn != NULL);
+  ng_layout();
+  memset(&ev, 0, sizeof(ev));
+  ev.type = ND_EV_MOUSE_MOVE;
+  ev.x = btn->abs.x + btn->abs.w / 2;
+  ev.y = btn->abs.y + btn->abs.h / 2;
+  ng_dispatch(&ev);
+  REQUIRE(btn->hover_p == 0u);
+  REQUIRE(ng_tick() == 1);
+  REQUIRE(btn->hover_p == 1000u);
+  REQUIRE(ng_tick() == 0);
+
+  /* LOW keeps a half-length window fade and snaps nothing else. */
+  REQUIRE(nd_anim_set_level(ND_ANIM_LEVEL_LOW) == 1);
+  REQUIRE(nd_anim_enabled(ND_ANIM_CAT_WINDOW));
+  REQUIRE(!nd_anim_enabled(ND_ANIM_CAT_TRANSITION));
+  REQUIRE(!nd_anim_enabled(ND_ANIM_CAT_WIDGET));
+  ng_show(overlay, 0);
+  ng_show(overlay, 1);
+  REQUIRE(overlay->appear_p == 1000u);
+  REQUIRE(nd_anim_reset() == 1);
+  ng_shutdown();
+}
+
 static void check_wheel_direction(nd_surface_t *s) {
   static const char *items[10] = {"0", "1", "2", "3", "4",
                                   "5", "6", "7", "8", "9"};
@@ -1138,6 +1219,7 @@ int main(int argc, char **argv) {
   check_repaints(&surface);
   check_wheel_direction(&surface);
   check_state_animation(&surface);
+  check_anim_profile(&surface);
   check_wallpaper();
   check_font_rendering();
   nd_surface_destroy(&surface);

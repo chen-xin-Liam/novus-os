@@ -20,6 +20,7 @@ OPTIONAL_SHELL = (
     "boot-cfg-selftest.sh",
     "hotkey-selftest.sh",
     "notify-selftest.sh",
+    "anim-selftest.sh",
     "nuc-selftest.sh", "novusfs-super-selftest.sh", "novusfs-wal-recovery-selftest.sh",
     "novusfs-trim-selftest.sh",
     "novusfs-merkle-selftest.sh",

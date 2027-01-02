@@ -19,6 +19,7 @@
 #include "nd_wallpaper.h"
 #include "nd_ime.h"
 #include "nd_icon.h"
+#include "nd_anim.h"
 
 static ng_ctx_t    g_ctx;
 static ng_widget_t g_pool[NG_POOL_SIZE];
@@ -103,16 +104,61 @@ static UINT16 anim_step(UINT16 cur, UINT16 target, UINT16 step) {
   return cur;
 }
 
+static UINT32 widget_anim_id(const ng_widget_t *w) {
+  return ND_ANIM_ID_WIDGET_BASE + (UINT32)(w - g_pool);
+}
+
+static void widget_appear_begin(ng_widget_t *w) {
+  if (w == 0) {
+    return;
+  }
+  if ((w->type == NG_PANEL || w->type == NG_CONTEXT_MENU) &&
+      (w->flags & NG_WF_OVERLAY) != 0u &&
+      nd_anim_start(widget_anim_id(w), ND_ANIM_CAT_TRANSITION,
+                    NG_ANIM_APPEAR_MS)) {
+    w->appear_p = 0u;
+    return;
+  }
+  w->appear_p = 1000u;
+}
+
+static void widget_appear_end(ng_widget_t *w) {
+  if (w == 0) {
+    return;
+  }
+  (void)nd_anim_cancel(widget_anim_id(w));
+  w->appear_p = 1000u;
+}
+
+static void damage_appear(ng_widget_t *w) {
+  if (w == 0) {
+    return;
+  }
+  ng_damage(nd_rect(w->abs.x, w->abs.y, w->abs.w,
+                    w->abs.h + NG_ANIM_APPEAR_OFFSET + 2));
+}
+
 int ng_tick(void) {
-  const UINT16 hover_step =
-    (UINT16)((1000u + NG_ANIM_HOVER_TICKS - 1u) / NG_ANIM_HOVER_TICKS);
-  const UINT16 press_step =
-    (UINT16)((1000u + NG_ANIM_PRESS_TICKS - 1u) / NG_ANIM_PRESS_TICKS);
-  UINT32 i;
-  int    changed = 0;
+  const UINT32 hover_ms = NG_ANIM_HOVER_TICKS * ND_ANIM_TICK_MS;
+  const UINT32 press_ms = NG_ANIM_PRESS_TICKS * ND_ANIM_TICK_MS;
+  UINT32       hover_ticks = 0u;
+  UINT32       press_ticks = 0u;
+  UINT16       hover_step = 1000u;
+  UINT16       press_step = 1000u;
+  int          anim_on = nd_anim_enabled(ND_ANIM_CAT_WIDGET);
+  UINT32       i;
+  int          changed = 0;
 
   if (!g_ready) {
     return 0;
+  }
+  if (anim_on) {
+    hover_ticks = nd_anim_ticks(ND_ANIM_CAT_WIDGET, hover_ms);
+    press_ticks = nd_anim_ticks(ND_ANIM_CAT_WIDGET, press_ms);
+    if (hover_ticks == 0u) hover_ticks = 1u;
+    if (press_ticks == 0u) press_ticks = 1u;
+    hover_step = (UINT16)((1000u + hover_ticks - 1u) / hover_ticks);
+    press_step = (UINT16)((1000u + press_ticks - 1u) / press_ticks);
   }
   for (i = 0; i < g_used; i++) {
     ng_widget_t *w = &g_pool[i];
@@ -134,15 +180,37 @@ int ng_tick(void) {
        * from the right value instead of replaying a stale fade. */
       w->hover_p = th;
       w->press_p = tp;
+      if (w->appear_p < 1000u) {
+        (void)nd_anim_cancel(widget_anim_id(w));
+        w->appear_p = 1000u;
+      }
       continue;
     }
-    nh = anim_step(w->hover_p, th, hover_step);
-    np = anim_step(w->press_p, tp, press_step);
+    if (anim_on) {
+      nh = anim_step(w->hover_p, th, hover_step);
+      np = anim_step(w->press_p, tp, press_step);
+    } else {
+      /* Low-end / animations off: state changes are a cut, not a fade. */
+      nh = th;
+      np = tp;
+    }
     if (nh != w->hover_p || np != w->press_p) {
       w->hover_p = nh;
       w->press_p = np;
       changed = 1;
       ng_damage_widget(w);
+    }
+    if ((w->flags & NG_WF_OVERLAY) != 0u && w->appear_p < 1000u) {
+      UINT32 ap = nd_anim_progress(widget_anim_id(w));
+
+      if (ap > 1000u) {
+        ap = 1000u;
+      }
+      if ((UINT16)ap != w->appear_p) {
+        w->appear_p = (UINT16)ap;
+        changed = 1;
+        damage_appear(w);
+      }
     }
   }
   return changed;
@@ -398,6 +466,7 @@ ng_widget_t *ng_create(ng_widget_t *parent, ng_type_t type, INT32 x, INT32 y,
   t->abs = t->rect;
   t->flags = default_flags(type);
   t->parent = parent;
+  t->appear_p = 1000u;
 
   if (parent != 0) {
     if (parent->first == 0) {
@@ -576,7 +645,9 @@ void ng_menu_open(ng_widget_t *w, INT32 x, INT32 y, INT32 screen_w,
   w->u.menu.hover = -1;
   ng_damage_widget(w);
   w->flags |= NG_WF_VISIBLE;
+  widget_appear_begin(w);
   ng_damage_widget(w);
+  damage_appear(w);
 }
 
 void ng_menu_close(ng_widget_t *w) {
@@ -585,7 +656,9 @@ void ng_menu_close(ng_widget_t *w) {
   }
   if ((w->flags & NG_WF_VISIBLE) != 0u) {
     ng_damage_widget(w);
+    damage_appear(w);
   }
+  widget_appear_end(w);
   w->flags &= ~NG_WF_VISIBLE;
   w->u.menu.hover = -1;
 }
@@ -741,7 +814,14 @@ void ng_show(ng_widget_t *w, int visible) {
   was_visible = (w->flags & NG_WF_VISIBLE) != 0u;
   if (visible) {
     w->flags |= NG_WF_VISIBLE;
+    if (!was_visible && (w->flags & NG_WF_OVERLAY) != 0u) {
+      widget_appear_begin(w);
+    }
   } else {
+    if (was_visible && (w->flags & NG_WF_OVERLAY) != 0u) {
+      damage_appear(w);
+    }
+    widget_appear_end(w);
     w->flags &= ~NG_WF_VISIBLE;
     if (widget_contains(w, g_ctx.focus)) {
       /* The caret is about to disappear: the candidate window is painted
@@ -764,6 +844,9 @@ void ng_show(ng_widget_t *w, int visible) {
    * every tick even when nothing on screen moved. */
   if (was_visible != (visible != 0)) {
     ng_damage_widget(w);
+    if (visible && (w->flags & NG_WF_OVERLAY) != 0u) {
+      damage_appear(w);
+    }
   }
 }
 
@@ -2013,23 +2096,56 @@ void ng_render(nd_rect_t clip) {
   g_ctx.frame++;
 }
 
+static void widget_shift_y(ng_widget_t *w, INT32 dy) {
+  ng_widget_t *c;
+
+  w->abs.y += dy;
+  for (c = w->first; c != 0; c = c->next) {
+    widget_shift_y(c, dy);
+  }
+}
+
+/* A settling overlay slides up from below its final position. Hit testing
+ * keeps using the final rectangle, so an early click still lands on the
+ * control the user aimed at. */
+static INT32 appear_dy(const ng_widget_t *w) {
+  UINT32 e;
+
+  if (w == 0 || w->appear_p >= 1000u) {
+    return 0;
+  }
+  e = ng_ease_out_cubic((UINT32)w->appear_p);
+  return (INT32)(((1000u - e) * (UINT32)NG_ANIM_APPEAR_OFFSET + 500u) / 1000u);
+}
+
 /* Draw one overlay subtree: same recursion as draw_widget, but only
  * widgets that are visible (the overlay flag is a property of the root of
  * the subtree). */
 static void draw_widget_overlay(ng_widget_t *w) {
   ng_widget_t *c;
+  INT32        dy;
 
   if ((w->flags & NG_WF_VISIBLE) == 0u) {
     return;
   }
+  dy = appear_dy(w);
+  if (dy != 0) {
+    widget_shift_y(w, dy);
+  }
   if (w->type != NG_DESKTOP &&
       !rect_hits(w->type == NG_WINDOW ? window_visual(w->abs) : w->abs,
                  g_ctx.surf->clip)) {
+    if (dy != 0) {
+      widget_shift_y(w, -dy);
+    }
     return;
   }
   draw_self(w);
   for (c = w->first; c != 0; c = c->next) {
     draw_widget_overlay(c);
+  }
+  if (dy != 0) {
+    widget_shift_y(w, -dy);
   }
 }
 

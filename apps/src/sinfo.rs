@@ -1474,3 +1474,105 @@ pub fn notify_status(port: u64) -> Option<NotifyRsp> {
 
     notify_req(port, &req)
 }
+
+/* ---- animation scheduler profile (kernel/sysinfo.h SYSINFO_REQ_ANIM) ---- */
+
+pub const REQ_ANIM: u16 = 0x033B;
+pub const RSP_ANIM: u16 = 0x033C;
+
+pub const ANIM_OP_QUERY: u8 = 0;
+pub const ANIM_OP_SET_LEVEL: u8 = 1;
+pub const ANIM_OP_SET_CAT: u8 = 2;
+pub const ANIM_OP_RESET: u8 = 3;
+
+pub const ANIM_LEVEL_OFF: u8 = 0;
+pub const ANIM_LEVEL_LOW: u8 = 1;
+pub const ANIM_LEVEL_STANDARD: u8 = 2;
+pub const ANIM_LEVEL_FULL: u8 = 3;
+
+pub const ANIM_CAT_WINDOW: u8 = 0;
+pub const ANIM_CAT_TRANSITION: u8 = 1;
+pub const ANIM_CAT_WIDGET: u8 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AnimCfg {
+    pub version: u32,
+    pub started: u32,
+    pub completed: u32,
+    pub cancelled: u32,
+    pub skipped: u32,
+    pub dropped: u32,
+    pub level: u8,
+    pub window: u8,
+    pub transition: u8,
+    pub widget: u8,
+    pub duration_pct: u8,
+    pub active: u8,
+    pub pad: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<AnimCfg>() == 32);
+
+impl AnimCfg {
+    pub fn is_enabled(&self, cat: u8) -> bool {
+        if self.level == ANIM_LEVEL_OFF || self.duration_pct == 0 {
+            return false;
+        }
+        match cat {
+            ANIM_CAT_WINDOW => self.window != 0,
+            ANIM_CAT_TRANSITION => self.transition != 0,
+            ANIM_CAT_WIDGET => self.widget != 0,
+            _ => false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AnimReq {
+    op: u8,
+    cat: u8,
+    pad: u16,
+    value: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<AnimReq>() == 8);
+
+fn anim_req(port: u64, op: u8, cat: u8, value: u32) -> Option<AnimCfg> {
+    let q = AnimReq {
+        op,
+        cat,
+        pad: 0,
+        value,
+    };
+
+    query(port, REQ_ANIM, ipc::bytes_of(&q), RSP_ANIM)?.read::<AnimCfg>()
+}
+
+pub fn anim(port: u64) -> Option<AnimCfg> {
+    anim_req(port, ANIM_OP_QUERY, 0, 0)
+}
+
+pub fn anim_now(port: u64) -> Option<AnimCfg> {
+    let q = AnimReq {
+        op: ANIM_OP_QUERY,
+        cat: 0,
+        pad: 0,
+        value: 0,
+    };
+
+    query_now(port, REQ_ANIM, ipc::bytes_of(&q), RSP_ANIM)?.read::<AnimCfg>()
+}
+
+pub fn anim_set_level(port: u64, level: u8) -> Option<AnimCfg> {
+    anim_req(port, ANIM_OP_SET_LEVEL, 0, level as u32)
+}
+
+pub fn anim_set_enabled(port: u64, cat: u8, on: bool) -> Option<AnimCfg> {
+    anim_req(port, ANIM_OP_SET_CAT, cat, if on { 1 } else { 0 })
+}
+
+pub fn anim_reset(port: u64) -> Option<AnimCfg> {
+    anim_req(port, ANIM_OP_RESET, 0, 0)
+}
