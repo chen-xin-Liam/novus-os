@@ -481,6 +481,11 @@ static void sys_fs_open(trap_frame_t *f) {
   int rc;
 
   if (t == NULL || !session_logged_in()) { f->rax = SVC_EACCES; return; }
+  if ((t->sandbox_flags & SANDBOX_DENY_WRITE) != 0u &&
+      ((f->rsi & 1u) != 0u || (f->rsi & FS_O_TRUNC) != 0u)) {
+    f->rax = SVC_EACCES;
+    return;
+  }
   if ((f->rsi & ~(1ULL | FS_O_TRUNC)) != 0u) { f->rax = SVC_EINVAL; return; }
   rc = user_path(t, f->rdi, path);
   f->rax = rc != 0 ? (INT64)rc : fs_open_path(t, FS_AT_FDCWD, path, flags, 0u);
@@ -493,6 +498,12 @@ static void sys_fs_openat(trap_frame_t *f) {
   UINT8 access = mode == 0u ? FS_ACCESS_RDONLY : mode == 1u ? FS_ACCESS_WRONLY : 0u;
 
   if (t == NULL || !session_logged_in()) { f->rax = SVC_EACCES; return; }
+  if ((t->sandbox_flags & SANDBOX_DENY_WRITE) != 0u &&
+      (access != FS_ACCESS_RDONLY ||
+       (flags & (FS_O_CREAT | FS_O_TRUNC)) != 0u)) {
+    f->rax = SVC_EACCES;
+    return;
+  }
   if (len < 2u || len > sizeof(path) || mode == 3u ||
       (flags & ~(3ULL | FS_O_CREAT | FS_O_EXCL | FS_O_TRUNC | FS_O_APPEND | FS_O_NONBLOCK)) != 0u ||
       ((flags & FS_O_EXCL) != 0u && (flags & FS_O_CREAT) == 0u) ||
@@ -527,6 +538,7 @@ static INT64 fs_do_io(trap_frame_t *f, int write, int positioned, int vector) {
   vm_space_t space = {0};
 
   if (t == NULL || !session_logged_in()) return SVC_EACCES;
+  if (write && (t->sandbox_flags & SANDBOX_DENY_WRITE) != 0u) return SVC_EACCES;
   slot = fs_fd_index(t, f->rdi);
   if (slot < 0 || (write ? TASK_FD(t)->fd[slot].access == FS_ACCESS_RDONLY
                          : TASK_FD(t)->fd[slot].access == FS_ACCESS_WRONLY)) return SVC_EBADF;
@@ -1678,6 +1690,186 @@ static void sys_https_call(trap_frame_t *f) {
   }
 }
 
+static UINT8 g_netproto_buf[NETPROTO_RX_MAX];
+
+static void sys_netproto_call_body(trap_frame_t *f) {
+  task_t *t = sched_current();
+  user_netproto_req_t req;
+  UINT32 ip = 0;
+  UINT32 cap;
+  UINT32 timeout;
+  UINT16 port;
+  int rc;
+
+  if (t == NULL || user_copy(t->cr3, f->rdi, &req, sizeof(req), 0) != 0) {
+    f->rax = (UINT64)-1;
+    return;
+  }
+  if ((req.mode != NETPROTO_MODE_TCP && req.mode != NETPROTO_MODE_UDP) ||
+      req.port == 0u || req.tx_len > NETPROTO_TX_MAX ||
+      bounded_strlen(req.host, sizeof(req.host)) >= sizeof(req.host)) {
+    f->rax = (UINT64)-1;
+    return;
+  }
+  cap = (UINT32)f->rdx;
+  if (cap == 0u) {
+    f->rax = (UINT64)-1;
+    return;
+  }
+  if (cap > (UINT32)sizeof(g_netproto_buf)) {
+    cap = (UINT32)sizeof(g_netproto_buf);
+  }
+  if (net_host_addr(req.host, &ip) == 0) {
+    UINT64 give_up;
+    UINT64 kick_at = 0;
+
+    if (net_dns_resolve(req.host) != 0) {
+      f->rax = (UINT64)-3;
+      return;
+    }
+    give_up = cpu_uptime_us() + 5000000ull;
+    while (net_dns_status() == 1 || net_dns_status() == 4) {
+      UINT64 now = cpu_uptime_us();
+      if (net_dns_status() == 4) {
+        (void)net_dns_tcp();
+        break;
+      }
+      net_tick();
+      if (now >= kick_at) {
+        (void)net_dns_kick();
+        kick_at = now + 250000ull;
+      }
+      sched_yield();
+      if (now > give_up) {
+        f->rax = (UINT64)-3;
+        return;
+      }
+    }
+    if (net_dns_status() != 2) {
+      f->rax = (UINT64)-3;
+      return;
+    }
+    ip = net_dns_addr();
+  }
+  port = req.port;
+  timeout = req.timeout_ms;
+  if (timeout == 0u) {
+    timeout = 5000u;
+  }
+  if (timeout < 100u) {
+    timeout = 100u;
+  }
+  if (timeout > 30000u) {
+    timeout = 30000u;
+  }
+  if (req.mode == NETPROTO_MODE_TCP) {
+    rc = net_proto_tcp(ip, port, req.tx, req.tx_len, g_netproto_buf, cap, timeout);
+  } else {
+    rc = net_proto_udp(ip, port, req.tx, req.tx_len, g_netproto_buf, cap, timeout);
+  }
+  kputs("[NETPROTO] mode=");
+  kputs_dec((UINT64)req.mode);
+  kputs(" rc=");
+  if (rc < 0) {
+    kputs("-");
+    kputs_dec((UINT64)(-rc));
+  } else {
+    kputs_dec((UINT64)rc);
+  }
+  kputs("\n");
+  if (rc < 0) {
+    f->rax = (UINT64)rc;
+    return;
+  }
+  if (rc > 0 && user_copy(t->cr3, f->rsi, g_netproto_buf, (UINT64)rc, 1) != 0) {
+    f->rax = (UINT64)-1;
+    return;
+  }
+  f->rax = (UINT64)rc;
+}
+
+static void sys_netproto_call(trap_frame_t *f) {
+  sys_netproto_call_body(f);
+}
+
+/* SYS_FTPD: control the built-in FTP server. op 0 start(port), 1 stop,
+ * 2 status (copies user_ftp_status_t to rdx when rcx is large enough). */
+static void sys_ftpd_call(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT64 op = f->rdi;
+  UINT16 port = (UINT16)f->rsi;
+
+  if (op == 0u) {
+    f->rax = (UINT64)(INT64)net_ftp_start(port);
+    return;
+  }
+  if (op == 1u) {
+    net_ftp_stop();
+    f->rax = 0u;
+    return;
+  }
+  if (op == 2u) {
+    user_ftp_status_t st;
+    if (t == NULL || f->rcx < sizeof(st) || f->rdx == 0u) {
+      f->rax = (UINT64)-1;
+      return;
+    }
+    st.active = (UINT32)net_ftp_active();
+    st.port = (UINT32)net_ftp_port();
+    st.data_connected = (UINT32)net_ftp_data_connected();
+    st.commands = net_ftp_commands();
+    st.files_sent = net_ftp_files_sent();
+    st.files_recv = net_ftp_files_recv();
+    if (user_copy(t->cr3, f->rdx, &st, sizeof(st), 1) != 0) {
+      f->rax = (UINT64)-1;
+      return;
+    }
+    f->rax = 0u;
+    return;
+  }
+  f->rax = (UINT64)-1;
+}
+
+/* SYS_SMBD: control the built-in SMB2 server. op 0 start(port), 1 stop,
+ * 2 status (copies user_smb_status_t to rdx when rcx is large enough). */
+static void sys_smbd_call(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT64 op = f->rdi;
+  UINT16 port = (UINT16)f->rsi;
+
+  if (op == 0u) {
+    f->rax = (UINT64)(INT64)net_smb_start(port);
+    return;
+  }
+  if (op == 1u) {
+    net_smb_stop();
+    f->rax = 0u;
+    return;
+  }
+  if (op == 2u) {
+    user_smb_status_t st;
+    if (t == NULL || f->rcx < sizeof(st) || f->rdx == 0u) {
+      f->rax = (UINT64)-1;
+      return;
+    }
+    st.active = (UINT32)net_smb_active();
+    st.port = (UINT32)net_smb_port();
+    st.connected = (UINT32)net_smb_connected();
+    st.connections = net_smb_connections();
+    st.requests = net_smb_requests();
+    st.reads = net_smb_reads();
+    st.writes = net_smb_writes();
+    st.dialect = net_smb_dialect();
+    if (user_copy(t->cr3, f->rdx, &st, sizeof(st), 1) != 0) {
+      f->rax = (UINT64)-1;
+      return;
+    }
+    f->rax = 0u;
+    return;
+  }
+  f->rax = (UINT64)-1;
+}
+
 /* Serial console for the no-graphics shell. op 0 writes a byte buffer to
  * COM1 (raw: the driver turns '\\n' into CRLF); op 1 drains the RX queue
  * into a buffer, non-blocking, and returns the byte count (0 when empty).
@@ -2113,6 +2305,25 @@ static void sys_tune(trap_frame_t *f) {
   }
 }
 
+/* sandbox(flags) - permanently add restrictive policy bits to this task.
+ * Forked children and threads inherit the bits; execve preserves them. */
+static void sys_sandbox(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT32 req;
+
+  if (t == NULL) {
+    f->rax = SVC_EACCES;
+    return;
+  }
+  req = (UINT32)f->rdi;
+  if ((req & ~SANDBOX_POLICY_MASK) != 0u) {
+    f->rax = SVC_EINVAL;
+    return;
+  }
+  t->sandbox_flags |= req;
+  f->rax = t->sandbox_flags;
+}
+
 static const sys_ent_t g_syscalls[] = {
     {SYS_YIELD, "yield", sys_yield_call},
     {SYS_WRITE, "write", sys_write},
@@ -2178,6 +2389,10 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_NCGL, "ncgl", ncgl_sys_call},
     {SYS_TUNE, "tune", sys_tune},
     {SYS_NVGPU, "nvgpu", nvgpu_sys_call},
+    {SYS_SANDBOX, "sandbox", sys_sandbox},
+    {SYS_NETPROTO, "netproto", sys_netproto_call},
+    {SYS_FTPD, "ftpd", sys_ftpd_call},
+    {SYS_SMBD, "smbd", sys_smbd_call},
     {SYS_DMESG, "dmesg", sys_dmesg},
     {SYS_LSEEK, "lseek", sys_fs_lseek},
     {SYS_PS, "ps", sys_ps},
@@ -2248,6 +2463,14 @@ static void syscall_dispatch(trap_frame_t *f) {
       g_abi_denials++;
       klog_emit(KLOG_DEBUG, "[TRAP] win32 ABI denied syscall");
     }
+    f->rax = (UINT64)SVC_EACCES;
+    return;
+  }
+
+  /* Kernel-enforced sandbox policy for trap operations. The new SYS_SANDBOX
+   * itself is never denied, so a child may tighten its own policy. */
+  if (t != NULL &&
+      svc_sandbox_denies(t->sandbox_flags, (UINT32)f->rax) != 0) {
     f->rax = (UINT64)SVC_EACCES;
     return;
   }

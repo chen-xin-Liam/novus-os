@@ -127,32 +127,62 @@ static void nd_sha_block(uint32_t h[8], const uint8_t block[64]) {
     h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
 }
 
-void nd_sha256(const uint8_t *buf, uint32_t len, uint8_t out32[32]) {
-    uint32_t h[8] = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
-                     0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
-    uint8_t tail[128];
-    uint32_t pos = 0;
-    uint32_t rem, tlen = 0, blocks, b, i;
-    uint64_t bits;
+void nd_sha256_init(nd_sha256_ctx *ctx) {
+    static const uint32_t iv[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+    };
+    uint32_t i;
+    if (ctx == NULL) return;
+    for (i = 0; i < 8u; i++) ctx->h[i] = iv[i];
+    ctx->total = 0u;
+    ctx->buf_len = 0u;
+}
 
-    while (pos + 64u <= len) {
-        nd_sha_block(h, buf + pos);
-        pos += 64u;
+void nd_sha256_update(nd_sha256_ctx *ctx, const uint8_t *buf, uint32_t len) {
+    uint32_t i = 0u;
+    if (ctx == NULL || buf == NULL || len == 0u) return;
+    ctx->total += (uint64_t)len;
+    if (ctx->buf_len > 0u) {
+        while (i < len && ctx->buf_len < 64u) {
+            ctx->buf[ctx->buf_len++] = buf[i++];
+        }
+        if (ctx->buf_len == 64u) {
+            nd_sha_block(ctx->h, ctx->buf);
+            ctx->buf_len = 0u;
+        }
     }
-    rem = len - pos;
-    for (i = 0; i < rem; i++) tail[tlen++] = buf[pos + i];
+    while (i + 64u <= len) {
+        nd_sha_block(ctx->h, buf + i);
+        i += 64u;
+    }
+    while (i < len) ctx->buf[ctx->buf_len++] = buf[i++];
+}
+
+void nd_sha256_final(nd_sha256_ctx *ctx, uint8_t out32[32]) {
+    uint8_t tail[128];
+    uint32_t tlen = 0u, i, blocks, b;
+    uint64_t bits;
+    if (ctx == NULL || out32 == NULL) return;
+    for (i = 0; i < ctx->buf_len; i++) tail[tlen++] = ctx->buf[i];
     tail[tlen++] = 0x80u;
     while ((tlen & 63u) != 56u) tail[tlen++] = 0u;
-    bits = (uint64_t)len * 8ull;
+    bits = ctx->total * 8ull;
     for (i = 0; i < 8u; i++) tail[tlen++] = (uint8_t)(bits >> (56u - 8u * i));
-
     blocks = tlen / 64u;
-    for (b = 0; b < blocks; b++) nd_sha_block(h, tail + b * 64u);
-
+    for (b = 0; b < blocks; b++) nd_sha_block(ctx->h, tail + b * 64u);
     for (i = 0; i < 8u; i++) {
-        out32[i*4]   = (uint8_t)(h[i] >> 24);
-        out32[i*4+1] = (uint8_t)(h[i] >> 16);
-        out32[i*4+2] = (uint8_t)(h[i] >> 8);
-        out32[i*4+3] = (uint8_t)h[i];
+        out32[i*4]   = (uint8_t)(ctx->h[i] >> 24);
+        out32[i*4+1] = (uint8_t)(ctx->h[i] >> 16);
+        out32[i*4+2] = (uint8_t)(ctx->h[i] >> 8);
+        out32[i*4+3] = (uint8_t)ctx->h[i];
     }
+}
+
+void nd_sha256(const uint8_t *buf, uint32_t len, uint8_t out32[32]) {
+    nd_sha256_ctx ctx;
+
+    nd_sha256_init(&ctx);
+    nd_sha256_update(&ctx, buf, len);
+    nd_sha256_final(&ctx, out32);
 }

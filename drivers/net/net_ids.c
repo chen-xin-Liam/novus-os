@@ -141,6 +141,26 @@ static const net_id_t g_ids[] = {
     {0x10ECu, 0x8139u, NET_FAMILY_RTL8139, "Realtek RTL8139"},
     {0x1113u, 0x1211u, NET_FAMILY_RTL8139, "Accton RTL8139"},
 
+    /* ---- Realtek RTL8168/8111/8169 gigabit (r8169 register model) ---- */
+    {0x10ECu, 0x8161u, NET_FAMILY_RTL8168, "Realtek RTL8169SB/8110SB"},
+    {0x10ECu, 0x8167u, NET_FAMILY_RTL8168, "Realtek RTL8110SC"},
+    {0x10ECu, 0x8168u, NET_FAMILY_RTL8168, "Realtek RTL8111/8168"},
+    {0x10ECu, 0x8169u, NET_FAMILY_RTL8168, "Realtek RTL8169"},
+    {0x1385u, 0x3110u, NET_FAMILY_RTL8168, "Netgear GA311"},
+    {0x1385u, 0x8169u, NET_FAMILY_RTL8168, "Netgear RTL8169"},
+    {0x1737u, 0x1032u, NET_FAMILY_RTL8168, "Linksys EG1032 v3"},
+
+    /* ---- NE2000/DP8390 PCI clones (10 Mbit, I/O port, word-wide) ---- */
+    {0x10ECu, 0x8029u, NET_FAMILY_NE2K, "Realtek RTL8029"},
+    {0x1050u, 0x0940u, NET_FAMILY_NE2K, "Winbond W89C940"},
+    {0x1050u, 0x5A5Au, NET_FAMILY_NE2K, "Winbond W89C940F"},
+    {0x11F6u, 0x1401u, NET_FAMILY_NE2K, "Compex RL2000"},
+    {0x8E2Eu, 0x3000u, NET_FAMILY_NE2K, "KTI ET32P2"},
+    {0x4A14u, 0x5000u, NET_FAMILY_NE2K, "NetVin NV5000SC"},
+    {0x1106u, 0x0926u, NET_FAMILY_NE2K, "VIA VT86C926"},
+    {0x10BDu, 0x0E34u, NET_FAMILY_NE2K, "SureCom NE34"},
+    {0x12C3u, 0x0058u, NET_FAMILY_NE2K, "Holtek HT80232"},
+
     /* ---- virtio-net (QEMU / KVM), legacy and modern device IDs ---- */
     {0x1AF4u, 0x1000u, NET_FAMILY_VIRTIO, "Virtio net (legacy)"},
     {0x1AF4u, 0x1041u, NET_FAMILY_VIRTIO, "Virtio net (1.0)"},

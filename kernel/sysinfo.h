@@ -44,8 +44,9 @@
 #define SYSINFO_REQ_INSTALL   0x031Fu /* are the installer payloads staged? */
 #define SYSINFO_REQ_TERMS     0x0321u /* get / accept the Terms of Use */
 #define SYSINFO_REQ_COMPONENT 0x0323u /* one component's version by index */
-#define SYSINFO_REQ_TUNE      0x0325u /* low-level scheduler tuning */
-#define SYSINFO_RSP_TUNE      0x0326u /* tuning snapshot (40 bytes) */
+#define SYSINFO_REQ_TUNE      0x0329u /* low-level scheduler tuning */
+#define SYSINFO_RSP_TUNE      0x032Au /* tuning snapshot (40 bytes) */
+#define SYSINFO_REQ_MONITOR   0x0325u /* live CPU/memory/disk/network counters */
 
 typedef struct {
   UINT32 lang;    /* 0 zh, 1 en */
@@ -91,6 +92,7 @@ typedef struct {
 #define SYSINFO_RSP_NET    0x0316u
 #define SYSINFO_RSP_TASKS2 0x0317u
 #define SYSINFO_RSP_DISPLAY 0x0319u
+#define SYSINFO_RSP_MONITOR 0x0326u
 #define SYSINFO_RSP_DEVLIST  0x031Cu
 #define SYSINFO_RSP_DEVFIELD 0x031Eu
 #define SYSINFO_RSP_INSTALL  0x0320u
@@ -357,6 +359,30 @@ typedef struct {
   UINT32 ticks;      /* total CPU ticks charged to the task */
   UINT32 base_slice; /* global base slice in ticks */
 } sysinfo_tune_rsp_t;
+/* Live device/resource snapshot for the task manager's line graphs.
+ * Everything is cumulative since boot except the mostly-static device
+ * fields; the client turns consecutive samples into percentages and
+ * per-second rates using `uptime` as the clock. 120 bytes including tail
+ * padding, one IPC payload. */
+#define SYSINFO_MONITOR_CPUS 4u
+
+typedef struct {
+  UINT64 uptime;             /* scheduler ticks (100 Hz) */
+  UINT64 cpu_total_ticks;    /* all ticks since boot */
+  UINT64 cpu_busy_ticks;     /* ticks charged to non-idle tasks */
+  UINT64 core_busy[SYSINFO_MONITOR_CPUS]; /* per-core busy ticks */
+  UINT64 mem_total_kb;       /* usable RAM */
+  UINT64 mem_free_kb;
+  UINT64 disk_read_bytes;    /* successful whole-disk reads */
+  UINT64 disk_write_bytes;   /* successful whole-disk writes */
+  UINT64 net_rx_bytes;       /* received Ethernet frame bytes, all NICs */
+  UINT64 net_tx_bytes;       /* transmitted Ethernet frame bytes, all NICs */
+  UINT32 cpu_count;          /* logical CPUs from firmware/shared memory */
+  UINT32 net_speed_mbps;     /* active link speed, 0 when unknown */
+  UINT8  net_link;           /* NET_LINK_* */
+  UINT8  net_state;          /* NET_STATE_* */
+  UINT8  pad[2];
+} sysinfo_monitor_t;
 
 /* Create the port. Call once, after the scheduler owns a task table. */
 void sysinfo_init(void);

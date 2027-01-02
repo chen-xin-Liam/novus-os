@@ -437,6 +437,25 @@ OPTIONAL_SHELL = (
     # decides how many bytes a parser sees, and what we send carries a real
     # checksum instead of "not computed".
     "udp-selftest.sh",
+    # Generic SYS_NETPROTO TCP/UDP request-reply exchange loop: handshake,
+    # transmit, bounded receive, idle completion and invalid-request guards.
+    "net-proto-selftest.sh",
+    # Built-in FTP server loopback test: banner/login, PASV, RETR, STOR,
+    # LIST, path commands, rename/delete and QUIT over the real server code.
+    "ftp-srv-selftest.sh",
+    # Built-in SMB2/SMB 2.1 server loopback test: dialect 2.1/2.0.2 negotiate,
+    # anonymous + NTLMSSP/SPNEGO guest session setup, tree connect, create,
+    # read/write/flush/close, query info/directory pagination and glob, echo,
+    # tree disconnect, logoff and restart over the real server code.
+    "smb-srv-selftest.sh",
+    # NE2000/DP8390 PCI and RTL8168/8111/8169 network driver host regression:
+    # register/ring programming, MAC PROM read, remote-DMA TX/RX, ring wrap,
+    # error accounting, descriptor ownership and link polling.
+    "eth-driver-selftest.sh",
+    # Phone package generator (tools/phonekit): Android boot image v0/v2,
+    # fastboot/recovery ZIP layout, huawei/oppo/generic profile guards,
+    # checksum verification and simulated fastboot/recovery installs.
+    "phonekit-selftest.sh",
     # IPv4 fragments: a datagram split by the path MTU is reassembled (in any
     # order, with the byte count as the completion test) instead of having its
     # tail dropped and its head handed up as a whole datagram whose transport

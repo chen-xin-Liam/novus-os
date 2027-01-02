@@ -686,7 +686,7 @@ int nuc_pack_blob(const UINT8 *blob, UINT32 size, UINT8 *out, UINT32 cap,
     put32(out + NUC_HDR_SIZE + NUC_SEG_SIZE + 0, NUC_SEG_BSS);
     put32(out + NUC_HDR_SIZE + NUC_SEG_SIZE + 4, 0u); /* no file bytes */
     put64(out + NUC_HDR_SIZE + NUC_SEG_SIZE + 8,
-          0x400000u + ((UINT64)size + 0xFFFu & ~0xFFFu));
+          0x400000u + (((UINT64)size + 0xFFFu) & ~0xFFFu));
     put64(out + NUC_HDR_SIZE + NUC_SEG_SIZE + 16, bss);
     put32(out + NUC_HDR_SIZE + NUC_SEG_SIZE + 24, 0x06u); /* R + W */
   }

@@ -14,6 +14,7 @@
 #include "nwm.h"
 #include "sched.h"
 #include "sysinfo.h"
+#include "shared_mem.h"
 #include "novus/drm.h"
 #include "devtab.h"
 #include "net.h"
@@ -811,6 +812,40 @@ static void req_tune(const ipc_msg_t *m) {
   answer(m, SYSINFO_RSP_TUNE, &r, sizeof(r));
 }
 
+static void req_monitor(const ipc_msg_t *m) {
+  sysinfo_monitor_t r;
+  UINT64 core[SYSINFO_MONITOR_CPUS];
+  shared_mem_t *sm;
+  netdev_t *d;
+  UINT32 i;
+
+  _Static_assert(sizeof(sysinfo_monitor_t) <= 128u,
+                 "sysinfo_monitor_t must fit one IPC payload");
+  memset(&r, 0, sizeof(r));
+  for (i = 0; i < SYSINFO_MONITOR_CPUS; i++) {
+    core[i] = 0u;
+  }
+  r.uptime = sched_ticks();
+  sched_monitor_cpu(&r.cpu_total_ticks, &r.cpu_busy_ticks, core,
+                    SYSINFO_MONITOR_CPUS);
+  for (i = 0; i < SYSINFO_MONITOR_CPUS; i++) {
+    r.core_busy[i] = core[i];
+  }
+  r.mem_total_kb = (UINT64)pmm_usable_pages() * 4u;
+  r.mem_free_kb = (UINT64)pmm_free_count() * 4u;
+  blkdev_io_stats(&r.disk_read_bytes, &r.disk_write_bytes);
+  net_io_stats(&r.net_rx_bytes, &r.net_tx_bytes);
+  sm = shared_mem_get();
+  r.cpu_count = (sm != NULL && sm->cpu_cores != 0u) ? sm->cpu_cores : 1u;
+  d = net_active();
+  if (d != NULL) {
+    r.net_speed_mbps = d->speed_mbps;
+    r.net_link = d->link;
+    r.net_state = d->state;
+  }
+  answer(m, SYSINFO_RSP_MONITOR, &r, sizeof(r));
+}
+
 static void handle(const ipc_msg_t *m) {
   switch (m->hdr.type) {
   case SYSINFO_REQ_TASKS:
@@ -881,6 +916,9 @@ static void handle(const ipc_msg_t *m) {
     break;
   case SYSINFO_REQ_TUNE:
     req_tune(m);
+    break;
+  case SYSINFO_REQ_MONITOR:
+    req_monitor(m);
     break;
   default:
     rsp_err(m);

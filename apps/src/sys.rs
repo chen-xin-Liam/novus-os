@@ -119,7 +119,7 @@ pub fn transport_call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
 pub fn is_transport(nr: u64) -> bool {
     matches!(nr, 1 | 2 | 4 | 5 | 6 | 7 | 27 | 38 | 40 |
                  44 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 59 |
-                 60 | 66 | 67 | 83 | 84)
+                 60 | 66 | 67 | 83 | 84 | 85 | 86 | 87 | 88)
 }
 
 /// One operation, by whichever path it travels on.
@@ -130,6 +130,128 @@ pub fn call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
     } else {
         crate::svc::call(nr, a, b, c, d)
     }
+}
+
+/* ---- kernel-enforced sandbox policy (SYS_SANDBOX) ---- */
+pub const SANDBOX_DENY_WRITE: u32 = 0x01;
+pub const SANDBOX_DENY_NET: u32 = 0x02;
+pub const SANDBOX_DENY_EXEC: u32 = 0x04;
+
+/// Add restrictive policy bits to the calling task. Bits cannot be cleared;
+/// children inherit them across fork/clone and execve preserves them.
+pub fn sandbox_enter(flags: u32) -> i64 {
+    call(85, flags as u64, 0, 0, 0)
+}
+
+/* ---- generic application-protocol transport (SYS_NETPROTO) ---- */
+pub const NETPROTO_MODE_TCP: u32 = 0;
+pub const NETPROTO_MODE_UDP: u32 = 1;
+pub const NETPROTO_TX_MAX: usize = 512;
+pub const NETPROTO_HOST_MAX: usize = 64;
+pub const NETPROTO_RX_MAX: usize = 8192;
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct NetprotoReq {
+    pub mode: u32,
+    pub port: u16,
+    pub reserved0: u16,
+    pub timeout_ms: u32,
+    pub tx_len: u32,
+    pub host: [u8; NETPROTO_HOST_MAX],
+    pub tx: [u8; NETPROTO_TX_MAX],
+}
+
+impl NetprotoReq {
+    pub fn zeroed() -> Self {
+        Self {
+            mode: 0,
+            port: 0,
+            reserved0: 0,
+            timeout_ms: 0,
+            tx_len: 0,
+            host: [0u8; NETPROTO_HOST_MAX],
+            tx: [0u8; NETPROTO_TX_MAX],
+        }
+    }
+}
+
+/// One bounded TCP or UDP request/reply. Returns received byte count or a
+/// negative error (-1 bad request, -2 connect/send failed, -3 timeout/DNS).
+pub fn netproto(req: &NetprotoReq, out: &mut [u8]) -> i64 {
+    call(
+        86,
+        req as *const NetprotoReq as u64,
+        out.as_mut_ptr() as u64,
+        out.len().min(NETPROTO_RX_MAX) as u64,
+        0,
+    )
+}
+
+/* ---- built-in FTP server (SYS_FTPD) ---- */
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FtpdStatus {
+    pub active: u32,
+    pub port: u32,
+    pub data_connected: u32,
+    pub commands: u32,
+    pub files_sent: u32,
+    pub files_recv: u32,
+}
+
+const _: [(); 24] = [(); core::mem::size_of::<FtpdStatus>()];
+
+pub fn ftpd_start(port: u16) -> i64 {
+    call(87, 0, port as u64, 0, 0)
+}
+
+pub fn ftpd_stop() -> i64 {
+    call(87, 1, 0, 0, 0)
+}
+
+pub fn ftpd_status(status: &mut FtpdStatus) -> i64 {
+    call(
+        87,
+        2,
+        0,
+        status as *mut FtpdStatus as u64,
+        core::mem::size_of::<FtpdStatus>() as u64,
+    )
+}
+
+/* ---- built-in SMB2 server (SYS_SMBD) ---- */
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SmbdStatus {
+    pub active: u32,
+    pub port: u32,
+    pub connected: u32,
+    pub connections: u32,
+    pub requests: u32,
+    pub reads: u32,
+    pub writes: u32,
+    pub dialect: u32,
+}
+
+const _: [(); 32] = [(); core::mem::size_of::<SmbdStatus>()];
+
+pub fn smbd_start(port: u16) -> i64 {
+    call(88, 0, port as u64, 0, 0)
+}
+
+pub fn smbd_stop() -> i64 {
+    call(88, 1, 0, 0, 0)
+}
+
+pub fn smbd_status(status: &mut SmbdStatus) -> i64 {
+    call(
+        88,
+        2,
+        0,
+        status as *mut SmbdStatus as u64,
+        core::mem::size_of::<SmbdStatus>() as u64,
+    )
 }
 
 pub fn write(bytes: &[u8]) -> i64 {
@@ -153,11 +275,11 @@ pub const TUNE_MODE_BALANCED: u64 = 0;
 pub const TUNE_MODE_LATENCY: u64 = 1;
 pub const TUNE_MODE_THROUGHPUT: u64 = 2;
 
-/// SYS_TUNE(85): change this process's own scheduling priority or slice.
+/// SYS_TUNE(89): change this process's own scheduling priority or slice.
 /// `set` = false queries (prio/slice return the current value, MODE returns
 /// the global mode); `set` = true applies `value`.
 pub fn tune(id: u64, set: bool, value: u64) -> i64 {
-    call(85, id, set as u64, value, 0)
+    call(89, id, set as u64, value, 0)
 }
 
 pub fn dmesg(buf: &mut [u8], previous: bool) -> i64 {

@@ -79,8 +79,16 @@ int  net_e1000_probe(void) { return 0; }
 int  net_igb_probe(void) { return 0; }
 int  net_virtio_probe(void) { return 0; }
 int  net_rtl8139_probe(void) { return 0; }
+int  net_rtl8168_probe(void) { return -1; }
+int  net_ne2k_probe(void) { return -1; }
 int  net_wifi_probe(void) { return 0; }
 void pci_log(void) {}
+void net_ftp_input(const UINT8 *p, UINT32 l, UINT32 s) { (void)p; (void)l; (void)s; }
+void net_ftp_tick(void) {}
+void net_smb_input(const UINT8 *p, UINT32 l, UINT32 s) { (void)p; (void)l; (void)s; }
+void net_smb_tick(void) {}
+void net_proto_udp_input(const UINT8 *p, UINT32 l, UINT32 s, UINT16 sp) { (void)p; (void)l; (void)s; (void)sp; }
+void net_h3_input(const UINT8 *d, UINT32 l, UINT32 s, UINT16 sp) { (void)d; (void)l; (void)s; (void)sp; }
 
 /* ---- fake device --------------------------------------------------------- */
 
