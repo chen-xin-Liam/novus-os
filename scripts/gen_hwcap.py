@@ -58,7 +58,7 @@ DATA = r"""
 313|3|partition tables|3|GPT parsing is implemented for installed disks.|A 3
 314|3|filesystems|3|NovusFS, ext4, NTFS, FAT, exFAT and ISO9660 are present.|A 3
 315|3|TRIM|3|NovusFS trim releases blocks through the WAL.|A 3
-316|3|SMART|0|No SMART passthrough.|A 0
+316|3|SMART|3|ATA/IDE SMART and NVMe Health log are read; USB bridges not supported.|ANY blk_ahci,blk_nvme,blk_ide 3
 401|4|Intel UHD / Iris|2|PCI display class is detected; GOP framebuffer is the usable output.|F gpu_intel 1 2
 402|4|AMD integrated GPU|1|PCI display class is detected; GOP framebuffer is the usable output.|F gpu_amd 1 1
 403|4|NVIDIA discrete GPU|1|PCI display class is detected; GOP framebuffer is the usable output.|F gpu_nvidia 1 1

@@ -65,7 +65,7 @@ static const hwcap_item_t g_items[HWCAP_ITEM_COUNT] = {
   {313u, 3u, 3u, "partition tables", "GPT parsing is implemented for installed disks."},
   {314u, 3u, 3u, "filesystems", "NovusFS, ext4, NTFS, FAT, exFAT and ISO9660 are present."},
   {315u, 3u, 3u, "TRIM", "NovusFS trim releases blocks through the WAL."},
-  {316u, 3u, 0u, "SMART", "No SMART passthrough."},
+  {316u, 3u, 3u, "SMART", "ATA/IDE SMART and NVMe Health log are read; USB bridges not supported."},
   {401u, 4u, 2u, "Intel UHD / Iris", "PCI display class is detected; GOP framebuffer is the usable output."},
   {402u, 4u, 1u, "AMD integrated GPU", "PCI display class is detected; GOP framebuffer is the usable output."},
   {403u, 4u, 1u, "NVIDIA discrete GPU", "PCI display class is detected; GOP framebuffer is the usable output."},
@@ -246,7 +246,7 @@ static UINT8 runtime_status(const hwcap_item_t *item, const hwcap_facts_t *f) {
   case 313u: return 3;
   case 314u: return 3;
   case 315u: return 3;
-  case 316u: return 0;
+  case 316u: return (f->blk_ahci != 0u || f->blk_nvme != 0u || f->blk_ide != 0u ? 3u : 0u);
   case 401u: return (f->gpu_intel >= 1u ? 2u : 0u);
   case 402u: return (f->gpu_amd >= 1u ? 1u : 0u);
   case 403u: return (f->gpu_nvidia >= 1u ? 1u : 0u);

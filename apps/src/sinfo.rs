@@ -69,6 +69,113 @@ pub const REQ_MONITOR: u16 = 0x0325;
 pub const RSP_MONITOR: u16 = 0x0326;
 pub const REQ_NOTIFY: u16 = 0x032D;
 pub const RSP_NOTIFY: u16 = 0x032E;
+pub const REQ_DISK_SMART: u16 = 0x0335;
+pub const RSP_DISK_SMART: u16 = 0x0336;
+
+pub const SMART_STATUS_OK: u32 = 0;
+pub const SMART_STATUS_UNSUPPORTED: u32 = 1;
+pub const SMART_STATUS_ERROR: u32 = 2;
+pub const SMART_STATUS_INVALID: u32 = 3;
+
+pub const SMART_KIND_UNKNOWN: u32 = 0;
+pub const SMART_KIND_ATA: u32 = 1;
+pub const SMART_KIND_NVME: u32 = 2;
+
+pub const SMART_HEALTH_UNKNOWN: u32 = 0;
+pub const SMART_HEALTH_GOOD: u32 = 1;
+pub const SMART_HEALTH_WARNING: u32 = 2;
+pub const SMART_HEALTH_FAILING: u32 = 3;
+
+pub const SMART_INFO_TEMP_VALID: u32 = 0x0001;
+pub const SMART_INFO_POWER_ON_VALID: u32 = 0x0002;
+pub const SMART_INFO_POWER_CYCLES_VALID: u32 = 0x0004;
+pub const SMART_INFO_WEAR_VALID: u32 = 0x0008;
+pub const SMART_INFO_ATTRS_VALID: u32 = 0x0010;
+
+pub const SMART_WARN_REALLOCATED: u32 = 0x0001;
+pub const SMART_WARN_PENDING: u32 = 0x0002;
+pub const SMART_WARN_UNCORRECTABLE: u32 = 0x0004;
+pub const SMART_WARN_CRC: u32 = 0x0008;
+pub const SMART_WARN_TEMPERATURE: u32 = 0x0010;
+pub const SMART_WARN_THRESHOLD: u32 = 0x0020;
+pub const SMART_WARN_WEAR: u32 = 0x0040;
+pub const SMART_WARN_MEDIA: u32 = 0x0080;
+pub const SMART_WARN_CRITICAL: u32 = 0x0100;
+
+#[repr(C)]
+struct SmartReq {
+    index: u32,
+    flags: u32,
+}
+
+/// One block device's SMART / health snapshot from kernel/sysinfo.h.
+/// 120 bytes, fitting one IPC payload.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DiskSmart {
+    pub status: u32,
+    pub kind: u32,
+    pub health: u32,
+    pub temperature_c: i32,
+    pub flags: u32,
+    pub power_on_hours: u32,
+    pub power_cycles: u32,
+    pub reallocated_sectors: u32,
+    pub pending_sectors: u32,
+    pub uncorrectable_sectors: u32,
+    pub crc_errors: u32,
+    pub wear_percent: u32,
+    pub media_errors: u32,
+    pub critical_warning: u32,
+    pub warning_flags: u32,
+    pub index: u32,
+    pub total: u32,
+    pub name: [u8; 12],
+    pub model: [u8; 24],
+    pub serial: [u8; 16],
+}
+
+const _: () = assert!(core::mem::size_of::<DiskSmart>() == 120);
+
+impl DiskSmart {
+    fn trimmed(raw: &[u8]) -> &str {
+        let mut end = raw.len();
+        while end > 0 && (raw[end - 1] == 0 || raw[end - 1] == b' ') {
+            end -= 1;
+        }
+        let mut start = 0;
+        while start < end && raw[start] == b' ' {
+            start += 1;
+        }
+        core::str::from_utf8(&raw[start..end]).unwrap_or("")
+    }
+
+    pub fn name(&self) -> &str {
+        Self::trimmed(&self.name)
+    }
+
+    pub fn model(&self) -> &str {
+        Self::trimmed(&self.model)
+    }
+
+    pub fn serial(&self) -> &str {
+        Self::trimmed(&self.serial)
+    }
+
+    pub fn temp_valid(&self) -> bool {
+        (self.flags & SMART_INFO_TEMP_VALID) != 0
+    }
+
+    pub fn temp_display(&self) -> i32 {
+        self.temperature_c
+    }
+}
+
+/// Query one block device's SMART snapshot by blkdev table index.
+pub fn disk_smart(port: u64, index: u32) -> Option<DiskSmart> {
+    let req = SmartReq { index, flags: 0 };
+    query(port, REQ_DISK_SMART, ipc::bytes_of(&req), RSP_DISK_SMART)?.read()
+}
 
 pub const MONITOR_CPUS: usize = 4;
 

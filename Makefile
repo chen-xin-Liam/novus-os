@@ -219,6 +219,7 @@ SRC := arch/x86_64/boot/main.c \
          drivers/storage/ahci/ahci.c \
          drivers/storage/nvme/nvme.c \
          drivers/storage/ahci/ide.c \
+         drivers/storage/smart.c \
          drivers/usb/xhci/usb.c \
          drivers/usb/hid/hid_boot.c \
          drivers/usb/xhci/uhci.c \

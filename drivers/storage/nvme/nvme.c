@@ -1,4 +1,5 @@
 #include "nvme.h"
+#include "../smart.h"
 #include "novus/block.h"
 #include "kernel.h"
 #include "mm.h"
@@ -24,6 +25,8 @@
 #define NVME_ADMIN_CREATE_SQ 0x01u
 #define NVME_ADMIN_CREATE_CQ 0x05u
 #define NVME_ADMIN_IDENTIFY 0x06u
+#define NVME_ADMIN_GET_LOG 0x02u
+#define NVME_LOG_SMART 0x02u
 #define NVME_NVM_WRITE 0x01u
 #define NVME_NVM_READ 0x02u
 #define NVME_NVM_FLUSH 0x00u
@@ -87,6 +90,8 @@ typedef struct {
   nvme_queue_t io;
   blkdev_t dev;
   char name[8];
+  char model[24];
+  char serial[16];
 } nvme_ctrl_t;
 
 /* A namespace is what the block layer mounts; one controller can own several.
@@ -360,6 +365,7 @@ static int nvme_blk_read(void *ctx, UINT64 sector, UINTN count, void *buf);
 static int nvme_blk_write(void *ctx, UINT64 sector, UINTN count,
                          const void *buf);
 static int nvme_blk_flush(void *ctx);
+static int nvme_blk_smart(void *ctx, blk_smart_t *out);
 
 static int nvme_setup_namespaces(nvme_ctrl_t *ctrl) {
   UINT32 nslist[64];
@@ -430,6 +436,7 @@ static int nvme_setup_namespaces(nvme_ctrl_t *ctrl) {
     ns->dev.read = nvme_blk_read;
     ns->dev.write = nvme_blk_write;
     ns->dev.flush = nvme_blk_flush;
+    ns->dev.smart = nvme_blk_smart;
     /* The first namespace keeps the classic "nvmeN"; extras follow the
      * "nvmeNnM" convention. */
     if (registered == 0) {
@@ -601,6 +608,52 @@ static int nvme_blk_flush(void *ctx) {
   return rc;
 }
 
+/* Get Log Page (LID 0x02, SMART/Health Information): one 512-byte page in
+ * ctrl->data. NUMDL = 127 (128 dwords minus one), LID in bits 31:16 of
+ * CDW10; NSID 0xFFFFFFFF selects the controller-wide log. */
+static int nvme_get_smart_log(nvme_ctrl_t *ctrl) {
+  nvme_cmd_t command;
+
+  memset(ctrl->data, 0, SMART_NVME_LOG_BYTES);
+  memset(&command, 0, sizeof(command));
+  command.opcode = NVME_ADMIN_GET_LOG;
+  command.nsid = 0xFFFFFFFFu;
+  command.prp1 = ctrl->data_phys;
+  command.cdw10 = ((UINT32)NVME_LOG_SMART << 16) | 127u;
+  return nvme_admin(ctrl, &command);
+}
+
+static int nvme_blk_smart(void *ctx, blk_smart_t *out) {
+  nvme_ns_t *ns = (nvme_ns_t *)ctx;
+  nvme_ctrl_t *ctrl;
+  UINT32 i;
+  int rc;
+
+  if (ns == NULL || ns->ctrl == NULL || out == NULL) {
+    return BLK_SMART_RC_ERROR;
+  }
+  ctrl = ns->ctrl;
+  smart_reset(out);
+  out->kind = BLK_SMART_KIND_NVME;
+  for (i = 0; i + 1u < (UINT32)sizeof(out->model) &&
+                  ctrl->model[i] != '\0'; i++) {
+    out->model[i] = ctrl->model[i];
+  }
+  for (i = 0; i + 1u < (UINT32)sizeof(out->serial) &&
+                  ctrl->serial[i] != '\0'; i++) {
+    out->serial[i] = ctrl->serial[i];
+  }
+  if (nvme_lock(ctrl) != 0) {
+    return BLK_SMART_RC_ERROR;
+  }
+  rc = nvme_get_smart_log(ctrl);
+  if (rc == 0) {
+    smart_parse_nvme_log(ctrl->data, out);
+  }
+  __sync_lock_release(&ctrl->locked);
+  return (rc == 0) ? BLK_SMART_RC_OK : BLK_SMART_RC_ERROR;
+}
+
 static int nvme_controller_init(const pci_dev_t *pci) {
   nvme_ctrl_t *ctrl;
   UINT64 bar;
@@ -721,6 +774,9 @@ static int nvme_controller_init(const pci_dev_t *pci) {
     nvme_free_ctrl(ctrl);
     return -1;
   }
+  smart_parse_nvme_identify(ctrl->data, ctrl->model,
+                            (UINT32)sizeof(ctrl->model), ctrl->serial,
+                            (UINT32)sizeof(ctrl->serial));
   if (nvme_create_io_queues(ctrl) != 0) {
     kputs("[NVMe] I/O queue setup failed\n");
     nvme_free_ctrl(ctrl);

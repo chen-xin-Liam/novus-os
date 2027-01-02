@@ -400,6 +400,7 @@ OPTIONAL_SHELL = (
     "vfs-dotpath-selftest.sh",
     "ntfs-trunc-selftest.sh",
     "ahci-cfis-selftest.sh",
+    "smart-selftest.sh",
     "browser-charset-selftest.sh",
     "browser-chunk-selftest.sh",
     "browser-cookie-selftest.sh",

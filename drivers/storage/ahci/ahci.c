@@ -1,4 +1,5 @@
 #include "ahci.h"
+#include "../smart.h"
 #include "novus/block.h"
 #include "irq.h"
 #include "kernel.h"
@@ -56,6 +57,14 @@
 #define AHCI_CMD_FLUSH 0xE7u
 #define AHCI_CMD_STANDBY_IMM 0xE0u
 #define AHCI_PXSIG 0x24u
+/* Received FIS area layout (AHCI 1.3 4.2.1): the D2H Register FIS lives at
+ * offset 0x40, after DMA Setup (0x00) and PIO Setup (0x20). */
+#define AHCI_FIS_D2H_OFFSET 0x40u
+#define AHCI_FIS_LEN 20u
+#define AHCI_CMD_SMART 0xB0u
+#define AHCI_SMART_READ_DATA 0xD0u
+#define AHCI_SMART_READ_THRESH 0xD1u
+#define AHCI_SMART_RETURN_STATUS 0xDAu
 
 /* PxSIG (AHCI 1.3 3.3.9) says what answered on the link, and it is the only
  * thing that does: the DET bits only claim "something is there". Only 0x101 is
@@ -106,6 +115,9 @@ typedef struct {
   UINT32 sectors_per_block;
   UINT64 block_count;
   int lba48;
+  int smart_capable;
+  char model[24];
+  char serial[16];
   volatile int locked;
   /* Where the current holder took the lock, so a leak names its caller
    * instead of only the victim. */
@@ -308,8 +320,32 @@ static void ahci_build_cfis(UINT8 *fis, UINT8 command, UINT64 lba,
   fis[13] = (UINT8)(count >> 8);
 }
 
-static int ahci_issue(ahci_port_t *p, UINT8 command, UINT64 lba,
-                      UINT16 count, UINT32 bytes, int write, int lba48) {
+/* Build the H2D FIS of an ATA SMART command (0xB0). The SMART subcommand
+ * rides in Features, the sector count in byte 12, and the magic cylinder
+ * pair 0x4F/0xC2 in LBA Mid/High. Device/Head follows the ATA SMART table:
+ * bit7=1, bit5=1, drive select D=0, bit6 clear (0xA0). */
+static void ahci_build_smart_fis(UINT8 *fis, UINT8 feature, UINT8 sector_count,
+                                 UINT8 lba_low, UINT8 lba_mid,
+                                 UINT8 lba_high) {
+  memset(fis, 0, 16);
+  fis[0] = 0x27; /* host-to-device register FIS */
+  fis[1] = 0x80;
+  fis[2] = AHCI_CMD_SMART;
+  fis[3] = feature;
+  fis[4] = lba_low;
+  fis[5] = lba_mid;
+  fis[6] = lba_high;
+  fis[7] = 0xA0;
+  fis[12] = sector_count;
+}
+
+/* Issue one command with a caller-built FIS. `result_fis` (when non-NULL)
+ * receives the 20-byte D2H Register FIS from the received-FIS area after
+ * completion, which ATA SMART RETURN STATUS uses to return 4F/C2 or F4/2C
+ * in the cylinder registers. `quiet` suppresses the one-shot failure log. */
+static int ahci_issue_fis(ahci_port_t *p, const UINT8 *fis_in,
+                          UINT8 command, UINT32 bytes, int write,
+                          UINT8 *result_fis, int quiet) {
   ahci_cmd_header_t *header = &p->headers[0];
   UINT8 *fis = p->table->cfis;
   UINT32 tfd;
@@ -349,7 +385,7 @@ static int ahci_issue(ahci_port_t *p, UINT8 command, UINT64 lba,
   /* The single command slot and shared data page are reused for every
    * request, so callers serialize access to this port. Publish the filled
    * command before setting PxCI, which hands it to the controller. */
-  ahci_build_cfis(fis, command, lba, count, lba48);
+  memcpy(fis, fis_in, 16);
 
   __sync_synchronize();
   ahci_write(p->regs, AHCI_PXIS, 0xFFFFFFFFu);
@@ -362,7 +398,17 @@ static int ahci_issue(ahci_port_t *p, UINT8 command, UINT64 lba,
     if ((ahci_read(p->regs, AHCI_PXCI) & 1u) == 0) {
       __sync_synchronize();
       if ((ahci_read(p->regs, AHCI_PXTFD) & AHCI_TFD_ERR) != 0) {
-        goto fail;
+        /* SMART RETURN STATUS may flag ERR while still placing the
+         * verdict in the D2H cylinder registers; callers that asked for
+         * the FIS inspect it themselves instead of losing the answer. */
+        if (result_fis == NULL) {
+          goto fail;
+        }
+      }
+      if (result_fis != NULL) {
+        const UINT8 *d2h =
+            (const UINT8 *)phys_to_virt(p->fis_phys) + AHCI_FIS_D2H_OFFSET;
+        memcpy(result_fis, d2h, AHCI_FIS_LEN);
       }
       return 0;
     }
@@ -370,7 +416,7 @@ static int ahci_issue(ahci_port_t *p, UINT8 command, UINT64 lba,
 fail:
   /* First few failures only: probing empty ports aborts IDENTIFY on each of
    * them, and that must not hide the interesting command. */
-  if (ahci_reported < 8u) {
+  if (!quiet && ahci_reported < 8u) {
     ahci_reported++;
     kputs("[AHCI] port ");
     kputs_hex((UINT64)(p - &ahci_ports[0]));
@@ -403,6 +449,14 @@ fail:
   return -1;
 }
 
+static int ahci_issue(ahci_port_t *p, UINT8 command, UINT64 lba,
+                      UINT16 count, UINT32 bytes, int write, int lba48) {
+  UINT8 fis[16];
+
+  ahci_build_cfis(fis, command, lba, count, lba48);
+  return ahci_issue_fis(p, fis, command, bytes, write, NULL, 0);
+}
+
 static int ahci_identify(ahci_port_t *p) {
   UINT16 *id = (UINT16 *)p->data;
   UINT32 logical_bytes = BLKDEV_SECTOR_SIZE;
@@ -411,6 +465,12 @@ static int ahci_identify(ahci_port_t *p) {
   if (ahci_issue(p, AHCI_CMD_IDENTIFY, 0, 1, 512, 0, 0) != 0) {
     return -1;
   }
+  smart_parse_ata_identify(id, p->model, (UINT32)sizeof(p->model),
+                           p->serial, (UINT32)sizeof(p->serial));
+  /* IDENTIFY word 82 bit0 advertises the SMART feature set; word 85 says
+   * it is enabled, word 87 covers SMART self-test capable devices. */
+  p->smart_capable = ((id[82] & 1u) != 0u || (id[85] & 1u) != 0u ||
+                      (id[87] & 1u) != 0u) ? 1 : 0;
   if ((id[83] & (1u << 10)) != 0) {
     p->lba48 = 1;
     blocks = (UINT64)id[100] | ((UINT64)id[101] << 16) |
@@ -652,6 +712,84 @@ static int ahci_blk_powerdown(void *ctx) {
  * therefore reports UNKNOWN for an AHCI drive rather than a state nobody
  * can vouch for. */
 
+/* Issue one SMART subcommand with a 512-byte data-in phase. Caller holds
+ * the port lock and IRQs are disabled. */
+static int ahci_smart_read_sector(ahci_port_t *p, UINT8 feature) {
+  UINT8 fis[16];
+
+  ahci_build_smart_fis(fis, feature, 1u, 1u, 0x4Fu, 0xC2u);
+  memset(p->data, 0, 512u);
+  return ahci_issue_fis(p, fis, AHCI_CMD_SMART, 512u, 0, NULL, 1);
+}
+
+static int ahci_smart_return_status(ahci_port_t *p, UINT8 *rfis) {
+  UINT8 fis[16];
+
+  ahci_build_smart_fis(fis, AHCI_SMART_RETURN_STATUS, 0u, 0u,
+                       0x4Fu, 0xC2u);
+  return ahci_issue_fis(p, fis, AHCI_CMD_SMART, 0u, 0, rfis, 1);
+}
+
+/* Read ATA SMART health through AHCI. READ DATA provides the attributes,
+ * READ THRESHOLDS lets prefailure attributes be compared with their
+ * normalized thresholds, and RETURN STATUS confirms the drive's own
+ * threshold-exceeded verdict in the D2H FIS cylinder registers. */
+static int ahci_blk_smart(void *ctx, blk_smart_t *out) {
+  ahci_port_t *p = (ahci_port_t *)ctx;
+  UINT64 saved;
+  UINT8 thresholds[256];
+  UINT8 rfis[AHCI_FIS_LEN];
+  int have_thr;
+  int rc;
+
+  if (p == NULL || out == NULL) {
+    return BLK_SMART_RC_ERROR;
+  }
+  smart_reset(out);
+  out->kind = BLK_SMART_KIND_ATA;
+  {
+    UINT32 i;
+    for (i = 0; i + 1u < (UINT32)sizeof(out->model) &&
+                    p->model[i] != '\0'; i++) {
+      out->model[i] = p->model[i];
+    }
+    for (i = 0; i + 1u < (UINT32)sizeof(out->serial) &&
+                    p->serial[i] != '\0'; i++) {
+      out->serial[i] = p->serial[i];
+    }
+  }
+  if (!p->smart_capable) {
+    return BLK_SMART_RC_UNSUPPORTED;
+  }
+  saved = irq_save();
+  if (ahci_lock(p) != 0) {
+    irq_restore(saved);
+    return BLK_SMART_RC_ERROR;
+  }
+  have_thr = (ahci_smart_read_sector(p, AHCI_SMART_READ_THRESH) == 0);
+  if (have_thr) {
+    smart_parse_ata_thresholds(p->data, thresholds);
+  }
+  if (ahci_smart_read_sector(p, AHCI_SMART_READ_DATA) != 0) {
+    ahci_unlock(p);
+    irq_restore(saved);
+    return BLK_SMART_RC_ERROR;
+  }
+  smart_parse_ata_data(p->data, have_thr ? thresholds : NULL, out);
+  rc = ahci_smart_return_status(p, rfis);
+  if (rc == 0) {
+    /* D2H FIS bytes 5/6 are LBA Mid/High (Cylinder Low/High). */
+    if (rfis[5] == 0xF4u && rfis[6] == 0x2Cu) {
+      smart_apply_ata_return_status(1, out);
+    } else if (rfis[5] == 0x4Fu && rfis[6] == 0xC2u) {
+      smart_apply_ata_return_status(0, out);
+    }
+  }
+  ahci_unlock(p);
+  irq_restore(saved);
+  return BLK_SMART_RC_OK;
+}
+
 /* Classify a port signature. Kept apart from the probe so the host test can
  * pin the table: everything except 0x101 must stay away from IDENTIFY. */
 static int ahci_sig_kind(UINT32 sig) {
@@ -779,6 +917,7 @@ static int ahci_port_init(volatile UINT32 *hba, UINT32 index,
   p->dev.write = ahci_blk_write;
   p->dev.flush = ahci_blk_flush;
   p->dev.powerdown = ahci_blk_powerdown;
+  p->dev.smart = ahci_blk_smart;
   p->dev.power_irq_safe = 1;
   p->name[0] = 'a'; p->name[1] = 'h'; p->name[2] = 'c'; p->name[3] = 'i';
   p->name[4] = (char)('0' + (ahci_port_count / 10));
