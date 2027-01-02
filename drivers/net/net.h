@@ -72,6 +72,67 @@ typedef struct {
   UINT32 gw;
 } net_cfg_t;
 
+/* ---- network diagnostics: ARP table, route table and lower-level cache -- */
+
+#define NET_ARP_SLOTS          8
+#define NET_ARP_TTL_MS         30000u /* 30 s at 100 Hz */
+#define NET_ROUTE_MAX          4
+#define NET_ROUTE_CACHE_SLOTS  8
+#define NET_ROUTE_CACHE_TTL_MS 30000u
+
+#define NET_ARP_FLAG_VALID   0x01u
+#define NET_ARP_FLAG_GATEWAY 0x02u
+
+#define NET_ROUTE_FLAG_UP        0x01u
+#define NET_ROUTE_FLAG_DEFAULT   0x02u
+#define NET_ROUTE_FLAG_CONNECTED 0x04u
+#define NET_ROUTE_FLAG_CACHE     0x08u
+
+typedef struct {
+  UINT32 ip;
+  UINT8  mac[6];
+  UINT8  flags;
+  UINT8  pad;
+  UINT32 age_ms;
+  UINT32 ttl_ms;
+  UINT32 hits;
+  UINT32 slot;
+} net_arp_info_t;
+
+typedef struct {
+  UINT32 dest;
+  UINT32 mask;
+  UINT32 gateway;
+  UINT32 metric;
+  UINT32 flags;
+  UINT32 age_ms; /* 0 for a routing-table entry, age since cached for a cache hit */
+  UINT32 hits;   /* lookup hits captured by the route cache */
+  char   iface[12];
+  UINT8  prefix; /* prefix length (number of mask bits) */
+  UINT8  pad[3];
+} net_route_info_t;
+
+typedef struct {
+  UINT32 arp_entries;
+  UINT32 arp_capacity;
+  UINT32 arp_hits;
+  UINT32 arp_misses;
+  UINT32 arp_learns;
+  UINT32 arp_expired;
+  UINT32 arp_evictions;
+  UINT32 arp_flushes;
+  UINT32 route_entries;
+  UINT32 route_capacity;
+  UINT32 route_cache_entries;
+  UINT32 route_cache_capacity;
+  UINT32 route_hits;
+  UINT32 route_misses;
+  UINT32 route_flushes;
+  UINT32 route_rebuilds;
+  UINT32 route_generation;
+  UINT32 reserved;
+} net_diag_stats_t;
+
 /* DHCP state machine states, also reported to the UI. */
 #define NET_DHCP_IDLE    0u
 #define NET_DHCP_WAIT    1u
@@ -98,6 +159,18 @@ UINT8     net_dhcp_state(void);
 UINT32    net_dhcp_leased_ms(void);
 const char *net_link_name(UINT8 link);
 const char *net_state_name(UINT8 state);
+
+/* Network diagnostics. Snapshot functions fill up to `max` entries and return
+ * the total number of live entries (so a paged client can size its list). An
+ * `out == 0` or `max == 0` call is a pure count. */
+UINT32 net_arp_snapshot(net_arp_info_t *out, UINT32 max);
+UINT32 net_arp_flush(void);
+UINT32 net_route_snapshot(net_route_info_t *out, UINT32 max);
+UINT32 net_route_cache_snapshot(net_route_info_t *out, UINT32 max);
+UINT32 net_route_flush(void);
+UINT32 net_route_lookup(UINT32 dst);
+void   net_route_rebuild(void);
+void   net_diag_stats(net_diag_stats_t *out);
 
 /* ICMP echo: starts a request; result is latched for the UI. */
 int  net_ping(UINT32 ip);

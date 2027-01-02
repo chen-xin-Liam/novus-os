@@ -441,6 +441,10 @@ OPTIONAL_SHELL = (
     # the last packet that taught it instead of the last lookup, and only
     # packets addressed to this host are allowed into the cache.
     "arp-selftest.sh",
+    # Network diagnostics: ARP snapshot/flush/counters, routing table rebuild,
+    # longest-prefix next-hop lookup, route cache hits/expiry/eviction/flush
+    # and the sysinfo 0x0339/0x033A diagnostic record layout.
+    "netdiag-selftest.sh",
     # UDP datagrams: the checksum is verified on the way in, the header length
     # decides how many bytes a parser sees, and what we send carries a real
     # checksum instead of "not computed".

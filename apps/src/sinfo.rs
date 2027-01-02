@@ -69,6 +69,26 @@ pub const REQ_MONITOR: u16 = 0x0325;
 pub const RSP_MONITOR: u16 = 0x0326;
 pub const REQ_NOTIFY: u16 = 0x032D;
 pub const RSP_NOTIFY: u16 = 0x032E;
+pub const REQ_NETDIAG: u16 = 0x0339;
+pub const RSP_NETDIAG: u16 = 0x033A;
+
+/* Network diagnostic operations (kernel/sysinfo.h). */
+pub const NETDIAG_OP_ARP: u32 = 0;
+pub const NETDIAG_OP_ROUTES: u32 = 1;
+pub const NETDIAG_OP_RCACHE: u32 = 2;
+pub const NETDIAG_OP_FLUSH_ARP: u32 = 3;
+pub const NETDIAG_OP_FLUSH_ROUTE: u32 = 4;
+pub const NETDIAG_OP_STATS: u32 = 5;
+pub const NETDIAG_STATUS_OK: u8 = 0;
+pub const NETDIAG_REC_SIZE: usize = 40;
+pub const NETDIAG_PAGE: usize = 3;
+
+pub const ARP_FLAG_VALID: u8 = 0x01;
+pub const ARP_FLAG_GATEWAY: u8 = 0x02;
+pub const ROUTE_FLAG_UP: u32 = 0x01;
+pub const ROUTE_FLAG_DEFAULT: u32 = 0x02;
+pub const ROUTE_FLAG_CONNECTED: u32 = 0x04;
+pub const ROUTE_FLAG_CACHE: u32 = 0x08;
 
 pub const MONITOR_CPUS: usize = 4;
 
@@ -920,6 +940,146 @@ pub fn netdevs(port: u64, index: u16) -> Option<NetDevs> {
         pad: 0,
     };
     query(port, REQ_NETDEVS, ipc::bytes_of(&req), RSP_NET)?.read()
+}
+
+/* ---- network diagnostics (ARP, routing table, route cache) ------------- */
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ArpInfo {
+    pub ip: u32,
+    pub mac: [u8; 6],
+    pub flags: u8,
+    pub pad: u8,
+    pub age_ms: u32,
+    pub ttl_ms: u32,
+    pub hits: u32,
+    pub slot: u32,
+    pub reserved: [u32; 3],
+}
+
+impl ArpInfo {
+    pub fn is_gateway(&self) -> bool {
+        (self.flags & ARP_FLAG_GATEWAY) != 0
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RouteInfo {
+    pub dest: u32,
+    pub mask: u32,
+    pub gateway: u32,
+    pub metric: u32,
+    pub flags: u32,
+    pub age_ms: u32,
+    pub hits: u32,
+    pub iface: [u8; 8],
+    pub prefix: u8,
+    pub pad: [u8; 3],
+}
+
+impl RouteInfo {
+    pub fn iface_str(&self) -> &str {
+        let mut n = 0usize;
+        while n < self.iface.len() && self.iface[n] != 0 {
+            n += 1;
+        }
+        core::str::from_utf8(&self.iface[..n]).unwrap_or("")
+    }
+
+    pub fn is_cache(&self) -> bool {
+        (self.flags & ROUTE_FLAG_CACHE) != 0
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NetDiagStats {
+    pub arp_entries: u32,
+    pub arp_capacity: u32,
+    pub arp_hits: u32,
+    pub arp_misses: u32,
+    pub arp_learns: u32,
+    pub arp_expired: u32,
+    pub arp_evictions: u32,
+    pub arp_flushes: u32,
+    pub route_entries: u32,
+    pub route_capacity: u32,
+    pub route_cache_entries: u32,
+    pub route_cache_capacity: u32,
+    pub route_hits: u32,
+    pub route_misses: u32,
+    pub route_flushes: u32,
+    pub route_rebuilds: u32,
+    pub route_generation: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NetDiagRsp {
+    pub op: u32,
+    pub total: u16,
+    pub n: u8,
+    pub status: u8,
+    pub rec: [u8; NETDIAG_PAGE * NETDIAG_REC_SIZE],
+}
+
+const _: () = assert!(core::mem::size_of::<ArpInfo>() == NETDIAG_REC_SIZE);
+const _: () = assert!(core::mem::size_of::<RouteInfo>() == NETDIAG_REC_SIZE);
+const _: () = assert!(core::mem::size_of::<NetDiagRsp>() == 128);
+const _: () = assert!(core::mem::size_of::<NetDiagStats>() <= 120);
+
+impl NetDiagRsp {
+    pub fn arp(&self, i: usize) -> Option<ArpInfo> {
+        if i >= self.n as usize {
+            return None;
+        }
+        ipc::read::<ArpInfo>(&self.rec[i * NETDIAG_REC_SIZE..(i + 1) * NETDIAG_REC_SIZE])
+    }
+
+    pub fn route(&self, i: usize) -> Option<RouteInfo> {
+        if i >= self.n as usize {
+            return None;
+        }
+        ipc::read::<RouteInfo>(&self.rec[i * NETDIAG_REC_SIZE..(i + 1) * NETDIAG_REC_SIZE])
+    }
+}
+
+fn netdiag(port: u64, op: u32, offset: u32) -> Option<NetDiagRsp> {
+    let mut p = [0u8; 8];
+    p[0..4].copy_from_slice(&op.to_le_bytes());
+    p[4..8].copy_from_slice(&offset.to_le_bytes());
+    query(port, REQ_NETDIAG, &p, RSP_NETDIAG)?.read()
+}
+
+pub fn netdiag_arp(port: u64, offset: u32) -> Option<NetDiagRsp> {
+    netdiag(port, NETDIAG_OP_ARP, offset)
+}
+
+pub fn netdiag_routes(port: u64, offset: u32) -> Option<NetDiagRsp> {
+    netdiag(port, NETDIAG_OP_ROUTES, offset)
+}
+
+pub fn netdiag_rcache(port: u64, offset: u32) -> Option<NetDiagRsp> {
+    netdiag(port, NETDIAG_OP_RCACHE, offset)
+}
+
+pub fn netdiag_flush_arp(port: u64) -> Option<NetDiagRsp> {
+    netdiag(port, NETDIAG_OP_FLUSH_ARP, 0)
+}
+
+pub fn netdiag_flush_route(port: u64) -> Option<NetDiagRsp> {
+    netdiag(port, NETDIAG_OP_FLUSH_ROUTE, 0)
+}
+
+pub fn netdiag_stats(port: u64) -> Option<NetDiagStats> {
+    let r = netdiag(port, NETDIAG_OP_STATS, 0)?;
+    if r.status != NETDIAG_STATUS_OK || r.n < 1 {
+        return None;
+    }
+    ipc::read::<NetDiagStats>(&r.rec[..core::mem::size_of::<NetDiagStats>()])
 }
 
 // Wire values returned by net_ping_status() in drivers/net/net.c.
