@@ -228,6 +228,7 @@ struct ng_widget {
       nd_color_t color;
       UINT8      frame;  /* 1 px rounded border, for floating cards */
       UINT8      radius;
+      UINT8      glass;  /* 0 default glass, 1 frosted, 2 solid */
     } panel;
     struct {
       UINT8 kind; /* ng_icon_kind_t */
@@ -342,6 +343,8 @@ ng_widget_t *ng_tree(ng_widget_t *w, ng_tnode_t *nodes, UINT32 count,
 ng_widget_t *ng_panel(ng_widget_t *w, nd_color_t color);
 /* Give a panel a rounded border and corner radius (start menu, taskbar). */
 void ng_panel_frame(ng_widget_t *w, int on);
+/* Floating liquid-glass panel material: 0 glass, 1 frosted, 2 solid. */
+void ng_panel_glass(ng_widget_t *w, int level);
 
 /* One shared right-click menu per scene. `on_context` is called on a right
  * press so the owner can fill the item table; `on_select` receives the id

@@ -297,10 +297,10 @@ void nd_liquid_sheen(nd_surface_t *s, nd_rect_t r, INT32 radius, UINT8 alpha)
     }
 }
 
-void nd_liquid_panel(nd_surface_t *s, nd_rect_t r, INT32 radius)
+void nd_liquid_panel_alpha(nd_surface_t *s, nd_rect_t r, INT32 radius,
+                           UINT8 fill_alpha)
 {
     int dark = nd_theme_is_dark();
-    UINT8 fill_alpha = (UINT8)(dark ? 128 : 118);
     UINT8 sheen_alpha = (UINT8)(dark ? 46 : 34);
     UINT8 rim_inner = (UINT8)(dark ? 132 : 150);
     UINT8 rim_outer = (UINT8)(dark ? 34 : 54);
@@ -308,4 +308,12 @@ void nd_liquid_panel(nd_surface_t *s, nd_rect_t r, INT32 radius)
     nd_liquid_fill(s, r, radius, fill_alpha);
     nd_liquid_sheen(s, r, radius, sheen_alpha);
     nd_round_rim(s, r, radius, rim_inner, rim_outer);
+}
+
+void nd_liquid_panel(nd_surface_t *s, nd_rect_t r, INT32 radius)
+{
+    int dark = nd_theme_is_dark();
+    UINT8 fill_alpha = (UINT8)(dark ? 128 : 118);
+
+    nd_liquid_panel_alpha(s, r, radius, fill_alpha);
 }
