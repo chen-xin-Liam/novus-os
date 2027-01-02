@@ -411,7 +411,7 @@ const KNOWN_APPS: &[&str] = &[
     "dwm", "hello", "imgview", "pdfview", "oobe", "browser",
     /* 应用套件：与 g_apps 表尾保持同步。 */
     "calc", "notepad", "paint", "charmap", "fontview", "clock", "perfmon", "eventvwr",
-    "resmon", "services", "regedit", "diskmgmt", "cleandisk", "cmd", "control", "winver",
+    "resmon", "services", "regedit", "diskmgmt", "cleandisk", "firewall", "cmd", "control", "winver",
     "taskbar", "calendar", "dxdiag", "unitconv", "stopwatch",
 ];
 
@@ -18512,6 +18512,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("netreq", super::applets::cmd_netreq),
     ("ftpd", super::applets::cmd_ftpd),
     ("smbd", super::applets::cmd_smbd),
+    ("firewall", super::applets::cmd_firewall),
     ("svcmgr", super::applets::cmd_svcmgr),
     ("service", super::applets::cmd_svcmgr),
     ("health", super::applets::cmd_health),

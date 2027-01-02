@@ -55,6 +55,8 @@
 #define SYSINFO_REQ_HOTKEYS   0x032Bu /* global hotkey table, query or modify */
 #define SYSINFO_REQ_NOTIFY    0x032Du /* notification center: post/history/perms */
 #define SYSINFO_RSP_NOTIFY    0x032Eu /* notification status/history/perms (128 B) */
+#define SYSINFO_REQ_FIREWALL  0x0335u /* firewall config, rules and listening ports */
+#define SYSINFO_RSP_FIREWALL  0x0336u /* firewall snapshot/rule/port (128 B) */
 
 typedef struct {
   UINT32 lang;    /* 0 zh, 1 en */
@@ -582,6 +584,71 @@ _Static_assert(sizeof(sysinfo_notify_rec_t) == SYSINFO_NOTIFY_REC_BYTES,
                "notify record layout");
 _Static_assert(sizeof(sysinfo_notify_perm_t) == 56u, "notify perm layout");
 _Static_assert(sizeof(sysinfo_notify_rsp_t) == 128u, "notify reply layout");
+
+/* ---- firewall panel --------------------------------------------------- */
+
+#define SYSINFO_FW_OP_QUERY       0u
+#define SYSINFO_FW_OP_SET_CONFIG  1u
+#define SYSINFO_FW_OP_GET_RULE    2u
+#define SYSINFO_FW_OP_ADD_RULE    3u
+#define SYSINFO_FW_OP_SET_RULE    4u
+#define SYSINFO_FW_OP_DEL_RULE    5u
+#define SYSINFO_FW_OP_TOGGLE_RULE 6u
+#define SYSINFO_FW_OP_CLEAR_RULES 7u
+#define SYSINFO_FW_OP_RESET       8u
+#define SYSINFO_FW_OP_LISTEN      9u
+
+#define SYSINFO_FW_STATUS_OK       0u
+#define SYSINFO_FW_STATUS_INVALID  1u
+#define SYSINFO_FW_STATUS_FULL     2u
+#define SYSINFO_FW_STATUS_NOTFOUND 3u
+#define SYSINFO_FW_STATUS_BADOP    4u
+
+#define SYSINFO_FW_RULE_MAX 16u
+
+typedef struct {
+  UINT32 op;
+  UINT32 index;
+  UINT32 enabled;          /* master switch (SET_CONFIG) */
+  UINT32 block_all_inbound;
+  UINT32 block_all_outbound;
+  UINT32 block_icmp;
+  UINT32 direction;        /* 0 inbound, 1 outbound */
+  UINT32 proto;            /* 0 any, 1 ICMP, 6 TCP, 17 UDP */
+  UINT32 action;           /* 0 allow, 1 block */
+  UINT32 port;             /* 0 any; 0..65535 for TCP/UDP rules */
+  UINT32 rule_enabled;
+  UINT32 reserved;
+  char   name[24];
+} sysinfo_firewall_req_t;
+
+typedef struct {
+  UINT32 status; /* SYSINFO_FW_STATUS_* */
+  UINT32 enabled;
+  UINT32 block_all_inbound;
+  UINT32 block_all_outbound;
+  UINT32 block_icmp;
+  UINT32 rule_count;
+  UINT32 listen_count;
+  UINT32 passed;
+  UINT32 blocked;
+  UINT32 blocked_in;
+  UINT32 blocked_out;
+  UINT32 rule_index;
+  UINT32 rule_enabled;
+  UINT32 rule_direction;
+  UINT32 rule_proto;
+  UINT32 rule_action;
+  UINT32 rule_port;
+  char   rule_name[24];
+  UINT32 listen_proto;
+  UINT32 listen_port;
+  UINT32 listen_blocked;
+  char   listen_name[24];
+} sysinfo_firewall_rsp_t;
+
+_Static_assert(sizeof(sysinfo_firewall_req_t) == 72u, "firewall request layout");
+_Static_assert(sizeof(sysinfo_firewall_rsp_t) == 128u, "firewall reply layout");
 
 /* Create the port. Call once, after the scheduler owns a task table. */
 void sysinfo_init(void);

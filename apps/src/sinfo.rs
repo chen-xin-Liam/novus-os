@@ -1474,3 +1474,331 @@ pub fn notify_status(port: u64) -> Option<NotifyRsp> {
 
     notify_req(port, &req)
 }
+
+/* ---- firewall panel (kernel/sysinfo.h, drivers/net/net_firewall.h) ---- */
+
+pub const REQ_FIREWALL: u16 = 0x0335;
+pub const RSP_FIREWALL: u16 = 0x0336;
+
+pub const FW_OP_QUERY: u32 = 0;
+pub const FW_OP_SET_CONFIG: u32 = 1;
+pub const FW_OP_GET_RULE: u32 = 2;
+pub const FW_OP_ADD_RULE: u32 = 3;
+pub const FW_OP_SET_RULE: u32 = 4;
+pub const FW_OP_DEL_RULE: u32 = 5;
+pub const FW_OP_TOGGLE_RULE: u32 = 6;
+pub const FW_OP_CLEAR_RULES: u32 = 7;
+pub const FW_OP_RESET: u32 = 8;
+pub const FW_OP_LISTEN: u32 = 9;
+
+pub const FW_STATUS_OK: u32 = 0;
+pub const FW_STATUS_INVALID: u32 = 1;
+pub const FW_STATUS_FULL: u32 = 2;
+pub const FW_STATUS_NOTFOUND: u32 = 3;
+pub const FW_STATUS_BADOP: u32 = 4;
+
+pub const FW_RULE_MAX: usize = 16;
+pub const FW_DIR_IN: u8 = 0;
+pub const FW_DIR_OUT: u8 = 1;
+pub const FW_PROTO_ANY: u8 = 0;
+pub const FW_PROTO_ICMP: u8 = 1;
+pub const FW_PROTO_TCP: u8 = 6;
+pub const FW_PROTO_UDP: u8 = 17;
+pub const FW_ACTION_ALLOW: u8 = 0;
+pub const FW_ACTION_BLOCK: u8 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FirewallReq {
+    pub op: u32,
+    pub index: u32,
+    pub enabled: u32,
+    pub block_all_inbound: u32,
+    pub block_all_outbound: u32,
+    pub block_icmp: u32,
+    pub direction: u32,
+    pub proto: u32,
+    pub action: u32,
+    pub port: u32,
+    pub rule_enabled: u32,
+    pub reserved: u32,
+    pub name: [u8; 24],
+}
+
+impl Default for FirewallReq {
+    fn default() -> Self {
+        FirewallReq {
+            op: 0,
+            index: 0,
+            enabled: 0,
+            block_all_inbound: 0,
+            block_all_outbound: 0,
+            block_icmp: 0,
+            direction: 0,
+            proto: 0,
+            action: 0,
+            port: 0,
+            rule_enabled: 0,
+            reserved: 0,
+            name: [0; 24],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FirewallRsp {
+    pub status: u32,
+    pub enabled: u32,
+    pub block_all_inbound: u32,
+    pub block_all_outbound: u32,
+    pub block_icmp: u32,
+    pub rule_count: u32,
+    pub listen_count: u32,
+    pub passed: u32,
+    pub blocked: u32,
+    pub blocked_in: u32,
+    pub blocked_out: u32,
+    pub rule_index: u32,
+    pub rule_enabled: u32,
+    pub rule_direction: u32,
+    pub rule_proto: u32,
+    pub rule_action: u32,
+    pub rule_port: u32,
+    pub rule_name: [u8; 24],
+    pub listen_proto: u32,
+    pub listen_port: u32,
+    pub listen_blocked: u32,
+    pub listen_name: [u8; 24],
+}
+
+impl Default for FirewallRsp {
+    fn default() -> Self {
+        FirewallRsp {
+            status: 0,
+            enabled: 0,
+            block_all_inbound: 0,
+            block_all_outbound: 0,
+            block_icmp: 0,
+            rule_count: 0,
+            listen_count: 0,
+            passed: 0,
+            blocked: 0,
+            blocked_in: 0,
+            blocked_out: 0,
+            rule_index: 0,
+            rule_enabled: 0,
+            rule_direction: 0,
+            rule_proto: 0,
+            rule_action: 0,
+            rule_port: 0,
+            rule_name: [0; 24],
+            listen_proto: 0,
+            listen_port: 0,
+            listen_blocked: 0,
+            listen_name: [0; 24],
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<FirewallReq>() == 72);
+const _: () = assert!(core::mem::size_of::<FirewallRsp>() == 128);
+
+fn fw_cstr(buf: &[u8]) -> &str {
+    let mut n = 0usize;
+    while n < buf.len() && buf[n] != 0 {
+        n += 1;
+    }
+    core::str::from_utf8(&buf[..n]).unwrap_or("")
+}
+
+fn fw_copy_name(dst: &mut [u8; 24], src: &[u8]) {
+    let n = if src.len() > 23 { 23 } else { src.len() };
+    let mut i = 0usize;
+    while i < n {
+        dst[i] = src[i];
+        i += 1;
+    }
+    while i < 24 {
+        dst[i] = 0;
+        i += 1;
+    }
+}
+
+impl FirewallRsp {
+    pub fn rule_name(&self) -> &str {
+        fw_cstr(&self.rule_name)
+    }
+
+    pub fn listen_name(&self) -> &str {
+        fw_cstr(&self.listen_name)
+    }
+
+    /// Build a rule request from the response's current rule view (used by
+    /// the panel's editor to pre-fill an existing rule).
+    pub fn rule_req(&self, op: u32) -> FirewallReq {
+        let mut req = FirewallReq {
+            op,
+            index: self.rule_index,
+            direction: self.rule_direction,
+            proto: self.rule_proto,
+            action: self.rule_action,
+            port: self.rule_port,
+            rule_enabled: self.rule_enabled,
+            ..Default::default()
+        };
+        req.name = self.rule_name;
+        req
+    }
+}
+
+fn firewall_call(port: u64, req: &FirewallReq) -> Option<FirewallRsp> {
+    query(port, REQ_FIREWALL, ipc::bytes_of(req), RSP_FIREWALL)?.read::<FirewallRsp>()
+}
+
+pub fn firewall_query(port: u64) -> Option<FirewallRsp> {
+    firewall_call(port, &FirewallReq { op: FW_OP_QUERY, ..Default::default() })
+}
+
+pub fn firewall_set_config(
+    port: u64,
+    enabled: bool,
+    block_all_inbound: bool,
+    block_all_outbound: bool,
+    block_icmp: bool,
+) -> Option<FirewallRsp> {
+    firewall_call(
+        port,
+        &FirewallReq {
+            op: FW_OP_SET_CONFIG,
+            enabled: enabled as u32,
+            block_all_inbound: block_all_inbound as u32,
+            block_all_outbound: block_all_outbound as u32,
+            block_icmp: block_icmp as u32,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn firewall_get_rule(port: u64, index: u32) -> Option<FirewallRsp> {
+    firewall_call(
+        port,
+        &FirewallReq {
+            op: FW_OP_GET_RULE,
+            index,
+            ..Default::default()
+        },
+    )
+}
+
+fn firewall_rule_req(
+    op: u32,
+    index: u32,
+    direction: u8,
+    proto: u8,
+    action: u8,
+    port_num: u16,
+    enabled: bool,
+    name: &[u8],
+) -> FirewallReq {
+    let mut req = FirewallReq {
+        op,
+        index,
+        direction: direction as u32,
+        proto: proto as u32,
+        action: action as u32,
+        port: port_num as u32,
+        rule_enabled: enabled as u32,
+        ..Default::default()
+    };
+    fw_copy_name(&mut req.name, name);
+    req
+}
+
+pub fn firewall_add_rule(
+    port: u64,
+    direction: u8,
+    proto: u8,
+    action: u8,
+    port_num: u16,
+    enabled: bool,
+    name: &[u8],
+) -> Option<FirewallRsp> {
+    firewall_call(
+        port,
+        &firewall_rule_req(
+            FW_OP_ADD_RULE, 0, direction, proto, action, port_num, enabled, name,
+        ),
+    )
+}
+
+pub fn firewall_set_rule(
+    port: u64,
+    index: u32,
+    direction: u8,
+    proto: u8,
+    action: u8,
+    port_num: u16,
+    enabled: bool,
+    name: &[u8],
+) -> Option<FirewallRsp> {
+    firewall_call(
+        port,
+        &firewall_rule_req(
+            FW_OP_SET_RULE, index, direction, proto, action, port_num, enabled, name,
+        ),
+    )
+}
+
+pub fn firewall_del_rule(port: u64, index: u32) -> Option<FirewallRsp> {
+    firewall_call(
+        port,
+        &FirewallReq {
+            op: FW_OP_DEL_RULE,
+            index,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn firewall_toggle_rule(port: u64, index: u32) -> Option<FirewallRsp> {
+    firewall_call(
+        port,
+        &FirewallReq {
+            op: FW_OP_TOGGLE_RULE,
+            index,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn firewall_clear_rules(port: u64) -> Option<FirewallRsp> {
+    firewall_call(
+        port,
+        &FirewallReq {
+            op: FW_OP_CLEAR_RULES,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn firewall_reset(port: u64) -> Option<FirewallRsp> {
+    firewall_call(
+        port,
+        &FirewallReq {
+            op: FW_OP_RESET,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn firewall_listen(port: u64, index: u32) -> Option<FirewallRsp> {
+    firewall_call(
+        port,
+        &FirewallReq {
+            op: FW_OP_LISTEN,
+            index,
+            ..Default::default()
+        },
+    )
+}

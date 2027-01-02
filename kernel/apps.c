@@ -118,6 +118,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_cleandisk
     {"cleandisk", k_app_cleandisk, &k_app_cleandisk_len, &k_app_cleandisk_bss},
 #endif
+#ifdef NOVUS_APP_firewall
+    {"firewall", k_app_firewall, &k_app_firewall_len, &k_app_firewall_bss},
+#endif
 #ifdef NOVUS_APP_cmd
     {"cmd", k_app_cmd, &k_app_cmd_len, &k_app_cmd_bss},
 #endif

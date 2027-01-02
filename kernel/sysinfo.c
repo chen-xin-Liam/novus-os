@@ -18,6 +18,7 @@
 #include "novus/drm.h"
 #include "devtab.h"
 #include "net.h"
+#include "net_firewall.h"
 #include "novus/block.h"
 #include "nd_theme.h"
 #include "nd_dock.h"
@@ -1191,6 +1192,182 @@ static void req_monitor(const ipc_msg_t *m) {
   answer(m, SYSINFO_RSP_MONITOR, &r, sizeof(r));
 }
 
+/* ---- firewall panel --------------------------------------------------- */
+
+static void fw_name_out(char dst[24], const char *src) {
+  UINT32 i = 0u;
+  while (i < 23u && src[i] != '\0') {
+    dst[i] = src[i];
+    i++;
+  }
+  while (i < 24u) dst[i++] = '\0';
+}
+
+static void fw_fill_snapshot(sysinfo_firewall_rsp_t *r) {
+  fw_status_t st;
+  memset(&st, 0, sizeof(st));
+  net_firewall_get_status(&st);
+  r->enabled = st.enabled;
+  r->block_all_inbound = st.block_all_inbound;
+  r->block_all_outbound = st.block_all_outbound;
+  r->block_icmp = st.block_icmp;
+  r->rule_count = st.rule_count;
+  r->listen_count = net_firewall_listen_count();
+  r->passed = st.passed;
+  r->blocked = st.blocked;
+  r->blocked_in = st.blocked_in;
+  r->blocked_out = st.blocked_out;
+}
+
+static void fw_fill_rule(sysinfo_firewall_rsp_t *r, UINT32 index) {
+  fw_rule_t rl;
+  memset(&rl, 0, sizeof(rl));
+  if (net_firewall_get_rule(index, &rl) != NET_FW_OK) return;
+  r->rule_index = index;
+  r->rule_enabled = rl.enabled;
+  r->rule_direction = rl.direction;
+  r->rule_proto = rl.proto;
+  r->rule_action = rl.action;
+  r->rule_port = rl.port;
+  fw_name_out(r->rule_name, rl.name);
+}
+
+static int fw_req_rule_valid(const sysinfo_firewall_req_t *q) {
+  if (q->direction > 1u || q->action > 1u || q->rule_enabled > 1u) return 0;
+  if (q->proto != NET_FW_PROTO_ANY && q->proto != NET_FW_PROTO_ICMP &&
+      q->proto != NET_FW_PROTO_TCP && q->proto != NET_FW_PROTO_UDP) {
+    return 0;
+  }
+  if (q->port > 65535u) return 0;
+  if (q->proto != NET_FW_PROTO_TCP && q->proto != NET_FW_PROTO_UDP &&
+      q->port != 0u) {
+    return 0;
+  }
+  return 1;
+}
+
+static void fw_prepare_rule(const sysinfo_firewall_req_t *q, fw_rule_t *r) {
+  memset(r, 0, sizeof(*r));
+  r->enabled = (UINT8)q->rule_enabled;
+  r->direction = (UINT8)q->direction;
+  r->proto = (UINT8)q->proto;
+  r->action = (UINT8)q->action;
+  r->port = (UINT16)q->port;
+  memcpy(r->name, q->name, sizeof(r->name));
+  r->name[NET_FW_RULE_NAME - 1u] = '\0';
+}
+
+static UINT32 fw_map_rc(int rc) {
+  if (rc == NET_FW_OK) return SYSINFO_FW_STATUS_OK;
+  if (rc == NET_FW_EFULL) return SYSINFO_FW_STATUS_FULL;
+  if (rc == NET_FW_ENOTFOUND) return SYSINFO_FW_STATUS_NOTFOUND;
+  return SYSINFO_FW_STATUS_INVALID;
+}
+
+static void req_firewall(const ipc_msg_t *m) {
+  sysinfo_firewall_req_t q;
+  sysinfo_firewall_rsp_t r;
+  fw_rule_t rl;
+  fw_listen_t l;
+  UINT32 idx = 0u;
+  int rc;
+
+  if (m->hdr.len < sizeof(q)) {
+    rsp_err(m);
+    return;
+  }
+  memset(&q, 0, sizeof(q));
+  memcpy(&q, m->payload, sizeof(q));
+  memset(&r, 0, sizeof(r));
+  fw_fill_snapshot(&r);
+
+  switch (q.op) {
+  case SYSINFO_FW_OP_QUERY:
+    r.status = SYSINFO_FW_STATUS_OK;
+    break;
+  case SYSINFO_FW_OP_SET_CONFIG:
+    if (q.enabled > 1u || q.block_all_inbound > 1u ||
+        q.block_all_outbound > 1u || q.block_icmp > 1u) {
+      r.status = SYSINFO_FW_STATUS_INVALID;
+      break;
+    }
+    rc = net_firewall_set_config((UINT8)q.enabled,
+                                 (UINT8)q.block_all_inbound,
+                                 (UINT8)q.block_all_outbound,
+                                 (UINT8)q.block_icmp);
+    r.status = fw_map_rc(rc);
+    fw_fill_snapshot(&r);
+    break;
+  case SYSINFO_FW_OP_GET_RULE:
+    if (net_firewall_get_rule(q.index, &rl) == NET_FW_OK) {
+      r.status = SYSINFO_FW_STATUS_OK;
+      fw_fill_rule(&r, q.index);
+    } else {
+      r.status = SYSINFO_FW_STATUS_NOTFOUND;
+    }
+    break;
+  case SYSINFO_FW_OP_ADD_RULE:
+    if (!fw_req_rule_valid(&q)) {
+      r.status = SYSINFO_FW_STATUS_INVALID;
+      break;
+    }
+    fw_prepare_rule(&q, &rl);
+    rc = net_firewall_add_rule(&rl, &idx);
+    r.status = fw_map_rc(rc);
+    if (rc == NET_FW_OK) fw_fill_rule(&r, idx);
+    fw_fill_snapshot(&r);
+    break;
+  case SYSINFO_FW_OP_SET_RULE:
+    if (!fw_req_rule_valid(&q)) {
+      r.status = SYSINFO_FW_STATUS_INVALID;
+      break;
+    }
+    fw_prepare_rule(&q, &rl);
+    rc = net_firewall_set_rule(q.index, &rl);
+    r.status = fw_map_rc(rc);
+    if (rc == NET_FW_OK) fw_fill_rule(&r, q.index);
+    break;
+  case SYSINFO_FW_OP_DEL_RULE:
+    rc = net_firewall_del_rule(q.index);
+    r.status = fw_map_rc(rc);
+    if (rc == NET_FW_OK) r.rule_index = q.index;
+    fw_fill_snapshot(&r);
+    break;
+  case SYSINFO_FW_OP_TOGGLE_RULE:
+    rc = net_firewall_toggle_rule(q.index);
+    r.status = fw_map_rc(rc);
+    if (rc == NET_FW_OK) fw_fill_rule(&r, q.index);
+    break;
+  case SYSINFO_FW_OP_CLEAR_RULES:
+    rc = net_firewall_clear_rules();
+    r.status = fw_map_rc(rc);
+    fw_fill_snapshot(&r);
+    break;
+  case SYSINFO_FW_OP_RESET:
+    net_firewall_reset_defaults();
+    r.status = SYSINFO_FW_STATUS_OK;
+    fw_fill_snapshot(&r);
+    break;
+  case SYSINFO_FW_OP_LISTEN:
+    memset(&l, 0, sizeof(l));
+    rc = net_firewall_listen_get(q.index, &l);
+    if (rc == NET_FW_OK) {
+      r.status = SYSINFO_FW_STATUS_OK;
+      r.listen_proto = l.proto;
+      r.listen_port = l.port;
+      r.listen_blocked = l.blocked;
+      fw_name_out(r.listen_name, l.name);
+    } else {
+      r.status = SYSINFO_FW_STATUS_NOTFOUND;
+    }
+    break;
+  default:
+    r.status = SYSINFO_FW_STATUS_BADOP;
+    break;
+  }
+  answer(m, SYSINFO_RSP_FIREWALL, &r, sizeof(r));
+}
+
 static void handle(const ipc_msg_t *m) {
   switch (m->hdr.type) {
   case SYSINFO_REQ_TASKS:
@@ -1270,6 +1447,9 @@ static void handle(const ipc_msg_t *m) {
     break;
   case SYSINFO_REQ_NOTIFY:
     req_notify(m);
+    break;
+  case SYSINFO_REQ_FIREWALL:
+    req_firewall(m);
     break;
   case SYSINFO_REQ_KILL:
     req_kill(m);

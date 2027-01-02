@@ -25,6 +25,11 @@
 
 #include "../drivers/net/net.c"
 
+/* Host stub: firewall tests live in firewall-selftest.c. */
+int net_firewall_filter(int inbound, UINT8 ip_proto, UINT16 port) {
+  (void)inbound; (void)ip_proto; (void)port; return 1;
+}
+
 /* ---- host stubs ---------------------------------------------------------- */
 
 static UINT64 g_ticks;

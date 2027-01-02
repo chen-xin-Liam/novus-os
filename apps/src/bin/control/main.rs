@@ -10,7 +10,7 @@
 use novus_apps::{ipc, sinfo, sys, ui, wm};
 
 const CW: i16 = 640;
-const CH: i16 = 430;
+const CH: i16 = 560;
 
 const COLS: usize = 4;
 const CELL_W: i16 = 150;
@@ -19,11 +19,12 @@ const GRID_X: i16 = 14;
 const GRID_Y: i16 = 64;
 
 /* (显示名, spawn 名)。 */
-const APPS: [(&str, &str); 24] = [
+const APPS: [(&str, &str); 25] = [
     ("文件资源管理器", "fileman"),
     ("任务管理器", "taskman"),
     ("设置", "settings"),
     ("网络管理", "netman"),
+    ("防火墙", "firewall"),
     ("设备管理器", "devmgmt"),
     ("媒体播放器", "imgview"),
     ("PDF 查看器", "pdfview"),

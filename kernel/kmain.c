@@ -109,6 +109,7 @@ extern const UINT8 g_nd_builtin_sans_end[];
 #include "crtc.h"
 #include "rtc.h"
 #include "net.h"
+#include "net_firewall.h"
 #include "hda.h"
 #include "irq.h"
 #include "klog.h"
@@ -1658,6 +1659,10 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   /* Notification center: reset runtime queues and load per-app permissions
    * from /Novus/kernel/core/notify.cfg before any app or shell can post. */
   notify_cfg_init();
+
+  /* IPv4 firewall: load firewall.cfg (or defaults) before any network
+   * traffic or sysinfo query can hit the packet hooks. */
+  net_firewall_init();
 
   /* M10: adopt the installer payloads staged by the boot stage before the
    * shell asks whether an install is possible. */
