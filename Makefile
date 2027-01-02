@@ -247,6 +247,7 @@ kernel/sysapps.c \
        kernel/lang.c \
        kernel/mountcfg.c \
        kernel/sysinfo.c \
+       kernel/service_mgr.c \
        kernel/devtab.c \
        kernel/rtc.c \
        kernel/pci.c \
