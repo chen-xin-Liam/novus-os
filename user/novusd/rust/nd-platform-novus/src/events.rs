@@ -10,8 +10,8 @@ use crate::fs;
 use nd_core::ffi::fnv1a32;
 use nd_platform_api::RawEvent;
 
-pub const MAX_WATCHES: usize = 4;
-pub const MAX_PATH: usize = 96;
+pub const MAX_WATCHES: usize = 8;
+pub const MAX_PATH: usize = 160;
 pub const MAX_ENTRIES: usize = 64;
 pub const MAX_EVENTS: usize = 16;
 pub const EV_FILE: u32 = 2;
@@ -25,6 +25,7 @@ struct Snap {
     ino: u32,
     mode: u16,
     size: u64,
+    watch: u8,
     name: [u8; 57],
     name_len: usize,
 }
@@ -35,6 +36,7 @@ impl Default for Snap {
             ino: 0,
             mode: 0,
             size: 0,
+            watch: 0,
             name: [0u8; 57],
             name_len: 0,
         }
@@ -43,7 +45,8 @@ impl Default for Snap {
 
 impl Snap {
     fn matches(&self, other: &Snap) -> bool {
-        self.name_len == other.name_len
+        self.watch == other.watch
+            && self.name_len == other.name_len
             && self.name[..self.name_len] == other.name[..other.name_len]
     }
 }
@@ -115,19 +118,52 @@ impl NovusEventSource {
         self.watch_count
     }
 
-    fn push_event(&mut self, op: u8, snap: &Snap, seed: u32) {
+    fn push_event(&mut self, op: u8, snap: &Snap, full: &[u8]) {
         if self.pending_len >= MAX_EVENTS {
             return;
         }
         let mut ev = RawEvent::default();
         ev.kind = EV_FILE;
-        ev.object_id = fnv1a32(&snap.name[..snap.name_len], seed) as u64;
+        ev.object_id = fnv1a32(&snap.name[..snap.name_len], 0x4E44_0000u32 ^ snap.watch as u32) as u64;
         ev.data[0] = op;
-        let n = snap.name_len.min(ev.data.len() - 1);
-        ev.data[1..1 + n].copy_from_slice(&snap.name[..n]);
+        // Prefer the full path (so the monitor can scan the exact file); fall
+        // back to the leaf name when it does not fit the 64-byte event slot.
+        let payload = if !full.is_empty() && full.len() <= ev.data.len() - 1 {
+            full
+        } else {
+            &snap.name[..snap.name_len]
+        };
+        let n = payload.len().min(ev.data.len() - 1);
+        ev.data[1..1 + n].copy_from_slice(&payload[..n]);
         ev.len = (1 + n) as u32;
         self.pending[self.pending_len] = ev;
         self.pending_len += 1;
+    }
+
+    fn full_path(&self, snap: &Snap, out: &mut [u8; MAX_PATH]) -> usize {
+        let w = snap.watch as usize;
+        let mut n = 0usize;
+        if w < self.watch_count {
+            for &b in &self.watches[w][..self.watch_lens[w]] {
+                if n >= out.len() - 1 {
+                    break;
+                }
+                out[n] = b;
+                n += 1;
+            }
+        }
+        if n > 0 && out[n - 1] != b'/' && n < out.len() - 1 {
+            out[n] = b'/';
+            n += 1;
+        }
+        for &b in &snap.name[..snap.name_len] {
+            if n >= out.len() {
+                break;
+            }
+            out[n] = b;
+            n += 1;
+        }
+        n
     }
 
     /// Take one new snapshot of every watched directory and diff it against
@@ -168,6 +204,7 @@ impl NovusEventSource {
                         ino: entry.ino,
                         mode: entry.mode,
                         size,
+                        watch: w as u8,
                         name: entry.name,
                         name_len,
                     };
@@ -182,21 +219,28 @@ impl NovusEventSource {
             for i in 0..fresh_len {
                 let cur = self.fresh[i];
                 let old = (0..self.base_len).find(|&j| self.base[j].matches(&cur));
-                match old {
-                    None => self.push_event(OP_CREATED, &cur, w_seed(i)),
+                let op = match old {
+                    None => OP_CREATED,
                     Some(j) if self.base[j].size != cur.size
                         || self.base[j].ino != cur.ino
                         || self.base[j].mode != cur.mode =>
                     {
-                        self.push_event(OP_MODIFIED, &cur, w_seed(i));
+                        OP_MODIFIED
                     }
-                    Some(_) => {}
+                    Some(_) => 0,
+                };
+                if op != 0 {
+                    let mut full = [0u8; MAX_PATH];
+                    let n = self.full_path(&cur, &mut full);
+                    self.push_event(op, &cur, &full[..n]);
                 }
             }
             for i in 0..self.base_len {
                 let old = self.base[i];
                 if !(0..fresh_len).any(|j| self.fresh[j].matches(&old)) {
-                    self.push_event(OP_REMOVED, &old, w_seed(i));
+                    let mut full = [0u8; MAX_PATH];
+                    let n = self.full_path(&old, &mut full);
+                    self.push_event(OP_REMOVED, &old, &full[..n]);
                 }
             }
         }
@@ -214,10 +258,4 @@ impl NovusEventSource {
         self.pending_head += 1;
         Ok(true)
     }
-}
-
-/// Small deterministic salt so equal file names under different directories
-/// do not collapse onto the same object id.
-fn w_seed(index: usize) -> u32 {
-    0x4E44_0000u32 ^ (index as u32).wrapping_mul(0x9E37_79B9)
 }

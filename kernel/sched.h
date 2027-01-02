@@ -129,6 +129,7 @@ typedef struct task {
   int      wait_err;      /* error to hand back when the task resumes */
   UINT8    abi;           /* TASK_ABI_*: what the task is allowed to call */
   UINT32   uid;           /* identity from the UID table; 0 = the kernel */
+  UINT32   sandbox_flags; /* SANDBOX_DENY_* bits; only ever added by the task */
   UINT32   win32_last_error; /* Win32 GetLastError state */
   UINT32   wow_tls[64];      /* WOW32 TlsAlloc slots (index 0 = allocated) */
   UINT64   win32_image_base; /* PE image base, for GetModuleHandleA */

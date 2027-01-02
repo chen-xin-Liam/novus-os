@@ -18,6 +18,7 @@ use sandbox::LinuxSandbox;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions, ReadDir};
 use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Child;
 use std::time::{Duration, Instant};
@@ -217,6 +218,46 @@ impl Hal for LinuxHal {
     fn proc_kill(&mut self, pid: u32) -> Result<(), i32> {
         let mut child = self.children.remove(&pid).ok_or(ERR_NOTFOUND)?;
         child.kill().map_err(|_| ERR_INVAL)
+    }
+
+    fn http_get(&mut self, url: &[u8], out: &mut [u8]) -> Result<usize, i32> {
+        let mut host = [0u8; 128];
+        let mut path = [0u8; 192];
+        let (port, tls) = nd_core::online::parse_url(url, &mut host, &mut path).map_err(|_| ERR_INVAL)?;
+        if tls {
+            return Err(-18);
+        }
+        let hlen = host.iter().position(|&b| b == 0).unwrap_or(host.len());
+        let plen = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+        let host_str = std::str::from_utf8(&host[..hlen]).map_err(|_| ERR_INVAL)?;
+        let path_str = std::str::from_utf8(&path[..plen]).map_err(|_| ERR_INVAL)?;
+        let mut stream = TcpStream::connect((host_str, port)).map_err(|_| ERR_INVAL)?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            path_str, host_str
+        );
+        stream.write_all(req.as_bytes()).map_err(|_| ERR_INVAL)?;
+        let mut total = 0usize;
+        loop {
+            match stream.read(&mut out[total..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    if total == out.len() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    if total == 0 {
+                        return Err(ERR_INVAL);
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(total)
     }
 
     fn sandbox_create(&mut self, policy: &[u8]) -> Result<u32, i32> {
