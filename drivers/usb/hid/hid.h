@@ -122,6 +122,15 @@ int hid_decode_touch(const hid_layout_t *l, const UINT8 *rep, UINT32 len,
 /* Contacts the palm filter dropped since boot, for the log. */
 UINT32 hid_palm_rejects(void);
 
+/* Classify a Digitizer application collection. Touch Screen (usage 0x04)
+ * and Multiple Point Digitizer (0x0C) are panels the user touches directly;
+ * Touch Pad (0x05) and a bare Digitizer collection stay touch pads. Values
+ * match ND_TOUCH_KIND_* in graphics/nd_touch.h. */
+#define HID_TOUCH_KIND_NONE   0u
+#define HID_TOUCH_KIND_PAD    1u
+#define HID_TOUCH_KIND_SCREEN 2u
+UINT8 hid_touch_kind(const hid_layout_t *l);
+
 /* Descriptor and decode checks against a canned Precision-Touchpad descriptor
  * and canned reports. Runs at boot, before any device is touched. */
 void hid_selftest(void);

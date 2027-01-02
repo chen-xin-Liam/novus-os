@@ -202,6 +202,7 @@ SRC := arch/x86_64/boot/main.c \
     kernel/boot_cfg.c \
     kernel/hotkey_cfg.c \
     kernel/notify_cfg.c \
+    kernel/touch_cfg.c \
     kernel/boot_menu.c \
     kernel/sched.c \
        kernel/clock.c \
@@ -237,6 +238,7 @@ SRC := arch/x86_64/boot/main.c \
        graphics/nd_boot.c \
        graphics/nd_oemlogo.c \
        graphics/nd_input.c \
+       graphics/nd_touch.c \
        graphics/nd_jpeg.c \
        graphics/nd_wallpaper.c \
        graphics/nd_icon.c \

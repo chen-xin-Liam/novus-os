@@ -266,6 +266,7 @@ OPTIONAL_SHELL = (
     "check-stage3-installer-text.sh", "install-script-selftest.sh",
     "hid-boot-selftest.sh",
     "hid-pushpop-selftest.sh", "usb-defer-selftest.sh",
+    "touch-selftest.sh",
     "vfs-mount-rename-selftest.sh",
     # A delete can be refused for seven different reasons that need seven
     # different actions from the user. The mount layer knew which one it was

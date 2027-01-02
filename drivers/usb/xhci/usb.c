@@ -3619,7 +3619,9 @@ static int hid_read_descriptor(usb_t *u) {
     u->hid_kind = USB_HID_MOUSE;
     u->hid_generic = 1;
     u->hid_touch_valid = 0u;
-    kputs("[USB] HID touch pad: contacts=");
+    kputs(hid_touch_kind(&u->hid_layout) == HID_TOUCH_KIND_SCREEN
+              ? "[USB] HID touch screen: contacts="
+              : "[USB] HID touch pad: contacts=");
     kputs_hex(u->hid_layout.touch_count);
     kputs(" report=");
     kputs_hex(hid_report_bytes(&u->hid_layout));
@@ -3770,38 +3772,26 @@ static void hid_decode_keyboard(usb_t *u, UINT8 src) {
   hid_boot_kbd_decode(&u->hid_boot_kbd, u->hid_report, src);
 }
 
-/* Move the cursor from a touch pad report: the lowest-numbered contact that
- * is down carries the pointer, the rest only count towards the log line. A
- * report with no finger down releases the left button where the pointer last
- * was. Touch pads have no relative mode, so every position goes through the
- * absolute feed and is applied the moment it arrives. */
+/* Hand a Digitizer report to the touch layer. Every contact is mapped through
+ * the configured panel rotation/inversion, and the gesture recogniser in
+ * nd_input.c turns tap / long-press / drag / edge / two-finger input into
+ * ordinary pointer events. A release report (n == 0) must still be delivered
+ * so the recogniser can finish the gesture. */
 static void hid_decode_touch_pad(usb_t *u, UINT8 src) {
   hid_contact_t c[HID_MAX_CONTACTS];
+  nd_touch_contact_t pts[HID_MAX_CONTACTS];
   UINT8  buttons = 0;
-  UINT8  mask = 0;
+  UINT8  kind;
   int    n;
+  int    i;
+  int    got = 0;
   const nd_display_t *d;
   INT32  w = 1024;
   INT32  h = 768;
-  const hid_contact_map_t *cm;
-  INT32  range_x;
-  INT32  range_y;
-  INT32  tx;
-  INT32  ty;
 
   n = hid_decode_touch(&u->hid_layout, u->hid_report, u->hid_last_len, c,
                        HID_MAX_CONTACTS, &buttons);
-  mask = (UINT8)(buttons & (ND_BUTTON_RIGHT | ND_BUTTON_MIDDLE));
-  if (n > 0) {
-    mask |= ND_BUTTON_LEFT;
-  }
-  if (n <= 0) {
-    /* Finger lifted: keep the position, drop the left button. */
-    if (u->hid_touch_valid != 0u) {
-      nd_input_feed_mouse_src(src, 0, 0, mask, 1);
-    }
-    return;
-  }
+  kind = hid_touch_kind(&u->hid_layout);
   d = nd_display();
   if (d != NULL && d->available != 0u) {
     w = (INT32)d->width;
@@ -3810,37 +3800,19 @@ static void hid_decode_touch_pad(usb_t *u, UINT8 src) {
   if (w <= 0 || h <= 0) {
     return;
   }
-  cm = &u->hid_layout.contact[c[0].slot];
-  range_x = cm->x_max - cm->x_min;
-  range_y = cm->y_max - cm->y_min;
-  if (range_x <= 0 || range_y <= 0) {
-    return;
+  for (i = 0; i < n && got < (int)ND_TOUCH_MAX_CONTACTS; i++) {
+    const hid_contact_map_t *cm = &u->hid_layout.contact[c[i].slot];
+    INT32 tx = 0;
+    INT32 ty = 0;
+
+    nd_touch_map_point(c[i].x, c[i].y, cm->x_min, cm->x_max, cm->y_min,
+                       cm->y_max, w, h, &tx, &ty);
+    pts[got].x = tx;
+    pts[got].y = ty;
+    pts[got].id = c[i].id;
+    got++;
   }
-  tx = (INT32)(((UINT64)(UINT32)(c[0].x - cm->x_min) * (UINT64)(w - 1)) /
-               (UINT64)range_x);
-  ty = (INT32)(((UINT64)(UINT32)(c[0].y - cm->y_min) * (UINT64)(h - 1)) /
-               (UINT64)range_y);
-  if (tx < 0) {
-    tx = 0;
-  }
-  if (ty < 0) {
-    ty = 0;
-  }
-  if (tx > w - 1) {
-    tx = w - 1;
-  }
-  if (ty > h - 1) {
-    ty = h - 1;
-  }
-  if (u->hid_touch_valid == 0u) {
-    u->hid_touch_x = tx;
-    u->hid_touch_y = ty;
-    u->hid_touch_valid = 1u;
-  }
-  nd_input_feed_mouse_src(src, tx - u->hid_touch_x, ty - u->hid_touch_y, mask,
-                          1);
-  u->hid_touch_x = tx;
-  u->hid_touch_y = ty;
+  nd_input_feed_touch(src, got > 0 ? pts : NULL, got, buttons, kind);
 }
 
 static void hid_decode_mouse(usb_t *u, UINT8 src) {

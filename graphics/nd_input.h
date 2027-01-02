@@ -13,6 +13,7 @@
 #define NOVUS_ND_INPUT_H
 
 #include "uefi.h"
+#include "nd_touch.h"
 
 #define ND_EV_MOUSE_MOVE 1u
 #define ND_EV_MOUSE_DOWN 2u
@@ -133,6 +134,18 @@ void nd_input_feed_mouse_src(UINT8 src, INT32 dx, INT32 dy, UINT8 buttons,
  * the window under the pointer; the old producers queued a zeroed event and
  * every notch went to the desktop at (0,0). */
 void nd_input_feed_wheel(UINT8 src, INT32 notches);
+/* Wheel with modifier state (pinch-to-zoom sends Ctrl+wheel). */
+void nd_input_feed_wheel_mods(UINT8 src, INT32 notches, UINT8 mods);
+
+/* Feed one HID touch report. Contacts are already mapped to screen pixels.
+ * `n` is the number of fingers currently down (0 is a valid release frame);
+ * `kind` is ND_TOUCH_KIND_SCREEN or ND_TOUCH_KIND_PAD. The gesture recogniser
+ * turns tap/long-press/drag/edge/two-finger gestures into ordinary mouse,
+ * wheel and key events so every existing app works on a tablet. When the
+ * configured mode bypasses gestures this behaves like the old absolute
+ * pointer: first contact holds the left button while down. */
+void nd_input_feed_touch(UINT8 src, const nd_touch_contact_t *contacts, int n,
+                         UINT8 buttons, UINT8 kind);
 
 /* Source-aware key feed. Two sources reporting the same key in one frame
  * produce one event; one source repeating a key keeps its old behaviour. */

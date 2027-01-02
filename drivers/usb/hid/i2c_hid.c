@@ -495,6 +495,10 @@ int i2c_hid_init(void) {
       ih_dec(g_ih.input_reg);
       kputs(", touch=");
       ih_dec((UINT32)g_ih.layout.touch);
+      kputs(" kind=");
+      kputs(hid_touch_kind(&g_ih.layout) == HID_TOUCH_KIND_SCREEN
+                ? "screen"
+                : "pad");
       kputs(" contacts=");
       ih_dec((UINT32)g_ih.layout.touch_count);
       kputs(" report id=");
@@ -531,21 +535,22 @@ int i2c_hid_init(void) {
 }
 
 /* ---- polling ----------------------------------------------------------- */
-/* The pad reports absolute positions; the input layer takes deltas. The
- * lowest-numbered contact that is down carries the pointer, a lifted finger
- * releases the left button in place, and the physical buttons that share the
- * report pass through untouched. */
+/* Feed every decoded contact to the shared touch layer. The panel mapper in
+ * nd_touch.c handles rotation/inversion for portrait tablets, and the gesture
+ * recogniser decides between tap/long-press/drag/edge/two-finger input and
+ * the historical absolute-pointer mode selected by the touch configuration.
+ * A zero-contact report is still delivered so a lifted finger ends the
+ * gesture. */
 static void ih_feed_report(const UINT8 *rep, UINT32 len) {
   const nd_display_t *d = nd_display();
   UINT32 w = 1024u;
   UINT32 h = 768u;
-  const hid_contact_map_t *cm;
-  INT32  range_x;
-  INT32  range_y;
-  INT32  sx;
-  INT32  sy;
+  nd_touch_contact_t pts[HID_MAX_CONTACTS];
   UINT8  buttons = 0u;
+  UINT8  kind;
   int    n;
+  int    i;
+  int    got = 0;
 
   if (d != 0 && d->available != 0u) {
     w = d->width;
@@ -556,53 +561,25 @@ static void ih_feed_report(const UINT8 *rep, UINT32 len) {
   }
   n = hid_decode_touch(&g_ih.layout, rep, len, g_ih.contact,
                        HID_MAX_CONTACTS, &buttons);
-  buttons = (UINT8)(buttons & (ND_BUTTON_RIGHT | ND_BUTTON_MIDDLE));
   if (n > 0) {
-    buttons |= ND_BUTTON_LEFT;
     g_ih.reports++;
   }
-  if (n <= 0) {
-    if (g_ih.last_x >= 0 && g_ih.last_y >= 0 &&
-        buttons != g_ih.last_buttons) {
-      nd_input_feed_mouse_src(ND_INPUT_SRC_TOUCHPAD, 0, 0, buttons, 1);
-      g_ih.last_buttons = buttons;
-    }
-    return;
-  }
-  cm = &g_ih.layout.contact[g_ih.contact[0].slot];
-  range_x = cm->x_max - cm->x_min;
-  range_y = cm->y_max - cm->y_min;
-  if (range_x <= 0 || range_y <= 0) {
-    return;
-  }
-  sx = (INT32)(((UINT64)(UINT32)(g_ih.contact[0].x - cm->x_min) *
-                (UINT64)(w - 1u)) / (UINT64)range_x);
-  sy = (INT32)(((UINT64)(UINT32)(g_ih.contact[0].y - cm->y_min) *
-                (UINT64)(h - 1u)) / (UINT64)range_y);
-  if (sx < 0) {
-    sx = 0;
-  }
-  if (sy < 0) {
-    sy = 0;
-  }
-  if ((UINT32)sx > w - 1u) {
-    sx = (INT32)(w - 1u);
-  }
-  if ((UINT32)sy > h - 1u) {
-    sy = (INT32)(h - 1u);
-  }
+  kind = hid_touch_kind(&g_ih.layout);
+  for (i = 0; i < n && got < (int)ND_TOUCH_MAX_CONTACTS; i++) {
+    const hid_contact_map_t *cm = &g_ih.layout.contact[g_ih.contact[i].slot];
+    INT32 sx = 0;
+    INT32 sy = 0;
 
-  if (g_ih.last_x < 0 || g_ih.last_y < 0) {
-    g_ih.last_x = sx;
-    g_ih.last_y = sy;
+    nd_touch_map_point(g_ih.contact[i].x, g_ih.contact[i].y,
+                       cm->x_min, cm->x_max, cm->y_min, cm->y_max,
+                       (INT32)w, (INT32)h, &sx, &sy);
+    pts[got].x = sx;
+    pts[got].y = sy;
+    pts[got].id = g_ih.contact[i].id;
+    got++;
   }
-  if (sx != g_ih.last_x || sy != g_ih.last_y || buttons != g_ih.last_buttons) {
-    nd_input_feed_mouse_src(ND_INPUT_SRC_TOUCHPAD, sx - g_ih.last_x,
-                            sy - g_ih.last_y, buttons, 1);
-    g_ih.last_x = sx;
-    g_ih.last_y = sy;
-    g_ih.last_buttons = buttons;
-  }
+  nd_input_feed_touch(ND_INPUT_SRC_TOUCHPAD, got > 0 ? pts : NULL, got,
+                      buttons, kind);
 }
 
 void i2c_hid_poll(void) {

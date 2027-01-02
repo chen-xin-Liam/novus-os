@@ -80,28 +80,31 @@ enum Page {
     Apps,
     Hotkeys,
     Notify,
+    Touch,
     Update,
     About,
 }
 
-const PAGES: [Page; 8] = [
+const PAGES: [Page; 9] = [
     Page::System,
     Page::Time,
     Page::Look,
     Page::Apps,
     Page::Hotkeys,
     Page::Notify,
+    Page::Touch,
     Page::Update,
     Page::About,
 ];
-const PAGE_NAMES: [&str; 8] = ["系统", "时间", "个性化", "应用", "快捷键", "通知", "更新", "关于"];
-const PAGE_SUB: [&str; 8] = [
+const PAGE_NAMES: [&str; 9] = ["系统", "时间", "个性化", "应用", "快捷键", "通知", "触控", "更新", "关于"];
+const PAGE_SUB: [&str; 9] = [
     "设备信息与实时资源",
     "时钟、日期与时区",
     "颜色与应用外观",
     "内置应用的运行状态",
     "自定义全局快捷键与冲突检测",
     "应用弹窗、历史记录与权限",
+    "触摸屏手势、方向与平板适配",
     "系统与应用更新",
     "版本与实现说明",
 ];
@@ -118,8 +121,40 @@ fn page_index(p: Page) -> usize {
         Page::Apps => 3,
         Page::Hotkeys => 4,
         Page::Notify => 5,
-        Page::Update => 6,
-        Page::About => 7,
+        Page::Touch => 6,
+        Page::Update => 7,
+        Page::About => 8,
+    }
+}
+
+fn touch_defaults() -> sinfo::Touch {
+    sinfo::Touch {
+        version: 1,
+        status: 0,
+        flags: sinfo::TOUCH_F_ENABLED | sinfo::TOUCH_F_SCROLL
+            | sinfo::TOUCH_F_PINCH | sinfo::TOUCH_F_EDGE,
+        orientation: 0,
+        invert: 0,
+        long_press_ms: 500,
+        tap_slop: 14,
+        swipe_threshold: 56,
+        edge_width: 24,
+        scroll_step: 28,
+        pinch_step: 24,
+        screens: 0,
+        pads: 0,
+        frames: 0,
+        active_contacts: 0,
+        max_contacts: 0,
+        taps: 0,
+        long_presses: 0,
+        drags: 0,
+        swipes: 0,
+        scroll_notches: 0,
+        pinch_notches: 0,
+        edge_backs: 0,
+        edge_forwards: 0,
+        two_finger_taps: 0,
     }
 }
 
@@ -163,6 +198,7 @@ struct State {
     notify_unread: u32,
     notify_total: u32,
     notify_version: u32,
+    touch: sinfo::Touch,
 }
 
 fn state_name(s: u8) -> &'static str {
@@ -273,6 +309,11 @@ fn nav_glyph(w: &mut wm::Win, x: i16, y: i16, page: Page, c: u32) {
             w.shape(wm::OP_CIRCLE, cx, cy - 1, r, 1, c);
             w.fill(cx - r - 1, at(7), g * 8 / 10 + 2, 1, c);
             w.fill(cx - 1, at(8), 2, 2, c);
+        }
+        Page::Touch => {
+            /* Tablet: rounded panel with a home bar underneath. */
+            w.round_frame(x, y, g, at(8) - y, 2, c);
+            w.shape(wm::OP_HLINE, cx - g * 2 / 10, at(9), g * 4 / 10, 1, c);
         }
         Page::Update => {
             /* Download arrow: a stem over a head that narrows to the point. */
@@ -892,6 +933,186 @@ fn page_notify(w: &mut wm::Win, s: &State) {
                  "Saved to /Novus/kernel/core/notify.cfg (RAM only on Live)."));
 }
 
+/* ---- 触控页 ------------------------------------------------------------ */
+
+fn touch_mode_rect(m: usize) -> (i16, i16, i16, i16) {
+    (ui::content_x() + ui::px(14) + m as i16 * ui::px(116),
+     ui::px(142), ui::px(108), ui::px(26))
+}
+
+fn touch_reset_rect() -> (i16, i16, i16, i16) {
+    (ui::content_x() + ui::content_w() - ui::px(114),
+     ui::px(142), ui::px(100), ui::px(26))
+}
+
+fn touch_gesture_rect(i: usize) -> (i16, i16, i16, i16) {
+    (ui::content_x() + ui::px(14) + i as i16 * ui::px(116),
+     ui::px(270), ui::px(108), ui::px(26))
+}
+
+fn touch_orient_rect(i: usize) -> (i16, i16, i16, i16) {
+    (ui::content_x() + ui::px(14) + i as i16 * ui::px(64),
+     ui::px(314), ui::px(58), ui::px(24))
+}
+
+fn touch_invert_rect(i: usize) -> (i16, i16, i16, i16) {
+    (ui::content_x() + ui::content_w() - ui::px(210) + i as i16 * ui::px(100),
+     ui::px(314), ui::px(94), ui::px(24))
+}
+
+fn touch_cycle_rect(i: usize) -> (i16, i16, i16, i16) {
+    (ui::content_x() + ui::px(14) + (i % 2) as i16 * ui::px(266),
+     ui::px(398) + (i / 2) as i16 * ui::px(32), ui::px(250), ui::px(26))
+}
+
+fn touch_mode_selected(t: &sinfo::Touch, m: u32) -> bool {
+    let mode = (t.flags >> sinfo::TOUCH_F_MODE_SHIFT) & 3;
+    let enabled = (t.flags & sinfo::TOUCH_F_ENABLED) != 0;
+    if m == sinfo::TOUCH_MODE_POINTER {
+        mode == m || !enabled
+    } else {
+        enabled && mode == m
+    }
+}
+
+fn load_touch(sys_port: u64, s: &mut State) {
+    if let Some(t) = sinfo::touch_status(sys_port) {
+        s.touch = t;
+    }
+}
+
+fn page_touch(w: &mut wm::Win, s: &State) {
+    let cx = ui::content_x();
+    let cw = ui::content_w();
+    let t = s.touch;
+    let mode = (t.flags >> sinfo::TOUCH_F_MODE_SHIFT) & 3;
+    let enabled = (t.flags & sinfo::TOUCH_F_ENABLED) != 0;
+
+    card(w, cx, ui::px(80), cw, ui::px(146),
+         ui::l("触控与平板模式", "Touch & tablet mode"));
+    let mut summary = ui::Buf::new();
+    summary.s(ui::l("触摸屏 ", "Screens ")).num(t.screens)
+        .s(ui::l(" · 触摸板 ", " · pads ")).num(t.pads)
+        .s(ui::l(" · 当前接触 ", " · contacts ")).num(t.active_contacts);
+    w.text(cx + ui::px(14), ui::px(110), ui::text(), summary.str());
+    w.text(cx + ui::px(14), ui::px(122), ui::dim(),
+           ui::l("自动：触摸屏手势、触摸板直接指针；全部手势：两者都启用；兼容指针：关闭手势。",
+                 "Auto: gestures on touch screens, direct pointer on pads; Full: gestures on both; Pointer: gestures off."));
+
+    let labels = [
+        ui::l("自动", "Auto"),
+        ui::l("全部手势", "Full gestures"),
+        ui::l("兼容指针", "Pointer"),
+    ];
+    for m in 0..3usize {
+        let (bx, by, bw, bh) = touch_mode_rect(m);
+        let sel = touch_mode_selected(&t, m as u32);
+
+        if sel {
+            w.round_fill(bx, by, bw, bh, ui::px(5) as u8, s.accent);
+            let tw = ui::width(labels[m]);
+            w.text(bx + (bw - tw) / 2, by + (bh - 14) / 2, ui::on_accent(), labels[m]);
+        } else {
+            button(w, bx, by, bw, bh, labels[m], s.accent, !enabled && m < 2, false);
+        }
+    }
+    let (rx, ry, rw, rh) = touch_reset_rect();
+    button(w, rx, ry, rw, rh, ui::l("恢复默认", "Reset"), s.accent, false, false);
+    let mut state_line = ui::Buf::new();
+    state_line.s(ui::l("状态：", "State: "))
+        .s(if !enabled || mode == sinfo::TOUCH_MODE_POINTER {
+            ui::l("直接指针（无手势）", "direct pointer (no gestures)")
+        } else if mode == sinfo::TOUCH_MODE_FULL {
+            ui::l("全部触控设备使用手势", "gestures on every touch device")
+        } else {
+            ui::l("触摸屏使用手势，触摸板为直接指针", "gestures on screens, direct pointer on pads")
+        });
+    w.text(cx + ui::px(14), ui::px(184), ui::dim(), state_line.str());
+
+    card(w, cx, ui::px(236), cw, ui::px(132),
+         ui::l("手势与屏幕方向", "Gestures & panel orientation"));
+    let gestures = [
+        (sinfo::TOUCH_F_SCROLL, ui::l("双指滚动", "Two-finger scroll")),
+        (sinfo::TOUCH_F_PINCH, ui::l("捏合缩放", "Pinch zoom")),
+        (sinfo::TOUCH_F_EDGE, ui::l("边缘返回", "Edge back/forward")),
+    ];
+    for (i, (mask, lbl)) in gestures.iter().enumerate() {
+        let (bx, by, bw, bh) = touch_gesture_rect(i);
+        if (t.flags & mask) != 0 {
+            w.round_fill(bx, by, bw, bh, ui::px(5) as u8, s.accent);
+            let tw = ui::width(lbl);
+            w.text(bx + (bw - tw) / 2, by + (bh - 14) / 2, ui::on_accent(), lbl);
+        } else {
+            button(w, bx, by, bw, bh, lbl, s.accent, false, false);
+        }
+    }
+    w.text(cx + ui::px(14), ui::px(302), ui::dim(), ui::l("屏幕方向", "Orientation"));
+    let orient_names = ["0°", "90°", "180°", "270°"];
+    for i in 0..4usize {
+        let (bx, by, bw, bh) = touch_orient_rect(i);
+        if t.orientation == i as u32 {
+            w.round_fill(bx, by, bw, bh, ui::px(5) as u8, s.accent);
+            let tw = ui::width(orient_names[i]);
+            w.text(bx + (bw - tw) / 2, by + (bh - 14) / 2, ui::on_accent(), orient_names[i]);
+        } else {
+            w.round_fill(bx, by, bw, bh, ui::px(5) as u8, ui::card_bg());
+            w.round_frame(bx, by, bw, bh, ui::px(5) as u8, ui::line());
+            w.text(bx + 12, by + (bh - 14) / 2, ui::text(), orient_names[i]);
+        }
+    }
+    w.text(cx + ui::px(14), ui::px(342), ui::dim(),
+           ui::l("反转坐标轴：", "Invert axes:"));
+    let inv = [(sinfo::TOUCH_F_INVERT_X, "X"), (sinfo::TOUCH_F_INVERT_Y, "Y")];
+    for (i, (mask, lbl)) in inv.iter().enumerate() {
+        let (bx, by, bw, bh) = touch_invert_rect(i);
+        if (t.invert & mask) != 0 {
+            w.round_fill(bx, by, bw, bh, ui::px(5) as u8, s.accent);
+            let tw = ui::width(lbl);
+            w.text(bx + (bw - tw) / 2, by + (bh - 14) / 2, ui::on_accent(), lbl);
+        } else {
+            w.round_fill(bx, by, bw, bh, ui::px(5) as u8, ui::card_bg());
+            w.round_frame(bx, by, bw, bh, ui::px(5) as u8, ui::line());
+            w.text(bx + 12, by + (bh - 14) / 2, ui::text(), lbl);
+        }
+    }
+
+    card(w, cx, ui::px(378), cw, ui::px(146),
+         ui::l("手势参数与运行统计", "Gesture parameters & counters"));
+    let labels4 = [
+        ui::l("长按时间", "Long press"),
+        ui::l("触摸容差", "Tap slop"),
+        ui::l("滑动阈值", "Swipe threshold"),
+        ui::l("边缘宽度", "Edge width"),
+    ];
+    let values = [t.long_press_ms, t.tap_slop, t.swipe_threshold, t.edge_width];
+    for i in 0..4usize {
+        let (bx, by, bw, bh) = touch_cycle_rect(i);
+        let mut lbl = ui::Buf::new();
+        lbl.s(labels4[i]).s("  ").num(values[i]);
+        if i == 0 { lbl.s(" ms"); } else { lbl.s(" px"); }
+        w.round_fill(bx, by, bw, bh, ui::px(5) as u8, ui::card_bg());
+        w.round_frame(bx, by, bw, bh, ui::px(5) as u8, ui::line());
+        w.text(bx + 10, by + (bh - 14) / 2, ui::text(), lbl.str());
+    }
+    let mut st1 = ui::Buf::new();
+    st1.s(ui::l("点击 ", "Taps ")).num(t.taps)
+        .s(ui::l(" · 长按 ", " · long ")).num(t.long_presses)
+        .s(ui::l(" · 拖拽 ", " · drag ")).num(t.drags)
+        .s(ui::l(" · 滑动 ", " · swipe ")).num(t.swipes)
+        .s(ui::l(" · 双指轻触 ", " · 2-finger tap ")).num(t.two_finger_taps);
+    w.text(cx + ui::px(14), ui::px(466), ui::dim(), st1.str());
+    let mut st2 = ui::Buf::new();
+    st2.s(ui::l("滚动 ", "Scroll ")).num(t.scroll_notches)
+        .s(ui::l(" 格 · 缩放 ", " · pinch ")).num(t.pinch_notches)
+        .s(ui::l(" 格 · 返回 ", " · back ")).num(t.edge_backs)
+        .s(ui::l(" / 前进 ", " / forward ")).num(t.edge_forwards)
+        .s(ui::l(" · 最大多指 ", " · max fingers ")).num(t.max_contacts);
+    w.text(cx + ui::px(14), ui::px(486), ui::dim(), st2.str());
+    w.text(cx + ui::px(14), ui::px(538), ui::dim(),
+           ui::l("设置会立即生效并保存到 /Novus/kernel/core/touch.cfg（Live 仅本次生效）。",
+                 "Applies immediately and saves to /Novus/kernel/core/touch.cfg (RAM only on Live)."));
+}
+
 fn svc_name(st: i64) -> &'static str {
     match st {
         0 => "空闲",
@@ -1313,6 +1534,7 @@ fn draw(w: &mut wm::Win, s: &State, menu: &ui::Menu) {
         Page::Apps => page_apps(w, s),
         Page::Hotkeys => page_hotkeys(w, s),
         Page::Notify => page_notify(w, s),
+        Page::Touch => page_touch(w, s),
         Page::Update => page_update(w, s),
         Page::About => page_about(w, s),
     }
@@ -1375,8 +1597,9 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("应用", "Apps"), 14, 0),
             ui::MenuItem::new(ui::l("快捷键", "Shortcuts"), 15, 0),
             ui::MenuItem::new(ui::l("通知", "Notifications"), 16, 0),
-            ui::MenuItem::new(ui::l("更新", "Update"), 17, 0),
-            ui::MenuItem::new(ui::l("关于", "About"), 18, 0),
+            ui::MenuItem::new(ui::l("触控", "Touch"), 17, 0),
+            ui::MenuItem::new(ui::l("更新", "Update"), 18, 0),
+            ui::MenuItem::new(ui::l("关于", "About"), 19, 0),
         ]);
     } else if s.install_ok {
         menu.set(&[
@@ -1389,7 +1612,8 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("应用", "Apps"), 14, 0),
             ui::MenuItem::new(ui::l("快捷键", "Shortcuts"), 15, 0),
             ui::MenuItem::new(ui::l("通知", "Notifications"), 16, 0),
-            ui::MenuItem::new(ui::l("更新", "Update"), 17, 0),
+            ui::MenuItem::new(ui::l("触控", "Touch"), 17, 0),
+            ui::MenuItem::new(ui::l("更新", "Update"), 18, 0),
         ]);
     } else {
         menu.set(&[
@@ -1401,7 +1625,8 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("应用", "Apps"), 14, 0),
             ui::MenuItem::new(ui::l("快捷键", "Shortcuts"), 15, 0),
             ui::MenuItem::new(ui::l("通知", "Notifications"), 16, 0),
-            ui::MenuItem::new(ui::l("更新", "Update"), 17, 0),
+            ui::MenuItem::new(ui::l("触控", "Touch"), 17, 0),
+            ui::MenuItem::new(ui::l("更新", "Update"), 18, 0),
         ]);
     }
     menu.open(x, y, ui::cw(), ui::ch());
@@ -1430,7 +1655,7 @@ fn settings_action(action: u16, w: &mut wm::Win, s: &mut State, sys_port: u64) {
 
             handle_click(w, s, x as i32, y as i32, sys_port)
         }
-        11..=18 => {
+        11..=19 => {
             let i = (action - 11) as i16;
             let y = ui::px(62) + i * ui::px(42) + ui::px(20);
 
@@ -1560,6 +1785,7 @@ pub extern "C" fn _start() -> ! {
         notify_unread: 0,
         notify_total: 0,
         notify_version: 0,
+        touch: touch_defaults(),
     };
 
     ui::set_layout(cw, ch, DESIGN_W, DESIGN_H);
@@ -1576,6 +1802,7 @@ pub extern "C" fn _start() -> ! {
     s.n_tasks = load_tasks(sys_port, &mut s.tasks);
     s.hk = sinfo::hotkeys(sys_port);
     load_notify(sys_port, &mut s);
+    load_touch(sys_port, &mut s);
     draw(&mut win, &s, &menu);
 
     let mut idle = 0u32;
@@ -1741,6 +1968,9 @@ pub extern "C" fn _start() -> ! {
                 {
                     draw(&mut win, &s, &menu);
                 }
+            } else if s.page == Page::Touch {
+                load_touch(sys_port, &mut s);
+                draw(&mut win, &s, &menu);
             }
         }
         /* B-36: one tick per iteration, so the `idle >= 40` refresh above
@@ -1778,6 +2008,9 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                 }
                 if *p == Page::Notify {
                     load_notify(sys_port, s);
+                }
+                if *p == Page::Touch {
+                    load_touch(sys_port, s);
                 }
                 return;
             }
@@ -2115,6 +2348,104 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                         load_notify(sys_port, s);
                         return;
                     }
+                }
+            }
+        }
+        Page::Touch => {
+            if in_rect(x, y, touch_reset_rect()) {
+                if let Some(r) = sinfo::touch_reset(sys_port) {
+                    s.touch = r;
+                    s.note = ui::l("已恢复默认触控设置", "Touch settings reset");
+                } else {
+                    s.note = ui::l("无法恢复默认设置", "Could not reset touch settings");
+                }
+                return;
+            }
+            let mut t = s.touch;
+            let mut changed = false;
+            let mut note = "";
+
+            for m in 0..3usize {
+                if in_rect(x, y, touch_mode_rect(m)) {
+                    t.flags &= !0x30;
+                    t.flags |= (m as u32) << sinfo::TOUCH_F_MODE_SHIFT;
+                    if m == 2 {
+                        t.flags &= !sinfo::TOUCH_F_ENABLED;
+                    } else {
+                        t.flags |= sinfo::TOUCH_F_ENABLED;
+                    }
+                    changed = true;
+                    note = match m {
+                        0 => ui::l("触控模式：自动", "Touch mode: Auto"),
+                        1 => ui::l("触控模式：全部手势", "Touch mode: Full gestures"),
+                        _ => ui::l("触控模式：兼容指针", "Touch mode: Pointer"),
+                    };
+                }
+            }
+            let gesture_masks = [
+                sinfo::TOUCH_F_SCROLL,
+                sinfo::TOUCH_F_PINCH,
+                sinfo::TOUCH_F_EDGE,
+            ];
+            for (i, mask) in gesture_masks.iter().enumerate() {
+                if in_rect(x, y, touch_gesture_rect(i)) {
+                    t.flags ^= mask;
+                    changed = true;
+                    note = ui::l("手势开关已更新", "Gesture toggled");
+                }
+            }
+            for i in 0..4usize {
+                if in_rect(x, y, touch_orient_rect(i)) {
+                    t.orientation = i as u32;
+                    changed = true;
+                    note = ui::l("屏幕方向已更新", "Panel orientation updated");
+                }
+            }
+            for i in 0..2usize {
+                if in_rect(x, y, touch_invert_rect(i)) {
+                    let mask = if i == 0 {
+                        sinfo::TOUCH_F_INVERT_X
+                    } else {
+                        sinfo::TOUCH_F_INVERT_Y
+                    };
+                    t.invert ^= mask;
+                    changed = true;
+                    note = ui::l("坐标轴反转已更新", "Axis inversion updated");
+                }
+            }
+            let opts: [&[u32]; 4] = [
+                &[400, 500, 650, 800],
+                &[10, 14, 18, 24],
+                &[40, 56, 72, 96],
+                &[16, 24, 36, 48],
+            ];
+            let values = [t.long_press_ms, t.tap_slop, t.swipe_threshold, t.edge_width];
+            for i in 0..4usize {
+                if in_rect(x, y, touch_cycle_rect(i)) {
+                    let arr = opts[i];
+                    let mut idx = 0usize;
+                    for (j, v) in arr.iter().enumerate() {
+                        if *v == values[i] {
+                            idx = j;
+                        }
+                    }
+                    let next = arr[(idx + 1) % arr.len()];
+                    match i {
+                        0 => t.long_press_ms = next,
+                        1 => t.tap_slop = next,
+                        2 => t.swipe_threshold = next,
+                        _ => t.edge_width = next,
+                    }
+                    changed = true;
+                    note = ui::l("手势参数已循环切换", "Gesture parameter cycled");
+                }
+            }
+            if changed {
+                if let Some(r) = sinfo::touch_set(sys_port, &t) {
+                    s.touch = r;
+                    s.note = note;
+                } else {
+                    s.note = ui::l("无法保存触控设置", "Could not save touch settings");
                 }
             }
         }

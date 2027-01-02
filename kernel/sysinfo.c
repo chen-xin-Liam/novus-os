@@ -31,6 +31,8 @@
 #include "install.h"
 #include "hotkey_cfg.h"
 #include "nd_hotkey.h"
+#include "nd_touch.h"
+#include "touch_cfg.h"
 
 #if CONFIG_NOVUS_IPC && CONFIG_NOVUS_WM
 
@@ -506,6 +508,98 @@ static void req_notify(const ipc_msg_t *m) {
   }
   notify_rsp_sync(&r);
   answer(m, SYSINFO_RSP_NOTIFY, &r, sizeof(r));
+}
+
+/* ---- touch screen / touch pad ----------------------------------------- */
+
+static void touch_fill_rsp(sysinfo_touch_rsp_t *r) {
+  const nd_touch_config_t *c = nd_touch_config();
+  const nd_touch_stats_t *s = nd_touch_stats();
+
+  memset(r, 0, sizeof(*r));
+  r->version = 1u;
+  r->flags = (UINT32)((c->enabled != 0u ? 0x01u : 0u) |
+                      (c->two_finger_scroll != 0u ? 0x02u : 0u) |
+                      (c->pinch_zoom != 0u ? 0x04u : 0u) |
+                      (c->edge_swipe != 0u ? 0x08u : 0u) |
+                      ((UINT32)(c->mode & 0x03u) << 4));
+  r->orientation = c->orientation;
+  r->invert = (UINT32)((c->invert_x != 0u ? 0x01u : 0u) |
+                       (c->invert_y != 0u ? 0x02u : 0u));
+  r->long_press_ms = c->long_press_ms;
+  r->tap_slop = c->tap_slop;
+  r->swipe_threshold = c->swipe_threshold;
+  r->edge_width = c->edge_width;
+  r->scroll_step = c->scroll_step;
+  r->pinch_step = c->pinch_step;
+  r->screens = s->screens;
+  r->pads = s->pads;
+  r->frames = s->frames;
+  r->active_contacts = s->active_contacts;
+  r->max_contacts = s->max_contacts;
+  r->taps = s->taps;
+  r->long_presses = s->long_presses;
+  r->drags = s->drags;
+  r->swipes = s->swipes;
+  r->scroll_notches = s->scroll_notches;
+  r->pinch_notches = s->pinch_notches;
+  r->edge_backs = s->edge_backs;
+  r->edge_forwards = s->edge_forwards;
+  r->two_finger_taps = s->two_finger_taps;
+}
+
+static void req_touch(const ipc_msg_t *m) {
+  sysinfo_touch_req_t q;
+  sysinfo_touch_rsp_t r;
+
+  if (m->hdr.len < sizeof(q)) {
+    rsp_err(m);
+    return;
+  }
+  memcpy(&q, m->payload, sizeof(q));
+  switch (q.op) {
+  case SYSINFO_TOUCH_OP_QUERY:
+    break;
+  case SYSINFO_TOUCH_OP_SET: {
+    nd_touch_config_t c;
+    int changed;
+
+    c.enabled = (UINT8)((q.flags & 0x01u) != 0u ? 1u : 0u);
+    c.two_finger_scroll = (UINT8)((q.flags & 0x02u) != 0u ? 1u : 0u);
+    c.pinch_zoom = (UINT8)((q.flags & 0x04u) != 0u ? 1u : 0u);
+    c.edge_swipe = (UINT8)((q.flags & 0x08u) != 0u ? 1u : 0u);
+    c.mode = (UINT8)((q.flags >> 4) & 0x03u);
+    c.orientation = (UINT8)(q.orientation & 0x03u);
+    c.invert_x = (UINT8)((q.invert & 0x01u) != 0u ? 1u : 0u);
+    c.invert_y = (UINT8)((q.invert & 0x02u) != 0u ? 1u : 0u);
+    c.long_press_ms = (UINT16)(q.long_press_ms > 0xFFFFu ? 0xFFFFu
+                                                         : q.long_press_ms);
+    c.tap_slop = (UINT16)(q.tap_slop > 0xFFFFu ? 0xFFFFu : q.tap_slop);
+    c.swipe_threshold = (UINT16)(q.swipe_threshold > 0xFFFFu
+                                     ? 0xFFFFu
+                                     : q.swipe_threshold);
+    c.edge_width = (UINT16)(q.edge_width > 0xFFFFu ? 0xFFFFu : q.edge_width);
+    c.scroll_step = (UINT16)(q.scroll_step > 0xFFFFu ? 0xFFFFu
+                                                     : q.scroll_step);
+    c.pinch_step = (UINT16)(q.pinch_step > 0xFFFFu ? 0xFFFFu : q.pinch_step);
+    changed = nd_touch_config_set(&c);
+    if (changed != 0) {
+      (void)touch_cfg_save();
+    }
+    break;
+  }
+  case SYSINFO_TOUCH_OP_RESET:
+    nd_touch_config_reset();
+    (void)touch_cfg_save();
+    break;
+  default:
+    touch_fill_rsp(&r);
+    r.status = 1u;
+    answer(m, SYSINFO_RSP_TOUCH, &r, sizeof(r));
+    return;
+  }
+  touch_fill_rsp(&r);
+  answer(m, SYSINFO_RSP_TOUCH, &r, sizeof(r));
 }
 
 /* Kill: the reply says what happened, the client shows it. */
@@ -1270,6 +1364,9 @@ static void handle(const ipc_msg_t *m) {
     break;
   case SYSINFO_REQ_NOTIFY:
     req_notify(m);
+    break;
+  case SYSINFO_REQ_TOUCH:
+    req_touch(m);
     break;
   case SYSINFO_REQ_KILL:
     req_kill(m);
