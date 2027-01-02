@@ -55,6 +55,8 @@
 #define SYSINFO_REQ_HOTKEYS   0x032Bu /* global hotkey table, query or modify */
 #define SYSINFO_REQ_NOTIFY    0x032Du /* notification center: post/history/perms */
 #define SYSINFO_RSP_NOTIFY    0x032Eu /* notification status/history/perms (128 B) */
+#define SYSINFO_REQ_TOUCH     0x0337u /* touch screen / touch pad config + stats */
+#define SYSINFO_RSP_TOUCH     0x0338u /* touch snapshot (100 B) */
 
 typedef struct {
   UINT32 lang;    /* 0 zh, 1 en */
@@ -582,6 +584,60 @@ _Static_assert(sizeof(sysinfo_notify_rec_t) == SYSINFO_NOTIFY_REC_BYTES,
                "notify record layout");
 _Static_assert(sizeof(sysinfo_notify_perm_t) == 56u, "notify perm layout");
 _Static_assert(sizeof(sysinfo_notify_rsp_t) == 128u, "notify reply layout");
+
+/* ---- touch screen / touch pad settings -------------------------------- */
+
+#define SYSINFO_TOUCH_OP_QUERY 0u
+#define SYSINFO_TOUCH_OP_SET   1u
+#define SYSINFO_TOUCH_OP_RESET 2u
+
+/* flags: bit0 gestures enabled, bit1 two-finger scroll, bit2 pinch zoom,
+ * bit3 edge swipe, bits4..5 mode (0 auto, 1 full, 2 pointer). invert:
+ * bit0 X, bit1 Y. All fields are 32-bit so the C and Rust layouts are
+ * unambiguous and fit one 128-byte IPC payload. */
+typedef struct {
+  UINT32 op;
+  UINT32 flags;
+  UINT32 orientation;
+  UINT32 invert;
+  UINT32 long_press_ms;
+  UINT32 tap_slop;
+  UINT32 swipe_threshold;
+  UINT32 edge_width;
+  UINT32 scroll_step;
+  UINT32 pinch_step;
+} sysinfo_touch_req_t;
+
+typedef struct {
+  UINT32 version;
+  UINT32 status;      /* 0 ok, 1 invalid op */
+  UINT32 flags;
+  UINT32 orientation;
+  UINT32 invert;
+  UINT32 long_press_ms;
+  UINT32 tap_slop;
+  UINT32 swipe_threshold;
+  UINT32 edge_width;
+  UINT32 scroll_step;
+  UINT32 pinch_step;
+  UINT32 screens;
+  UINT32 pads;
+  UINT32 frames;
+  UINT32 active_contacts;
+  UINT32 max_contacts;
+  UINT32 taps;
+  UINT32 long_presses;
+  UINT32 drags;
+  UINT32 swipes;
+  UINT32 scroll_notches;
+  UINT32 pinch_notches;
+  UINT32 edge_backs;
+  UINT32 edge_forwards;
+  UINT32 two_finger_taps;
+} sysinfo_touch_rsp_t;
+
+_Static_assert(sizeof(sysinfo_touch_req_t) == 40u, "touch request layout");
+_Static_assert(sizeof(sysinfo_touch_rsp_t) == 100u, "touch reply layout");
 
 /* Create the port. Call once, after the scheduler owns a task table. */
 void sysinfo_init(void);

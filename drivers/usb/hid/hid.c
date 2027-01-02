@@ -617,6 +617,26 @@ int hid_decode_touch(const hid_layout_t *l, const UINT8 *rep, UINT32 len,
 
 UINT32 hid_palm_rejects(void) { return g_palm_rejects; }
 
+UINT8 hid_touch_kind(const hid_layout_t *l) {
+  if (l == NULL || l->touch == 0u) {
+    return HID_TOUCH_KIND_NONE;
+  }
+  if (l->app_page == 0x0Du) {
+    if (l->app_usage == 0x04u || l->app_usage == 0x0Cu) {
+      return HID_TOUCH_KIND_SCREEN;
+    }
+    if (l->app_usage == 0x05u) {
+      return HID_TOUCH_KIND_PAD;
+    }
+    /* A Digitizer collection carrying Finger contacts is a direct panel in
+     * the wild even when its top-level usage is the generic 0x01. */
+    if (l->app_usage == 0x01u && l->touch_count > 0u) {
+      return HID_TOUCH_KIND_SCREEN;
+    }
+  }
+  return HID_TOUCH_KIND_PAD;
+}
+
 /* ---- self test ---------------------------------------------------------- */
 
 /* The canned descriptor is the shape a Windows-Precision panel publishes:

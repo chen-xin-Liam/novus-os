@@ -17,6 +17,7 @@
 #include "bsod.h"
 #include "nd.h"
 #include "nd_input.h"
+#include "nd_touch.h"
 #include "irq.h"
 #include "sched.h"
 #include "serial.h"
@@ -623,7 +624,7 @@ static void nd_flush_src_moves(UINT8 src);
  * notch must belong to the position that packet just produced).
  *
  * Negative notches are towards the user (down), matching ND_EV_WHEEL. */
-void nd_input_feed_wheel(UINT8 src, INT32 notches) {
+void nd_input_feed_wheel_mods(UINT8 src, INT32 notches, UINT8 mods) {
   nd_event_t ev;
 
   if (notches == 0) {
@@ -637,9 +638,14 @@ void nd_input_feed_wheel(UINT8 src, INT32 notches) {
   ev.type = ND_EV_WHEEL;
   ev.x = (INT16)g_mx;
   ev.y = (INT16)g_my;
+  ev.mods = mods;
   ev.dy = (INT16)((notches > 32767) ? 32767
                 : (notches < -32768) ? -32768 : notches);
   nd_input_push(&ev);
+}
+
+void nd_input_feed_wheel(UINT8 src, INT32 notches) {
+  nd_input_feed_wheel_mods(src, notches, 0u);
 }
 
 /* ---- 8042 helpers ----------------------------------------------------- */
@@ -2590,6 +2596,148 @@ void nd_input_feed_key(UINT8 src, UINT32 key, UINT8 mods) {
   nd_input_push(&ev);
 }
 
+/* ---- touch screens and touch pads ------------------------------------- */
+
+static nd_touch_state_t g_touch_state;
+static UINT8 g_touch_ready;
+static UINT8 g_touch_src = ND_INPUT_SRC_TOUCHPAD;
+static UINT8 g_touch_buttons;
+static UINT8 g_touch_kind_by_src[ND_INPUT_SRC_COUNT];
+
+static UINT32 nd_touch_now_ms(void) {
+  return (UINT32)(sched_ticks() * 10u);
+}
+
+static void nd_touch_screen_size(UINT32 *w, UINT32 *h) {
+  INT32 sw = 1024;
+  INT32 sh = 768;
+  nd_surface_t *cv = nd_canvas();
+  const nd_display_t *d = nd_display();
+
+  if (cv != 0 && cv->w > 0 && cv->h > 0) {
+    sw = cv->w;
+    sh = cv->h;
+  } else if (d != 0 && d->available) {
+    sw = (INT32)d->width;
+    sh = (INT32)d->height;
+  }
+  *w = (UINT32)(sw > 0 ? sw : 1);
+  *h = (UINT32)(sh > 0 ? sh : 1);
+}
+
+static void nd_touch_deliver(void *user, const nd_touch_out_t *ev) {
+  INT32 mx = 0;
+  INT32 my = 0;
+  INT32 dx;
+  INT32 dy;
+  UINT8 next_buttons;
+
+  (void)user;
+  nd_input_mouse(&mx, &my, 0);
+  switch (ev->kind) {
+  case ND_TOUCH_OUT_MOVE:
+    dx = ev->x - mx;
+    dy = ev->y - my;
+    if (dx != 0 || dy != 0) {
+      nd_input_feed_mouse_src(g_touch_src, dx, dy, g_touch_buttons, 1);
+    }
+    break;
+  case ND_TOUCH_OUT_BUTTON:
+    if (ev->down != 0u) {
+      next_buttons = (UINT8)(g_touch_buttons | ev->button);
+    } else {
+      next_buttons = (UINT8)(g_touch_buttons & ~ev->button);
+    }
+    dx = ev->x - mx;
+    dy = ev->y - my;
+    if (dx != 0 || dy != 0 || next_buttons != g_touch_buttons) {
+      nd_input_feed_mouse_src(g_touch_src, dx, dy, next_buttons, 1);
+      g_touch_buttons = next_buttons;
+    }
+    break;
+  case ND_TOUCH_OUT_WHEEL:
+    dx = ev->x - mx;
+    dy = ev->y - my;
+    if (dx != 0 || dy != 0) {
+      nd_input_feed_mouse_src(g_touch_src, dx, dy, g_touch_buttons, 1);
+    }
+    nd_input_feed_wheel_mods(g_touch_src, ev->value, ev->mods);
+    break;
+  case ND_TOUCH_OUT_KEY:
+    nd_input_feed_key(g_touch_src, ev->key, ev->mods);
+    break;
+  default:
+    break;
+  }
+}
+
+static void nd_touch_ensure_ready(void) {
+  if (g_touch_ready == 0u) {
+    nd_touch_state_init(&g_touch_state, nd_touch_deliver, 0);
+    g_touch_ready = 1u;
+  }
+}
+
+void nd_input_feed_touch(UINT8 src, const nd_touch_contact_t *contacts, int n,
+                         UINT8 buttons, UINT8 kind) {
+  UINT8 physical;
+  UINT32 w = 1;
+  UINT32 h = 1;
+
+  if (src >= ND_INPUT_SRC_COUNT) {
+    src = ND_INPUT_SRC_TOUCHPAD;
+  }
+  if (n < 0) {
+    n = 0;
+  }
+  if ((UINT32)n > ND_TOUCH_MAX_CONTACTS) {
+    n = (int)ND_TOUCH_MAX_CONTACTS;
+  }
+  if (n > 0 && contacts == 0) {
+    n = 0;
+  }
+  nd_touch_ensure_ready();
+  if (kind == ND_TOUCH_KIND_SCREEN || kind == ND_TOUCH_KIND_PAD) {
+    if (g_touch_kind_by_src[src] != kind) {
+      g_touch_kind_by_src[src] = kind;
+      nd_touch_note_kind(kind);
+    }
+  }
+  if (src != g_touch_src) {
+    if (g_touch_state.state != ND_TOUCH_ST_IDLE) {
+      nd_touch_cancel(&g_touch_state);
+    }
+    g_touch_buttons = 0u;
+    g_touch_src = src;
+  }
+  physical = (UINT8)(buttons & (ND_BUTTON_RIGHT | ND_BUTTON_MIDDLE));
+
+  if (nd_touch_uses_gestures(kind) == 0) {
+    INT32 mx = 0;
+    INT32 my = 0;
+    INT32 tx;
+    INT32 ty;
+    UINT8 mask = physical;
+
+    nd_input_mouse(&mx, &my, 0);
+    tx = mx;
+    ty = my;
+    if (n > 0) {
+      tx = contacts[0].x;
+      ty = contacts[0].y;
+      mask |= ND_BUTTON_LEFT;
+    }
+    if (tx != mx || ty != my || mask != g_touch_buttons) {
+      nd_input_feed_mouse_src(src, tx - mx, ty - my, mask, 1);
+      g_touch_buttons = mask;
+    }
+    return;
+  }
+
+  nd_touch_screen_size(&w, &h);
+  nd_touch_frame(&g_touch_state, nd_touch_now_ms(), contacts, n, w, h);
+}
+
 /* A frame is one nd_input_poll() call: all in-tree sources feed from there. */
 static void nd_arb_frame_begin(void) {
   UINT32 i;
@@ -3014,6 +3162,11 @@ void nd_input_poll(void) {
   UINT32 bad_before = g_diag_pkt_bad;
 
   nd_arb_frame_begin();
+  /* A finger held still may not produce another HID report. Advance the
+   * gesture clock here so long-press fires on time. */
+  if (g_touch_ready != 0u) {
+    nd_touch_tick(&g_touch_state, nd_touch_now_ms());
+  }
   /* Drain the controller here as well as in the IRQ handler. On a laptop
    * whose touchpad sits behind the embedded controller, bytes can arrive
    * without IRQ12 ever being raised (the line is shared with the EC and

@@ -69,6 +69,8 @@ pub const REQ_MONITOR: u16 = 0x0325;
 pub const RSP_MONITOR: u16 = 0x0326;
 pub const REQ_NOTIFY: u16 = 0x032D;
 pub const RSP_NOTIFY: u16 = 0x032E;
+pub const REQ_TOUCH: u16 = 0x0337;
+pub const RSP_TOUCH: u16 = 0x0338;
 
 pub const MONITOR_CPUS: usize = 4;
 
@@ -1473,4 +1475,120 @@ pub fn notify_status(port: u64) -> Option<NotifyRsp> {
     let req = notify_empty_req(NOTIFY_OP_STATUS);
 
     notify_req(port, &req)
+}
+
+/* ---- touch screen / touch pad settings -------------------------------- */
+
+pub const TOUCH_OP_QUERY: u32 = 0;
+pub const TOUCH_OP_SET: u32 = 1;
+pub const TOUCH_OP_RESET: u32 = 2;
+
+pub const TOUCH_MODE_AUTO: u32 = 0;
+pub const TOUCH_MODE_FULL: u32 = 1;
+pub const TOUCH_MODE_POINTER: u32 = 2;
+
+pub const TOUCH_F_ENABLED: u32 = 0x01;
+pub const TOUCH_F_SCROLL: u32 = 0x02;
+pub const TOUCH_F_PINCH: u32 = 0x04;
+pub const TOUCH_F_EDGE: u32 = 0x08;
+pub const TOUCH_F_MODE_SHIFT: u32 = 4;
+pub const TOUCH_F_INVERT_X: u32 = 0x01;
+pub const TOUCH_F_INVERT_Y: u32 = 0x02;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Touch {
+    pub version: u32,
+    pub status: u32,
+    pub flags: u32,
+    pub orientation: u32,
+    pub invert: u32,
+    pub long_press_ms: u32,
+    pub tap_slop: u32,
+    pub swipe_threshold: u32,
+    pub edge_width: u32,
+    pub scroll_step: u32,
+    pub pinch_step: u32,
+    pub screens: u32,
+    pub pads: u32,
+    pub frames: u32,
+    pub active_contacts: u32,
+    pub max_contacts: u32,
+    pub taps: u32,
+    pub long_presses: u32,
+    pub drags: u32,
+    pub swipes: u32,
+    pub scroll_notches: u32,
+    pub pinch_notches: u32,
+    pub edge_backs: u32,
+    pub edge_forwards: u32,
+    pub two_finger_taps: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<Touch>() == 100);
+
+#[repr(C)]
+struct TouchReq {
+    op: u32,
+    flags: u32,
+    orientation: u32,
+    invert: u32,
+    long_press_ms: u32,
+    tap_slop: u32,
+    swipe_threshold: u32,
+    edge_width: u32,
+    scroll_step: u32,
+    pinch_step: u32,
+}
+
+fn touch_req(port: u64, req: &TouchReq) -> Option<Touch> {
+    query(port, REQ_TOUCH, ipc::bytes_of(req), RSP_TOUCH)?.read()
+}
+
+pub fn touch_status(port: u64) -> Option<Touch> {
+    touch_req(port, &TouchReq {
+        op: TOUCH_OP_QUERY,
+        flags: 0,
+        orientation: 0,
+        invert: 0,
+        long_press_ms: 0,
+        tap_slop: 0,
+        swipe_threshold: 0,
+        edge_width: 0,
+        scroll_step: 0,
+        pinch_step: 0,
+    })
+}
+
+/// Push the current settings back. Callers mutate a copy of `Touch` and pass
+/// it here; the kernel clamps values into the supported ranges and persists
+/// them to touch.cfg before replying with the post-change snapshot.
+pub fn touch_set(port: u64, t: &Touch) -> Option<Touch> {
+    touch_req(port, &TouchReq {
+        op: TOUCH_OP_SET,
+        flags: t.flags,
+        orientation: t.orientation,
+        invert: t.invert,
+        long_press_ms: t.long_press_ms,
+        tap_slop: t.tap_slop,
+        swipe_threshold: t.swipe_threshold,
+        edge_width: t.edge_width,
+        scroll_step: t.scroll_step,
+        pinch_step: t.pinch_step,
+    })
+}
+
+pub fn touch_reset(port: u64) -> Option<Touch> {
+    touch_req(port, &TouchReq {
+        op: TOUCH_OP_RESET,
+        flags: 0,
+        orientation: 0,
+        invert: 0,
+        long_press_ms: 0,
+        tap_slop: 0,
+        swipe_threshold: 0,
+        edge_width: 0,
+        scroll_step: 0,
+        pinch_step: 0,
+    })
 }

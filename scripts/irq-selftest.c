@@ -301,6 +301,7 @@ void bsod_key_hook(UINT8 scancode, int down) {
   (void)down;
 }
 #include "../kernel/irq.c"
+#include "../graphics/nd_touch.c"
 #include "../graphics/nd_input.c"
 #include "../kernel/serial.c"
 #include "../drivers/net/net_e1000.c"

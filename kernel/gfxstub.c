@@ -209,6 +209,13 @@ void nd_input_feed_mouse_src(UINT8 src, INT32 dx, INT32 dy, UINT8 buttons,
   (void)src; (void)dx; (void)dy; (void)buttons; (void)absolute;
 }
 void nd_input_feed_wheel(UINT8 src, INT32 notches) { (void)src; (void)notches; }
+void nd_input_feed_wheel_mods(UINT8 src, INT32 notches, UINT8 mods) {
+  (void)src; (void)notches; (void)mods;
+}
+void nd_input_feed_touch(UINT8 src, const nd_touch_contact_t *contacts, int n,
+                         UINT8 buttons, UINT8 kind) {
+  (void)src; (void)contacts; (void)n; (void)buttons; (void)kind;
+}
 
 void nd_lang_init(UINT32 lang) { (void)lang; }
 void nd_icon_init(struct novusfs_fs *fs) { (void)fs; }
