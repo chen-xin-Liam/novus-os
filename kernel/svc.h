@@ -35,7 +35,7 @@
  * indices into that row, so 1..SVC_OP_MAX is a closed range: a number that
  * is not an operation has an explicit reserved row rather than being a hole
  * the dispatcher might mistake for a valid one. */
-#define SVC_OP_MAX 84u
+#define SVC_OP_MAX 88u
 
 /* Argument ceilings shared by the FS handlers and the service validator.
  * They used to be private #defines in trap.c; keeping them here makes the
@@ -122,7 +122,18 @@
 #define SYS_HWCAP            82u
 #define SYS_NCGL             83u /* NCOpenGL CPU renderer call gateway */
 #define SYS_NVGPU            84u /* NVGPU / RTX 5070 compatibility gateway */
+#define SYS_SANDBOX          85u /* add restrictive sandbox policy bits */
+#define SYS_NETPROTO         86u /* generic TCP/UDP application protocol I/O */
+#define SYS_FTPD             87u /* built-in FTP server control/status */
+#define SYS_SMBD             88u /* built-in SMB2 server control/status */
 #define SYS_EXIT             60u
+
+/* Sandbox policy bits for SYS_SANDBOX. A task may only add bits, never clear
+ * them; fork/clone inherit them and execve keeps them. */
+#define SANDBOX_DENY_WRITE   0x01u
+#define SANDBOX_DENY_NET     0x02u
+#define SANDBOX_DENY_EXEC    0x04u
+#define SANDBOX_POLICY_MASK  0x07u
 
 /* Numbers 44..59 were reserved while the diagnostics moved to 61 and the
  * process, clock and filesystem gaps of acceptance sections 2.3, 2.4 and
@@ -170,6 +181,11 @@ void svc_init(void);
  * operation's arguments and the return value is what the operation
  * produced. Implemented next to the operation table it dispatches into. */
 INT64 svc_invoke(UINT32 op, UINT64 a, UINT64 b, UINT64 c, UINT64 d);
+
+/* Non-zero when a task carrying `flags` may not run operation `op`. Shared
+ * by the service handler and the trap dispatcher so the two paths enforce
+ * exactly the same sandbox policy. */
+int svc_sandbox_denies(UINT32 flags, UINT32 op);
 
 /* The capability an operation needs, or 0 when every program may run it. */
 UINT32 svc_cap_for_op(UINT32 op);
