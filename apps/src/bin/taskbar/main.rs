@@ -22,7 +22,7 @@ const CELL_W: i16 = 112;
 const CELL_H: i16 = 30;
 
 /* 与控制面板同一份清单。 */
-const APPS: [(&str, &str); 23] = [
+const APPS: [(&str, &str); 24] = [
     ("文件资源管理器", "fileman"),
     ("任务管理器", "taskman"),
     ("设置", "settings"),
@@ -46,6 +46,7 @@ const APPS: [(&str, &str); 23] = [
     ("磁盘清理", "cleandisk"),
     ("命令行终端", "cmd"),
     ("控制面板", "control"),
+    ("截图工具", "screenshot"),
 ];
 
 const ROWS: usize = (APPS.len() + COLS - 1) / COLS;

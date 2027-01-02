@@ -477,6 +477,69 @@ const QUERY_WAIT_TICKS: u32 = 30;
 /// puts its reply in the inbox for the next poll to pick up. Waiting here made
 /// every keystroke behind a refresh wait too, which is what the 30-tick bound
 /// above only shortened.
+/* ---- system clipboard ------------------------------------------------ */
+
+pub const REQ_CLIPBOARD: u16 = 0x032B;
+pub const RSP_CLIPBOARD: u16 = 0x032C;
+
+pub const CLIP_STATUS: u32 = 0;
+pub const CLIP_BEGIN: u32 = 1;
+pub const CLIP_COMMIT: u32 = 2;
+pub const CLIP_CLEAR: u32 = 3;
+
+pub const CLIP_KIND_EMPTY: u32 = 0;
+pub const CLIP_KIND_PNG: u32 = 1;
+pub const CLIP_MAX_BYTES: u32 = 16 * 1024 * 1024;
+
+#[repr(C)]
+struct ClipboardReq {
+    op: u32,
+    handle: u32,
+    size: u32,
+    kind: u32,
+    width: u32,
+    height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Clipboard {
+    pub kind: u32,
+    pub width: u32,
+    pub height: u32,
+    pub size: u32,
+    pub handle: u32,
+    pub version: u32,
+    /// 0 on success; non-zero on a rejected request.
+    pub status: u32,
+    pub pending_size: u32,
+}
+
+fn clipboard_call(port: u64, op: u32, handle: u32, size: u32, kind: u32,
+                  width: u32, height: u32) -> Option<Clipboard> {
+    let req = ClipboardReq { op, handle, size, kind, width, height };
+    query(port, REQ_CLIPBOARD, ipc::bytes_of(&req), RSP_CLIPBOARD)?.read()
+}
+
+pub fn clipboard_status(port: u64) -> Option<Clipboard> {
+    clipboard_call(port, CLIP_STATUS, 0, 0, 0, 0, 0)
+}
+
+/// Allocate the pending PNG object; map `handle` to write the encoded file.
+pub fn clipboard_begin_png(port: u64, size: u32, width: u32, height: u32)
+    -> Option<Clipboard> {
+    clipboard_call(port, CLIP_BEGIN, 0, size, CLIP_KIND_PNG, width, height)
+}
+
+pub fn clipboard_commit(port: u64, handle: u32, size: u32, width: u32, height: u32)
+    -> Option<Clipboard> {
+    clipboard_call(port, CLIP_COMMIT, handle, size, CLIP_KIND_PNG, width, height)
+}
+
+pub fn clipboard_clear(port: u64) -> Option<Clipboard> {
+    clipboard_call(port, CLIP_CLEAR, 0, 0, 0, 0, 0)
+}
+
 fn query_now(port: u64, ty: u16, payload: &[u8], want: u16) -> Option<ipc::Msg> {
     if ipc::send(port, ty, ipc::F_SYNC, payload) != 0 {
         return None;

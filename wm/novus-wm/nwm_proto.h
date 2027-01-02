@@ -79,10 +79,24 @@
 #define NWM_REQ_BLT_SUBMIT      0x0114u /* compat: window content -> flip */
 #define NWM_REQ_SET_EXCLUSIVE   0x0115u /* full-screen lease of a CRTC */
 #define NWM_REQ_THUMBNAIL       0x0116u /* request a window thumbnail handle */
+/* Screen / window / region capture into a caller-owned vidmem object, and
+ * window enumeration for a capture target chooser. The caller owns the
+ * destination object (SYS_VMEM_ALLOC), so pixels never cross IPC. */
+#define NWM_REQ_CAPTURE         0x0117u /* capture composited pixels */
+#define NWM_REQ_WINLIST         0x0118u /* one window descriptor per request */
 
 /* Replies: WM -> requester's inbox, flagged IPC_F_REPLY. */
 #define NWM_RSP_OK  0x0001u
 #define NWM_RSP_ERR 0x0002u
+#define NWM_RSP_CAPTURE  0x0003u /* nwm_capture_rsp_t */
+#define NWM_RSP_WINLIST  0x0004u /* nwm_winlist_rsp_t */
+
+/* Capture modes. SCREEN and REGION hide the caller's own windows so the
+ * capture tool is not in its own shot; WINDOW isolates one target window. */
+#define NWM_CAP_SCREEN 0u
+#define NWM_CAP_WINDOW 1u
+#define NWM_CAP_REGION 2u
+#define NWM_CAP_F_INCLUDE_CALLER 1u /* keep the caller's windows visible */
 
 /* Events: WM -> window owner. */
 #define NWM_EV_CREATED 0x0201u
@@ -255,6 +269,50 @@ typedef struct {
   UINT32 handle;      /* destination object */
   UINT32 w, h;        /* requested thumbnail size */
 } nwm_thumb_t;
+
+/* Capture request. `handle` is a vidmem object owned by the caller (or
+ * granted to it) large enough for w*h*4 bytes of 0xAARRGGBB pixels.
+ * SCREEN ignores x/y/w/h (full primary canvas); REGION uses x/y/w/h in
+ * screen coordinates clipped to the canvas; WINDOW uses `target` and
+ * returns that window's frame rectangle. The WM sends nwm_capture_rsp_t
+ * with the clipped origin and actual pixel dimensions written. */
+typedef struct {
+  UINT32 handle;
+  UINT32 mode;   /* NWM_CAP_* */
+  UINT32 target; /* window id for NWM_CAP_WINDOW */
+  UINT32 flags;  /* NWM_CAP_F_* */
+  INT32  x, y, w, h;
+} nwm_capture_t;
+
+typedef struct {
+  INT32  status; /* 0 ok, negative = NWM_E* */
+  UINT32 x, y;   /* top-left in screen coordinates */
+  UINT32 width, height; /* pixels written (row major, 0xAARRGGBB) */
+  UINT32 stride; /* pixels per row (= width) */
+  UINT32 pad;
+} nwm_capture_rsp_t;
+
+/* Window enumeration: index 0 is the top-most window. `total` is the
+ * number of open windows; an index past the end returns status NWM_EBADREQ.
+ */
+typedef struct {
+  UINT32 index;
+} nwm_winlist_req_t;
+
+typedef struct {
+  UINT32 win;
+  UINT32 owner;
+  INT32  x, y, w, h;
+  UINT32 state;  /* 0 normal, 1 minimized, 2 maximized */
+  char   title[NWM_TITLE_MAX];
+} nwm_wininfo_t;
+
+typedef struct {
+  UINT32 total;
+  INT32  status;
+  UINT32 pad;
+  nwm_wininfo_t info;
+} nwm_winlist_rsp_t;
 
 /* ---- reply and event payloads ----------------------------------------- */
 

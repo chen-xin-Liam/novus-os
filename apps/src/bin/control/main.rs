@@ -19,7 +19,7 @@ const GRID_X: i16 = 14;
 const GRID_Y: i16 = 64;
 
 /* (显示名, spawn 名)。 */
-const APPS: [(&str, &str); 23] = [
+const APPS: [(&str, &str); 24] = [
     ("文件资源管理器", "fileman"),
     ("任务管理器", "taskman"),
     ("设置", "settings"),
@@ -43,6 +43,7 @@ const APPS: [(&str, &str); 23] = [
     ("磁盘清理", "cleandisk"),
     ("命令行终端", "cmd"),
     ("示例应用", "hello"),
+    ("截图工具", "screenshot"),
 ];
 
 const ROWS: usize = (APPS.len() + COLS - 1) / COLS;

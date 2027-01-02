@@ -46,8 +46,46 @@
 #define SYSINFO_REQ_COMPONENT 0x0323u /* one component's version by index */
 #define SYSINFO_REQ_TUNE      0x0329u /* low-level scheduler tuning */
 #define SYSINFO_RSP_TUNE      0x032Au /* tuning snapshot (40 bytes) */
+#define SYSINFO_REQ_CLIPBOARD 0x032Bu /* system clipboard: image PNG transfer */
+#define SYSINFO_RSP_CLIPBOARD 0x032Cu
 #define SYSINFO_REQ_DOCK      0x0327u /* dock shell config, query or set */
 #define SYSINFO_REQ_MONITOR   0x0325u /* live CPU/memory/disk/network counters */
+
+/* System clipboard. A copied screenshot is a PNG file in a kernel-owned
+ * vidmem object so the pixels never travel through the 128-byte IPC
+ * payload. BEGIN allocates a pending object and grants it to the caller;
+ * the caller maps it, writes the PNG, then COMMIT publishes the pending
+ * object (dropping the previous clipboard object's kernel reference).
+ * STATUS returns metadata and a handle granted read-only in practice (the
+ * same grant API; the clipboard is user-readable). */
+#define SYSINFO_CLIP_STATUS 0u
+#define SYSINFO_CLIP_BEGIN  1u
+#define SYSINFO_CLIP_COMMIT 2u
+#define SYSINFO_CLIP_CLEAR  3u
+#define SYSINFO_CLIP_KIND_EMPTY 0u
+#define SYSINFO_CLIP_KIND_PNG   1u
+#define SYSINFO_CLIP_MAX_BYTES  (16u * 1024u * 1024u)
+
+typedef struct {
+  UINT32 op;      /* SYSINFO_CLIP_* */
+  UINT32 handle;  /* COMMIT: pending handle returned by BEGIN */
+  UINT32 size;    /* BEGIN: capacity; COMMIT: bytes actually written */
+  UINT32 kind;    /* BEGIN: SYSINFO_CLIP_KIND_* */
+  UINT32 width;
+  UINT32 height;
+} sysinfo_clipboard_t;
+
+typedef struct {
+  UINT32 kind;
+  UINT32 width;
+  UINT32 height;
+  UINT32 size;
+  UINT32 handle;       /* published object granted to caller, 0 when empty;
+                          BEGIN: pending object granted to caller */
+  UINT32 version;      /* increments on every commit/clear */
+  UINT32 status;       /* 0 ok, negative error */
+  UINT32 pending_size; /* BEGIN: pending capacity, else 0 */
+} sysinfo_clipboard_rsp_t;
 
 typedef struct {
   UINT32 lang;    /* 0 zh, 1 en */
