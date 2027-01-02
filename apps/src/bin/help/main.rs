@@ -14,7 +14,7 @@ const CW: i16 = 460;
 const CH: i16 = 380;
 
 /* (启动名, 中文名, 英文名) */
-const APPS: [(&str, &str, &str); 43] = [
+const APPS: [(&str, &str, &str); 44] = [
     ("fileman", "文件管理器", "Files"),
     ("taskman", "任务管理器", "Task Manager"),
     ("settings", "设置", "Settings"),
@@ -50,6 +50,7 @@ const APPS: [(&str, &str, &str); 43] = [
     ("dxdiag", "系统诊断", "Diagnostics"),
     ("unitconv", "单位换算", "Unit Converter"),
     ("stopwatch", "秒表", "Stopwatch"),
+    ("screenshot", "截图工具", "Screenshot"),
     ("worldclock", "世界时钟", "World Clock"),
     ("colorpick", "调色板", "Color Picker"),
     ("game2048", "2048", "2048"),

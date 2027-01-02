@@ -248,6 +248,10 @@ static UINT32    g_key_flash;
 static int       g_key_flash_win;
 static UINT32    g_key_flash_key;
 
+/* Screenshot capture hides selected windows while it recomposes a clean
+ * frame into nd_canvas(); paint_window() skips any slot marked here. */
+static UINT8     g_capture_hide[NWM_MAX_WINDOWS];
+
 /* ---- small helpers ---------------------------------------------------- */
 
 static nd_surface_t *screen(void) { return nd_screen(); }
@@ -1096,6 +1100,9 @@ static void paint_window(nwm_window_t *w, nd_rect_t clip) {
 
   if (w->state == 1u) {
     return; /* minimized */
+  }
+  if (g_capture_hide[(UINT32)(w - g_wins)] != 0u) {
+    return; /* temporarily hidden for a screenshot */
   }
   nd_surface_set_clip(s, clip);
   nd_shadow_fluent(s, w->rect, 4);
@@ -2408,6 +2415,175 @@ static void req_thumbnail(const ipc_msg_t *m) {
 }
 #endif /* CONFIG_NOVUS_DWM */
 
+/* Screenshot capture. The compositor already knows how to paint the whole
+ * scene; hiding a few windows and recomposing a full frame gives a clean
+ * capture without any client-side screen peeking. The pixels land in the
+ * caller's vidmem object, so the IPC message stays a fixed 36 bytes. */
+static void capture_reply(const ipc_msg_t *m, nwm_capture_rsp_t *rsp) {
+  (void)ipc_send(m->hdr.sender, NWM_PID_SHELL, NWM_RSP_CAPTURE, IPC_F_REPLY,
+                 rsp, sizeof(*rsp));
+}
+
+static void req_capture(const ipc_msg_t *m) {
+  nwm_capture_t        q;
+  nwm_capture_rsp_t    rsp;
+
+  memset(&rsp, 0, sizeof(rsp));
+  rsp.status = NWM_EBADPAY;
+  if (m->hdr.len < sizeof(q)) {
+    capture_reply(m, &rsp);
+    return;
+  }
+  memcpy(&q, m->payload, sizeof(q));
+#if CONFIG_NOVUS_DWM
+  {
+    nd_surface_t   *canvas = target();
+    nd_rect_t       scr;
+    nd_rect_t       r;
+    const vidmem_obj_t *obj;
+    UINT32         *out;
+    UINT32          i;
+    UINT64          need;
+    int             target_idx = -1;
+
+    if (canvas == 0 || canvas->px == 0 || canvas->w <= 0 || canvas->h <= 0) {
+      rsp.status = NWM_EBADREQ;
+      capture_reply(m, &rsp);
+      return;
+    }
+    obj = vidmem_get(q.handle);
+    if (obj == 0 || !vidmem_can_access(q.handle, m->hdr.sender) ||
+        obj->size == 0u) {
+      rsp.status = NWM_EBADPAY;
+      capture_reply(m, &rsp);
+      return;
+    }
+    scr = nd_rect(0, 0, canvas->w, canvas->h);
+    if (q.mode == NWM_CAP_SCREEN) {
+      r = scr;
+    } else if (q.mode == NWM_CAP_REGION) {
+      r = nd_rect_intersect(nd_rect(q.x, q.y, q.w, q.h), scr);
+      if (nd_rect_empty(r)) {
+        rsp.status = NWM_EBADREQ;
+        capture_reply(m, &rsp);
+        return;
+      }
+    } else if (q.mode == NWM_CAP_WINDOW) {
+      nwm_window_t *tw = win_get(q.target);
+
+      /* Any open window can be captured (that is the point of window
+       * capture); the caller still owns the destination buffer. */
+      if (tw == 0 || tw->used == 0u || tw->state == 1u) {
+        rsp.status = NWM_EBADWIN;
+        capture_reply(m, &rsp);
+        return;
+      }
+      target_idx = (int)(tw - g_wins);
+      r = nd_rect_intersect(tw->rect, scr);
+      if (nd_rect_empty(r)) {
+        rsp.status = NWM_EBADREQ;
+        capture_reply(m, &rsp);
+        return;
+      }
+    } else {
+      rsp.status = NWM_EBADREQ;
+      capture_reply(m, &rsp);
+      return;
+    }
+    need = (UINT64)r.w * (UINT64)r.h * 4u;
+    if (need == 0u || need > obj->size) {
+      rsp.status = NWM_EFULL;
+      capture_reply(m, &rsp);
+      return;
+    }
+
+    /* Mark the windows that should not appear in this shot. */
+    memset(g_capture_hide, 0, sizeof(g_capture_hide));
+    for (i = 0u; i < NWM_MAX_WINDOWS; i++) {
+      nwm_window_t *w = &g_wins[i];
+
+      if (w->used == 0u) {
+        continue;
+      }
+      if (q.mode == NWM_CAP_WINDOW) {
+        if ((int)i != target_idx) {
+          g_capture_hide[i] = 1u;
+        }
+      } else if ((q.flags & NWM_CAP_F_INCLUDE_CALLER) == 0u &&
+                 w->owner == m->hdr.sender) {
+        g_capture_hide[i] = 1u;
+      }
+    }
+
+    compose(scr);
+    out = (UINT32 *)phys_to_virt(obj->phys);
+    {
+      INT32 x, y;
+
+      for (y = 0; y < r.h; y++) {
+        for (x = 0; x < r.w; x++) {
+          UINT32 c = nd_get_pixel(canvas, r.x + x, r.y + y);
+
+          out[(UINT32)y * (UINT32)r.w + (UINT32)x] =
+              0xFF000000u | (c & 0x00FFFFFFu);
+        }
+      }
+    }
+
+    /* Put the real desktop back on the canvas and on the glass. */
+    memset(g_capture_hide, 0, sizeof(g_capture_hide));
+    compose(scr);
+    nd_present(scr);
+
+    rsp.status = NWM_OK;
+    rsp.x = (UINT32)r.x;
+    rsp.y = (UINT32)r.y;
+    rsp.width = (UINT32)r.w;
+    rsp.height = (UINT32)r.h;
+    rsp.stride = (UINT32)r.w;
+  }
+#else
+  (void)q;
+  rsp.status = NWM_EBADREQ;
+#endif
+  capture_reply(m, &rsp);
+}
+
+/* One window descriptor for the screenshot target chooser. `index` walks
+ * the z-order from the top down; clients stop when total is reached. */
+static void req_winlist(const ipc_msg_t *m) {
+  nwm_winlist_req_t q;
+  nwm_winlist_rsp_t r;
+
+  memset(&r, 0, sizeof(r));
+  r.status = NWM_EBADPAY;
+  if (m->hdr.len < sizeof(q)) {
+    (void)ipc_send(m->hdr.sender, NWM_PID_SHELL, NWM_RSP_WINLIST, IPC_F_REPLY,
+                   &r, sizeof(r));
+    return;
+  }
+  memcpy(&q, m->payload, sizeof(q));
+  r.total = g_zcount;
+  if ((UINT32)q.index < g_zcount) {
+    UINT32 idx = g_z[g_zcount - 1u - (UINT32)q.index];
+    nwm_window_t *w = &g_wins[idx];
+
+    r.info.win = w->id;
+    r.info.owner = w->owner;
+    r.info.x = w->rect.x;
+    r.info.y = w->rect.y;
+    r.info.w = w->rect.w;
+    r.info.h = w->rect.h;
+    r.info.state = w->state;
+    memcpy(r.info.title, w->title, sizeof(r.info.title));
+    r.status = NWM_OK;
+  } else {
+    r.status = NWM_EBADREQ;
+  }
+  (void)ipc_send(m->hdr.sender, NWM_PID_SHELL, NWM_RSP_WINLIST, IPC_F_REPLY,
+                 &r, sizeof(r));
+}
+
 static void handle_request(const ipc_msg_t *m) {
   g_requests++;
 
@@ -2457,6 +2633,12 @@ static void handle_request(const ipc_msg_t *m) {
     break;
   case NWM_REQ_INVALIDATE:
     req_invalidate(m);
+    break;
+  case NWM_REQ_CAPTURE:
+    req_capture(m);
+    break;
+  case NWM_REQ_WINLIST:
+    req_winlist(m);
     break;
 #if CONFIG_NOVUS_DWM
   case NWM_REQ_SURFACE_CREATE:

@@ -505,6 +505,8 @@ OPTIONAL_SHELL = (
     "arm64-port-selftest.sh",
     # Built-in archive readers: ZIP, tar/tar.gz, 7z LZMA2, RAR4/RAR5.
     "archive-selftest.sh",
+    # 截图工具纯逻辑：stored-DEFLATE PNG 编码、选区/预览几何、长截图拼接、文件名。
+    "screenshot-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",

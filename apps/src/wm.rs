@@ -28,9 +28,18 @@ pub const REQ_FLIP_PRESENT: u16 = 0x0113;
 pub const REQ_BLT_SUBMIT: u16 = 0x0114;
 pub const REQ_SET_EXCLUSIVE: u16 = 0x0115;
 pub const REQ_THUMBNAIL: u16 = 0x0116;
+pub const REQ_CAPTURE: u16 = 0x0117;
+pub const REQ_WINLIST: u16 = 0x0118;
 
 pub const RSP_OK: u16 = 0x0001;
 pub const RSP_ERR: u16 = 0x0002;
+pub const RSP_CAPTURE: u16 = 0x0003;
+pub const RSP_WINLIST: u16 = 0x0004;
+
+pub const CAP_SCREEN: u32 = 0;
+pub const CAP_WINDOW: u32 = 1;
+pub const CAP_REGION: u32 = 2;
+pub const CAP_F_INCLUDE_CALLER: u32 = 1;
 
 pub const EV_MOUSE: u16 = 0x0202;
 pub const EV_KEY: u16 = 0x0203;
@@ -162,6 +171,70 @@ struct Thumbnail {
     handle: u32,
     w: u32,
     h: u32,
+}
+
+#[repr(C)]
+struct Capture {
+    handle: u32,
+    mode: u32,
+    target: u32,
+    flags: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+/// Result of a capture request; `status == 0` and `width/height` are the
+/// pixels actually written into the caller's vidmem object as row-major
+/// 0xAARRGGBB words. `x/y` locate the rectangle in screen coordinates.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CaptureRsp {
+    pub status: i32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub pad: u32,
+}
+
+#[repr(C)]
+struct WinListReq {
+    index: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WinInfo {
+    pub win: u32,
+    pub owner: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub state: u32,
+    pub title: [u8; TITLE_MAX],
+}
+
+impl WinInfo {
+    pub fn title_str(&self) -> &str {
+        let mut n = 0usize;
+        while n < self.title.len() && self.title[n] != 0 {
+            n += 1;
+        }
+        core::str::from_utf8(&self.title[..n]).unwrap_or("")
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WinListRsp {
+    pub total: u32,
+    pub status: i32,
+    pub pad: u32,
+    pub info: WinInfo,
 }
 
 #[repr(C)]
@@ -635,6 +708,46 @@ impl Win {
     pub fn thumbnail(&self, handle: u32, w: u32, h: u32) {
         let t = Thumbnail { win: self.id, handle, w, h };
         send(self.port, REQ_THUMBNAIL, 0, ipc::bytes_of(&t));
+    }
+
+    /// Capture composited screen/window/region pixels into `handle` (a
+    /// vidmem object owned by this process, large enough for the result).
+    /// Blocks until the WM replies; events that arrive meanwhile are kept
+    /// in the IPC stash for the normal event loop.
+    pub fn capture(&self, handle: u32, mode: u32, target: u32, flags: u32,
+                   x: i32, y: i32, w: i32, h: i32) -> Option<CaptureRsp> {
+        let c = Capture { handle, mode, target, flags, x, y, w, h };
+        if send(self.port, REQ_CAPTURE, ipc::F_SYNC, ipc::bytes_of(&c)) != 0 {
+            return None;
+        }
+        loop {
+            let m = ipc::recv(0, true)?;
+            if m.ty == RSP_CAPTURE {
+                return m.read::<CaptureRsp>();
+            }
+            if m.ty == RSP_ERR {
+                return None;
+            }
+            let _ = ipc::stash_push(m);
+        }
+    }
+
+    /// One window descriptor by z-order index (0 = top-most window).
+    pub fn window_list(&self, index: u32) -> Option<WinListRsp> {
+        let q = WinListReq { index };
+        if send(self.port, REQ_WINLIST, ipc::F_SYNC, ipc::bytes_of(&q)) != 0 {
+            return None;
+        }
+        loop {
+            let m = ipc::recv(0, true)?;
+            if m.ty == RSP_WINLIST {
+                return m.read::<WinListRsp>();
+            }
+            if m.ty == RSP_ERR {
+                return None;
+            }
+            let _ = ipc::stash_push(m);
+        }
     }
 
     /// Next event for any window of this process, tagged with its window

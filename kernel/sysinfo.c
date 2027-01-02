@@ -27,6 +27,7 @@
 #include "terms.h"
 #include "mountcfg.h"
 #include "install.h"
+#include "vidmem.h"
 
 #if CONFIG_NOVUS_IPC && CONFIG_NOVUS_WM
 
@@ -580,6 +581,116 @@ static void req_lang(const ipc_msg_t *m) {
   answer(m, SYSINFO_RSP_OK, &r, sizeof(r));
 }
 
+/* ---- system clipboard: PNG image transfer through a vidmem object ------- */
+
+static vidmem_handle_t g_clip_handle;      /* published */
+static UINT32 g_clip_w, g_clip_h, g_clip_size, g_clip_version;
+static vidmem_handle_t g_clip_pending;     /* allocated, not published yet */
+static UINT32 g_clip_pw, g_clip_ph, g_clip_psize;
+static UINT64 g_clip_pending_pid;
+
+static void clip_meta(sysinfo_clipboard_rsp_t *r) {
+  memset(r, 0, sizeof(*r));
+  r->kind = (g_clip_handle != 0u) ? SYSINFO_CLIP_KIND_PNG
+                                  : SYSINFO_CLIP_KIND_EMPTY;
+  r->width = g_clip_w;
+  r->height = g_clip_h;
+  r->size = g_clip_size;
+  r->version = g_clip_version;
+}
+
+static void clip_drop_pending(void) {
+  if (g_clip_pending != 0u) {
+    (void)vidmem_release(g_clip_pending, 0u);
+  }
+  g_clip_pending = 0u;
+  g_clip_pw = g_clip_ph = g_clip_psize = 0u;
+  g_clip_pending_pid = 0u;
+}
+
+static void req_clipboard(const ipc_msg_t *m) {
+  sysinfo_clipboard_t     q;
+  sysinfo_clipboard_rsp_t r;
+
+  clip_meta(&r);
+  if (m->hdr.len < sizeof(q)) {
+    r.status = (UINT32)-1;
+    answer(m, SYSINFO_RSP_CLIPBOARD, &r, sizeof(r));
+    return;
+  }
+  memcpy(&q, m->payload, sizeof(q));
+  r.status = 0u;
+
+  if (q.op == SYSINFO_CLIP_STATUS) {
+    if (g_clip_handle != 0u) {
+      (void)vidmem_grant(g_clip_handle, m->hdr.sender, 0u);
+      r.handle = g_clip_handle;
+    }
+  } else if (q.op == SYSINFO_CLIP_BEGIN) {
+    vidmem_handle_t h;
+
+    clip_drop_pending();
+    if (q.kind != SYSINFO_CLIP_KIND_PNG || q.size == 0u ||
+        q.size > SYSINFO_CLIP_MAX_BYTES || q.width == 0u || q.height == 0u) {
+      r.status = (UINT32)-1;
+      answer(m, SYSINFO_RSP_CLIPBOARD, &r, sizeof(r));
+      return;
+    }
+    h = vidmem_alloc(0u, q.size, 0u);
+    if (h == 0u || vidmem_grant(h, m->hdr.sender, 0u) != 0) {
+      if (h != 0u) {
+        (void)vidmem_release(h, 0u);
+      }
+      r.status = (UINT32)-1;
+      answer(m, SYSINFO_RSP_CLIPBOARD, &r, sizeof(r));
+      return;
+    }
+    g_clip_pending = h;
+    g_clip_pw = q.width;
+    g_clip_ph = q.height;
+    g_clip_psize = q.size;
+    g_clip_pending_pid = m->hdr.sender;
+    r.handle = h;
+    r.pending_size = q.size;
+    r.kind = q.kind;
+    r.width = q.width;
+    r.height = q.height;
+  } else if (q.op == SYSINFO_CLIP_COMMIT) {
+    if (g_clip_pending == 0u || q.handle != g_clip_pending ||
+        g_clip_pending_pid != m->hdr.sender || q.size == 0u ||
+        q.size > g_clip_psize) {
+      r.status = (UINT32)-1;
+      answer(m, SYSINFO_RSP_CLIPBOARD, &r, sizeof(r));
+      return;
+    }
+    if (g_clip_handle != 0u) {
+      (void)vidmem_release(g_clip_handle, 0u);
+    }
+    g_clip_handle = g_clip_pending;
+    g_clip_w = q.width != 0u ? q.width : g_clip_pw;
+    g_clip_h = q.height != 0u ? q.height : g_clip_ph;
+    g_clip_size = q.size;
+    g_clip_pending = 0u;
+    g_clip_pw = g_clip_ph = g_clip_psize = 0u;
+    g_clip_pending_pid = 0u;
+    g_clip_version++;
+    clip_meta(&r);
+    r.handle = g_clip_handle;
+  } else if (q.op == SYSINFO_CLIP_CLEAR) {
+    clip_drop_pending();
+    if (g_clip_handle != 0u) {
+      (void)vidmem_release(g_clip_handle, 0u);
+    }
+    g_clip_handle = 0u;
+    g_clip_w = g_clip_h = g_clip_size = 0u;
+    g_clip_version++;
+    clip_meta(&r);
+  } else {
+    r.status = (UINT32)-1;
+  }
+  answer(m, SYSINFO_RSP_CLIPBOARD, &r, sizeof(r));
+}
+
 /* Terms of Use: query acceptance or record it for the current version. */
 static void req_terms(const ipc_msg_t *m) {
   sysinfo_terms_t     q;
@@ -921,6 +1032,9 @@ static void handle(const ipc_msg_t *m) {
     break;
   case SYSINFO_REQ_LANG:
     req_lang(m);
+    break;
+  case SYSINFO_REQ_CLIPBOARD:
+    req_clipboard(m);
     break;
   case SYSINFO_REQ_TERMS:
     req_terms(m);

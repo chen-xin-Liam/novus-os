@@ -142,6 +142,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_stopwatch
     {"stopwatch", k_app_stopwatch, &k_app_stopwatch_len, &k_app_stopwatch_bss},
 #endif
+#ifdef NOVUS_APP_screenshot
+    {"screenshot", k_app_screenshot, &k_app_screenshot_len, &k_app_screenshot_bss},
+#endif
 #ifdef NOVUS_APP_worldclock
     {"worldclock", k_app_worldclock, &k_app_worldclock_len, &k_app_worldclock_bss},
 #endif
