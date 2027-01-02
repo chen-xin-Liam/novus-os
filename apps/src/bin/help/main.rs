@@ -14,7 +14,7 @@ const CW: i16 = 460;
 const CH: i16 = 380;
 
 /* (启动名, 中文名, 英文名) */
-const APPS: [(&str, &str, &str); 44] = [
+const APPS: [(&str, &str, &str); 52] = [
     ("fileman", "文件管理器", "Files"),
     ("taskman", "任务管理器", "Task Manager"),
     ("settings", "设置", "Settings"),
@@ -28,6 +28,10 @@ const APPS: [(&str, &str, &str); 44] = [
     ("hello", "示例程序", "Hello"),
     ("imgview", "图片查看器", "Image Viewer"),
     ("pdfview", "PDF 查看器", "PDF Viewer"),
+    ("sudoku", "数独", "Sudoku"),
+    ("memory", "记忆翻牌", "Memory"),
+    ("graph", "函数绘图", "Graph"),
+    ("password", "密码生成器", "Passwords"),
     ("oobe", "首次开机向导", "OOBE"),
     ("browser", "浏览器", "Browser"),
     ("calc", "计算器", "Calculator"),
@@ -59,6 +63,10 @@ const APPS: [(&str, &str, &str); 44] = [
     ("base64tool", "Base64 工具", "Base64 Tool"),
     ("timer", "倒计时", "Timer"),
     ("display", "显示设置", "Display"),
+    ("sudoku", "数独", "Sudoku"),
+    ("memory", "记忆翻牌", "Memory"),
+    ("graph", "函数绘图", "Graph"),
+    ("password", "密码生成器", "Passwords"),
 ];
 
 /* 子序列匹配：过滤词的字符按序出现在名字里即命中（大小写不敏感）。 */
