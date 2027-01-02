@@ -1990,21 +1990,133 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
             }
         }
         Page::Hotkeys => {
-            /* Keyboard: body outline, two keys and a space bar. */
-            let k = g / 6;
+            for i in 0..sinfo::HOTKEY_ACTIONS {
+                let row_y = hotkey_row_y(i);
+                let by = row_y + ui::px(2);
+                let in_row_y = (y as i16) >= by && (y as i16) < by + ui::px(24);
+                let (key, mods, enabled) = match s.hk {
+                    Some(h) if i < h.count as usize => {
+                        (h.key[i], h.mods[i], h.enabled[i] != 0)
+                    }
+                    _ => (0, 0, false),
+                };
 
-            w.round_frame(x, y, g, at(7) - y, 1, c);
-            w.fill(x + g / 5, y + g / 4, k, k, c);
-            w.fill(x + g / 2, y + g / 4, k, k, c);
-            w.fill(x + g / 5, at(5), g * 2 / 5, k, c);
+                if in_row_y {
+                    let edit_x = hotkey_edit_x();
+                    let toggle_x = hotkey_toggle_x();
+                    let reset_x = hotkey_reset_x();
+
+                    if (x as i16) >= edit_x && (x as i16) < edit_x + ui::px(48) {
+                        if let Some(r) = sinfo::hotkey_capture(sys_port, true) {
+                            s.hk = Some(r);
+                            s.hk_capture = Some(i as u8);
+                            s.note = "请按下新的快捷键组合，Esc 取消";
+                        } else {
+                            s.note = "无法进入快捷键录制";
+                        }
+                        return;
+                    }
+                    if (x as i16) >= toggle_x && (x as i16) < toggle_x + ui::px(48) {
+                        if key != 0 {
+                            if let Some(r) = sinfo::hotkey_set(
+                                sys_port, i as u32, key, mods as u8, !enabled,
+                            ) {
+                                s.hk = Some(r);
+                                s.note = match r.status {
+                                    sinfo::HOTKEY_OK if enabled => "已禁用该快捷键",
+                                    sinfo::HOTKEY_OK => "已启用该快捷键",
+                                    sinfo::HOTKEY_ECONFLICT => {
+                                        hotkey_conflict_note(r.conflict)
+                                    }
+                                    _ => "快捷键更新失败",
+                                };
+                            }
+                        }
+                        return;
+                    }
+                    if (x as i16) >= reset_x && (x as i16) < reset_x + ui::px(48) {
+                        if let Some(r) = sinfo::hotkey_reset(sys_port, i as u32) {
+                            s.hk = Some(r);
+                            s.note = match r.status {
+                                sinfo::HOTKEY_OK => "已恢复该动作的默认快捷键",
+                                sinfo::HOTKEY_ECONFLICT => {
+                                    hotkey_conflict_note(r.conflict)
+                                }
+                                _ => "重置快捷键失败",
+                            };
+                        }
+                        return;
+                    }
+                }
+            }
         }
         Page::Notify => {
-            /* Bell: dome, flared base and clapper. */
-            let r = g * 3 / 10;
-
-            w.shape(wm::OP_CIRCLE, cx, cy - 1, r, 1, c);
-            w.fill(cx - r - 1, at(7), g * 8 / 10 + 2, 1, c);
-            w.fill(cx - 1, at(8), 2, 2, c);
+            if in_rect(x, y, notify_test_rect()) {
+                let time_hm = match sys::localtime() {
+                    Some(t) => (t.hour as u16) * 60 + t.minute as u16,
+                    None => 0xFFFF,
+                };
+                s.note = match sinfo::notify_post(
+                    sys_port,
+                    sinfo::NOTIFY_APP_SETTINGS,
+                    "测试通知",
+                    "这是一条来自设置应用的测试通知",
+                    time_hm,
+                ) {
+                    Some(r) => match r.status {
+                        0 => ui::l("测试通知已发送（将弹出）", "Test notification sent (will pop up)"),
+                        1 => ui::l("设置应用为静默权限：仅记录历史", "Settings is silent: history only"),
+                        2 => ui::l("设置应用通知已被拒绝：未发送", "Settings notifications are denied"),
+                        _ => ui::l("通知参数无效", "Invalid notification"),
+                    },
+                    None => ui::l("发送通知失败", "Failed to send notification"),
+                };
+                load_notify(sys_port, s);
+                return;
+            }
+            if in_rect(x, y, notify_readall_rect()) {
+                if sinfo::notify_mark_all_read(sys_port).is_some() {
+                    s.note = ui::l("已将全部通知标为已读", "All notifications marked read");
+                }
+                load_notify(sys_port, s);
+                return;
+            }
+            if in_rect(x, y, notify_clear_rect()) {
+                if sinfo::notify_clear_history(sys_port).is_some() {
+                    s.note = ui::l("已清空通知历史", "Notification history cleared");
+                }
+                load_notify(sys_port, s);
+                return;
+            }
+            if in_rect(x, y, notify_reset_rect()) {
+                if sinfo::notify_reset_perms(sys_port).is_some() {
+                    s.note = ui::l("已恢复默认通知权限（全部允许）", "Notification permissions reset to allow");
+                }
+                load_notify(sys_port, s);
+                return;
+            }
+            for i in 0..s.n_notify.min(sinfo::NOTIFY_APP_MAX) {
+                for m in 0..3usize {
+                    if in_rect(x, y, notify_mode_rect(i, m)) {
+                        let p = s.notify_perm[i];
+                        if let Some(r) = sinfo::notify_set_perm(sys_port, p.app, m as u8) {
+                            s.note = if r.status == 0 {
+                                match m {
+                                    0 => ui::l("已允许该应用弹出通知", "Popup notifications allowed"),
+                                    1 => ui::l("已设为静默：仅记录历史", "Silent: history only"),
+                                    _ => ui::l("已拒绝该应用通知", "Notifications denied"),
+                                }
+                            } else {
+                                ui::l("通知权限未改变", "Permission unchanged")
+                            };
+                        } else {
+                            s.note = ui::l("无法修改通知权限", "Could not change permission");
+                        }
+                        load_notify(sys_port, s);
+                        return;
+                    }
+                }
+            }
         }
         Page::Update => {
             let bx = ui::content_x() + ui::content_w() - ui::px(132);
