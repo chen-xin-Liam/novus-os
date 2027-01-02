@@ -1191,6 +1191,76 @@ static void req_monitor(const ipc_msg_t *m) {
   answer(m, SYSINFO_RSP_MONITOR, &r, sizeof(r));
 }
 
+static void req_disk_smart(const ipc_msg_t *m) {
+  sysinfo_smart_req_t q;
+  sysinfo_smart_rsp_t r;
+  blk_smart_t s;
+  blkdev_t *dev;
+  blkdev_t *target;
+  UINT32 total;
+  int rc;
+
+  memset(&q, 0, sizeof(q));
+  memset(&r, 0, sizeof(r));
+  memset(&s, 0, sizeof(s));
+  if (m->hdr.len >= sizeof(q)) {
+    memcpy(&q, m->payload, sizeof(q));
+  }
+  total = (UINT32)blkdev_count();
+  r.index = q.index;
+  r.total = total;
+  if (q.index >= total) {
+    r.status = SYSINFO_SMART_STATUS_INVALID;
+    answer(m, SYSINFO_RSP_DISK_SMART, &r, sizeof(r));
+    return;
+  }
+  dev = blkdev_get_at(q.index);
+  if (dev == NULL) {
+    r.status = SYSINFO_SMART_STATUS_INVALID;
+    answer(m, SYSINFO_RSP_DISK_SMART, &r, sizeof(r));
+    return;
+  }
+  copy_str(r.name, sizeof(r.name), dev->name);
+  target = dev;
+  {
+    blkdev_t *parent = blkdev_partition_parent(dev);
+    if (parent != NULL) {
+      target = parent;
+    }
+  }
+  rc = blkdev_smart(target, &s);
+  if (rc == BLK_SMART_RC_UNSUPPORTED) {
+    r.status = SYSINFO_SMART_STATUS_UNSUPPORTED;
+    /* Keep the identity of a real disk whose SMART interface is disabled
+     * (smart_capable cleared during IDENTIFY) so the UI can still list it
+     * as unsupported instead of hiding it. */
+    r.kind = s.kind;
+    copy_str(r.model, sizeof(r.model), s.model);
+    copy_str(r.serial, sizeof(r.serial), s.serial);
+  } else if (rc != BLK_SMART_RC_OK) {
+    r.status = SYSINFO_SMART_STATUS_ERROR;
+  } else {
+    r.status = SYSINFO_SMART_STATUS_OK;
+    r.kind = s.kind;
+    r.health = s.health;
+    r.temperature_c = s.temperature_c;
+    r.flags = s.flags;
+    r.power_on_hours = s.power_on_hours;
+    r.power_cycles = s.power_cycles;
+    r.reallocated_sectors = s.reallocated_sectors;
+    r.pending_sectors = s.pending_sectors;
+    r.uncorrectable_sectors = s.uncorrectable_sectors;
+    r.crc_errors = s.crc_errors;
+    r.wear_percent = s.wear_percent;
+    r.media_errors = s.media_errors;
+    r.critical_warning = s.critical_warning;
+    r.warning_flags = s.warning_flags;
+    copy_str(r.model, sizeof(r.model), s.model);
+    copy_str(r.serial, sizeof(r.serial), s.serial);
+  }
+  answer(m, SYSINFO_RSP_DISK_SMART, &r, sizeof(r));
+}
+
 static void handle(const ipc_msg_t *m) {
   switch (m->hdr.type) {
   case SYSINFO_REQ_TASKS:
@@ -1279,6 +1349,9 @@ static void handle(const ipc_msg_t *m) {
     break;
   case SYSINFO_REQ_MONITOR:
     req_monitor(m);
+    break;
+  case SYSINFO_REQ_DISK_SMART:
+    req_disk_smart(m);
     break;
   default:
     rsp_err(m);

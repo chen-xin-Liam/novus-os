@@ -8,5 +8,6 @@ mkdir -p build/tests
     -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections \
     -Wall -Wextra -DCONFIG_BIOS_BOOT=0 \
     scripts/ahci-cfis-selftest.c scripts/host_stubs.c \
+    drivers/storage/smart.c \
     -Wl,--gc-sections -o build/tests/ahci-cfis-selftest
 build/tests/ahci-cfis-selftest

@@ -18,6 +18,7 @@
 
 #include "uefi.h"
 #include "tune.h"
+#include "novus/block.h"
 
 #define SYSINFO_PORT_NAME "sys"
 
@@ -42,6 +43,8 @@
 #define SYSINFO_RSP_DISPLAY_CFG   0x0330u
 #define SYSINFO_REQ_DISPLAY_MODES 0x0331u /* paged mode list of one output */
 #define SYSINFO_RSP_DISPLAY_MODES 0x0332u
+#define SYSINFO_REQ_DISK_SMART 0x0335u /* one block device's SMART snapshot */
+#define SYSINFO_RSP_DISK_SMART 0x0336u
 #define SYSINFO_REQ_NCSI      0x031Au /* start an NCSI connectivity probe */
 #define SYSINFO_REQ_DEVLIST   0x031Bu /* the device manager's device tree */
 #define SYSINFO_REQ_DEVFIELD  0x031Du /* one page of a device's properties */
@@ -582,6 +585,74 @@ _Static_assert(sizeof(sysinfo_notify_rec_t) == SYSINFO_NOTIFY_REC_BYTES,
                "notify record layout");
 _Static_assert(sizeof(sysinfo_notify_perm_t) == 56u, "notify perm layout");
 _Static_assert(sizeof(sysinfo_notify_rsp_t) == 128u, "notify reply layout");
+
+/* ---- disk SMART / health monitor (0x0335/0x0336) --------------------- */
+
+#define SYSINFO_SMART_STATUS_OK          0u
+#define SYSINFO_SMART_STATUS_UNSUPPORTED 1u
+#define SYSINFO_SMART_STATUS_ERROR       2u
+#define SYSINFO_SMART_STATUS_INVALID     3u
+
+#define SYSINFO_SMART_KIND_UNKNOWN 0u
+#define SYSINFO_SMART_KIND_ATA     1u
+#define SYSINFO_SMART_KIND_NVME    2u
+
+#define SYSINFO_SMART_HEALTH_UNKNOWN 0u
+#define SYSINFO_SMART_HEALTH_GOOD    1u
+#define SYSINFO_SMART_HEALTH_WARNING 2u
+#define SYSINFO_SMART_HEALTH_FAILING 3u
+
+/* Mirrors BLK_SMART_INFO_* / BLK_SMART_WARN_* in novus/block.h. */
+#define SYSINFO_SMART_INFO_TEMP_VALID        0x0001u
+#define SYSINFO_SMART_INFO_POWER_ON_VALID    0x0002u
+#define SYSINFO_SMART_INFO_POWER_CYCLES_VALID 0x0004u
+#define SYSINFO_SMART_INFO_WEAR_VALID        0x0008u
+#define SYSINFO_SMART_INFO_ATTRS_VALID       0x0010u
+
+#define SYSINFO_SMART_WARN_REALLOCATED   0x0001u
+#define SYSINFO_SMART_WARN_PENDING       0x0002u
+#define SYSINFO_SMART_WARN_UNCORRECTABLE 0x0004u
+#define SYSINFO_SMART_WARN_CRC           0x0008u
+#define SYSINFO_SMART_WARN_TEMPERATURE   0x0010u
+#define SYSINFO_SMART_WARN_THRESHOLD     0x0020u
+#define SYSINFO_SMART_WARN_WEAR          0x0040u
+#define SYSINFO_SMART_WARN_MEDIA         0x0080u
+#define SYSINFO_SMART_WARN_CRITICAL      0x0100u
+
+typedef struct {
+  UINT32 index; /* blkdev table index */
+  UINT32 flags; /* reserved, must be 0 */
+} sysinfo_smart_req_t; /* 8 bytes */
+
+typedef struct {
+  UINT32 status; /* SYSINFO_SMART_STATUS_* */
+  UINT32 kind;   /* SYSINFO_SMART_KIND_* */
+  UINT32 health; /* SYSINFO_SMART_HEALTH_* */
+  INT32  temperature_c;
+  UINT32 flags;  /* SYSINFO_SMART_INFO_* */
+  UINT32 power_on_hours;
+  UINT32 power_cycles;
+  UINT32 reallocated_sectors;
+  UINT32 pending_sectors;
+  UINT32 uncorrectable_sectors;
+  UINT32 crc_errors;
+  UINT32 wear_percent;
+  UINT32 media_errors;
+  UINT32 critical_warning;
+  UINT32 warning_flags; /* SYSINFO_SMART_WARN_* */
+  UINT32 index;
+  UINT32 total;
+  char   name[12];
+  char   model[24];
+  char   serial[16];
+} sysinfo_smart_rsp_t; /* 120 bytes */
+
+_Static_assert(sizeof(sysinfo_smart_req_t) == 8u, "smart request layout");
+_Static_assert(sizeof(sysinfo_smart_rsp_t) == 120u, "smart reply layout");
+_Static_assert(sizeof(sysinfo_smart_rsp_t) <= 128u,
+               "smart reply must fit one IPC payload");
+_Static_assert(SYSINFO_SMART_WARN_CRITICAL == BLK_SMART_WARN_CRITICAL,
+               "smart warning flag constants must match block.h");
 
 /* Create the port. Call once, after the scheduler owns a task table. */
 void sysinfo_init(void);

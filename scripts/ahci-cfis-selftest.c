@@ -240,6 +240,52 @@ int main(void) {
    * ATA disk either: the whole word is compared, not a masked subset. */
   CHECK(ahci_sig_kind(AHCI_SIG_ATA & ~1u) == AHCI_SIGK_ODD);
 
+  /* --- ATA SMART commands (0xB0) ------------------------------------- */
+
+  /* READ DATA: Features=D0, Sector Count=1, Sector Number=1, LBA Mid/High
+   * 4F/C2, Device/Head 0xA0. A wrong byte here reads a different subcommand
+   * or a different log; pin every field. */
+  fill(fis);
+  ahci_build_smart_fis(fis, AHCI_SMART_READ_DATA, 1u, 1u, 0x4Fu, 0xC2u);
+  CHECK(fis[0] == 0x27u);
+  CHECK(fis[1] == 0x80u);
+  CHECK(fis[2] == AHCI_CMD_SMART);
+  CHECK(fis[2] == 0xB0u);
+  CHECK(fis[3] == 0xD0u);
+  CHECK(fis[4] == 1u);
+  CHECK(fis[5] == 0x4Fu);
+  CHECK(fis[6] == 0xC2u);
+  CHECK(fis[7] == 0xA0u);
+  CHECK(fis[8] == 0x00u);
+  CHECK(fis[9] == 0x00u);
+  CHECK(fis[10] == 0x00u);
+  CHECK(fis[11] == 0x00u);
+  CHECK(fis[12] == 1u); /* one 512-byte sector */
+  CHECK(fis[13] == 0x00u);
+  CHECK(fis[14] == 0x00u);
+  CHECK(fis[15] == 0x00u);
+
+  /* READ THRESHOLDS uses the same sector geometry with Features=D1. */
+  fill(fis);
+  ahci_build_smart_fis(fis, AHCI_SMART_READ_THRESH, 1u, 1u, 0x4Fu, 0xC2u);
+  CHECK(fis[2] == 0xB0u);
+  CHECK(fis[3] == 0xD1u);
+  CHECK(fis[5] == 0x4Fu && fis[6] == 0xC2u);
+
+  /* RETURN STATUS is a non-data command: Features=DA, sector count and
+   * sector number zero, same cylinder pair. */
+  fill(fis);
+  ahci_build_smart_fis(fis, AHCI_SMART_RETURN_STATUS, 0u, 0u, 0x4Fu, 0xC2u);
+  CHECK(fis[2] == 0xB0u);
+  CHECK(fis[3] == 0xDAu);
+  CHECK(fis[4] == 0x00u);
+  CHECK(fis[12] == 0x00u);
+
+  /* D2H Register FIS sits at offset 0x40 in the received-FIS area, not at
+   * offset 0 (which belongs to DMA Setup). */
+  CHECK(AHCI_FIS_D2H_OFFSET == 0x40u);
+  CHECK(AHCI_FIS_LEN >= 7u);
+
   /* --- port recovery after a command wedged the link ------------------- */
 
   /* A failed command used to be permanent: ahci_issue() returned -1 and every

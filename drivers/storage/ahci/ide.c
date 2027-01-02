@@ -10,6 +10,7 @@
  */
 
 #include "kernel.h"
+#include "../smart.h"
 #include "novus/block.h"
 #include "pci.h"
 
@@ -28,6 +29,9 @@ typedef struct {
   UINT8   drv;       /* 0 = master, 1 = slave */
   int     lba48;
   UINT64  sectors;
+  int     smart_capable;
+  char    model[24];
+  char    serial[16];
   char    name[8];
   /* One drive at a time on a channel's command block. Reads and writes are
    * driven from whatever task issued them, and the idle sweep spins disks
@@ -381,6 +385,149 @@ static int ide_blk_power_state(void *ctx, UINT32 *state) {
   return rc;
 }
 
+/* ATA SMART READ DATA / READ THRESHOLDS: command 0xB0 with the subcommand
+ * in Features, one 512-byte sector requested, Sector Number=1 and the
+ * cylinder pair 0x4F/0xC2 in LBA Mid/High. Device/Head is 0xA0 plus the
+ * drive select bit. Returns 0 with 256 little-endian words in `buf`. */
+static int ide_smart_read_data(ide_drive_t *d, UINT8 feature, UINT16 *buf) {
+  int    t;
+  UINT16 i;
+  UINT8  st = 0;
+
+  for (t = 0; t < IDE_TIMEOUT; t++) {
+    st = ide_inb(d->cmd + 7);
+    if ((st & 0x80u) == 0u) {
+      break;
+    }
+  }
+  if ((st & 0x80u) != 0u) {
+    return -1;
+  }
+  ide_outb(d->ctl, 0x02);                          /* nIEN */
+  ide_outb(d->cmd + 6, (UINT8)(0xA0u | (d->drv << 4)));
+  ide_outb(d->cmd + 1, feature);
+  ide_outb(d->cmd + 2, 1u);                        /* one sector */
+  ide_outb(d->cmd + 3, 1u);
+  ide_outb(d->cmd + 4, 0x4Fu);
+  ide_outb(d->cmd + 5, 0xC2u);
+  ide_outb(d->cmd + 7, 0xB0u);                     /* SMART */
+  for (t = 0; t < IDE_TIMEOUT; t++) {
+    st = ide_inb(d->cmd + 7);
+    if ((st & 0x01u) != 0u) {
+      return -1;
+    }
+    if ((st & 0x80u) == 0u && (st & 0x08u) != 0u) {
+      break;                                       /* BSY clear, DRQ set */
+    }
+  }
+  if (t == IDE_TIMEOUT) {
+    return -1;
+  }
+  for (i = 0; i < 256u; i++) {
+    buf[i] = ide_inw(d->cmd + 0);
+  }
+  for (t = 0; t < IDE_TIMEOUT; t++) {
+    st = ide_inb(d->cmd + 7);
+    if ((st & 0x80u) == 0u) {
+      break;
+    }
+  }
+  if ((st & 0x80u) != 0u || (st & 0x01u) != 0u) {
+    return -1;
+  }
+  return 0;
+}
+
+/* ATA SMART RETURN STATUS (Features=0xDA): after completion, Cylinder
+ * Low/High (LBA Mid/High registers) hold 0x4F/0xC2 when no threshold was
+ * exceeded, or 0xF4/0x2C when the drive predicts imminent failure. The
+ * verdict is accepted even when the drive also sets ERR, since some
+ * firmware reports the threshold this way. */
+static int ide_smart_return_status(ide_drive_t *d, int *failing) {
+  int   t;
+  UINT8 st = 0;
+  UINT8 cl;
+  UINT8 ch;
+
+  for (t = 0; t < IDE_TIMEOUT; t++) {
+    st = ide_inb(d->cmd + 7);
+    if ((st & 0x80u) == 0u) {
+      break;
+    }
+  }
+  if ((st & 0x80u) != 0u) {
+    return -1;
+  }
+  ide_outb(d->ctl, 0x02);
+  ide_outb(d->cmd + 6, (UINT8)(0xA0u | (d->drv << 4)));
+  ide_outb(d->cmd + 1, 0xDAu);
+  ide_outb(d->cmd + 2, 0u);
+  ide_outb(d->cmd + 3, 0u);
+  ide_outb(d->cmd + 4, 0x4Fu);
+  ide_outb(d->cmd + 5, 0xC2u);
+  ide_outb(d->cmd + 7, 0xB0u);
+  for (t = 0; t < IDE_TIMEOUT; t++) {
+    st = ide_inb(d->cmd + 7);
+    if ((st & 0x80u) == 0u) {
+      break;
+    }
+  }
+  if ((st & 0x80u) != 0u) {
+    return -1;
+  }
+  cl = ide_inb(d->cmd + 4);
+  ch = ide_inb(d->cmd + 5);
+  if (cl == 0xF4u && ch == 0x2Cu) {
+    *failing = 1;
+  } else if (cl == 0x4Fu && ch == 0xC2u) {
+    *failing = 0;
+  } else {
+    return -1;
+  }
+  return 0;
+}
+
+static int ide_blk_smart(void *ctx, blk_smart_t *out) {
+  ide_drive_t *d = (ide_drive_t *)ctx;
+  UINT16 buf[256];
+  UINT8  thresholds[256];
+  int    have_thr;
+  int    failing = 0;
+  UINT32 i;
+
+  if (d == NULL || out == NULL) {
+    return BLK_SMART_RC_ERROR;
+  }
+  smart_reset(out);
+  out->kind = BLK_SMART_KIND_ATA;
+  for (i = 0; i + 1u < (UINT32)sizeof(out->model) && d->model[i] != '\0'; i++) {
+    out->model[i] = d->model[i];
+  }
+  for (i = 0; i + 1u < (UINT32)sizeof(out->serial) && d->serial[i] != '\0'; i++) {
+    out->serial[i] = d->serial[i];
+  }
+  if (!d->smart_capable) {
+    return BLK_SMART_RC_UNSUPPORTED;
+  }
+  if (ide_lock(d) != 0) {
+    return BLK_SMART_RC_ERROR;
+  }
+  have_thr = (ide_smart_read_data(d, 0xD1u, buf) == 0);
+  if (have_thr) {
+    smart_parse_ata_thresholds((const UINT8 *)buf, thresholds);
+  }
+  if (ide_smart_read_data(d, 0xD0u, buf) != 0) {
+    ide_unlock(d);
+    return BLK_SMART_RC_ERROR;
+  }
+  smart_parse_ata_data((const UINT8 *)buf, have_thr ? thresholds : NULL, out);
+  if (ide_smart_return_status(d, &failing) == 0) {
+    smart_apply_ata_return_status(failing, out);
+  }
+  ide_unlock(d);
+  return BLK_SMART_RC_OK;
+}
+
 /* ---- probe ------------------------------------------------------------ */
 
 int ide_init(void) {
@@ -429,6 +576,10 @@ int ide_init(void) {
         idv->ctl    = g_ch[ch].ctl;
         idv->drv    = (UINT8)drv;
         idv->lba48  = (id[83] & (1u << 10)) ? 1 : 0;
+        smart_parse_ata_identify(id, idv->model, (UINT32)sizeof(idv->model),
+                                 idv->serial, (UINT32)sizeof(idv->serial));
+        idv->smart_capable = ((id[82] & 1u) != 0u || (id[85] & 1u) != 0u ||
+                              (id[87] & 1u) != 0u) ? 1 : 0;
         if (idv->lba48) {
           idv->sectors = (UINT64)id[100] | ((UINT64)id[101] << 16) |
                          ((UINT64)id[102] << 32) | ((UINT64)id[103] << 48);
@@ -451,6 +602,7 @@ int ide_init(void) {
         idv->dev.flush        = ide_blk_flush;
         idv->dev.powerdown    = ide_blk_powerdown;
         idv->dev.power_state  = ide_blk_power_state;
+        idv->dev.smart        = ide_blk_smart;
         idv->dev.power_irq_safe = 1;
         if (blkdev_register(&idv->dev) < 0) {
           continue;

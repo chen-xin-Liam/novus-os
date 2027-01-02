@@ -116,6 +116,68 @@ typedef int (*blk_power_fn)(void *ctx);
  * backend cannot read it; blkdev_power_state() then answers UNKNOWN. */
 typedef int (*blk_power_state_fn)(void *ctx, UINT32 *state);
 
+/* SMART / health snapshot reported by a block backend. ATA drives fill it
+ * from SMART READ DATA (and optionally READ THRESHOLDS / RETURN STATUS),
+ * NVMe namespaces from the SMART/Health Information log page. Memory and
+ * firmware devices simply leave the smart hook NULL. */
+#define BLK_SMART_KIND_UNKNOWN 0u
+#define BLK_SMART_KIND_ATA     1u
+#define BLK_SMART_KIND_NVME    2u
+
+#define BLK_SMART_HEALTH_UNKNOWN 0u
+#define BLK_SMART_HEALTH_GOOD    1u
+#define BLK_SMART_HEALTH_WARNING 2u
+#define BLK_SMART_HEALTH_FAILING 3u
+
+/* blk_smart_t.flags */
+#define BLK_SMART_INFO_TEMP_VALID       0x0001u
+#define BLK_SMART_INFO_POWER_ON_VALID   0x0002u
+#define BLK_SMART_INFO_POWER_CYCLES_VALID 0x0004u
+#define BLK_SMART_INFO_WEAR_VALID       0x0008u
+#define BLK_SMART_INFO_ATTRS_VALID      0x0010u
+
+/* blk_smart_t.warning_flags: why the monitor raised an alert. The first
+ * four are the bad-sector family; temperature/wear/threshold are separate
+ * so a caller can show the exact reason instead of one generic warning. */
+#define BLK_SMART_WARN_REALLOCATED   0x0001u
+#define BLK_SMART_WARN_PENDING       0x0002u
+#define BLK_SMART_WARN_UNCORRECTABLE 0x0004u
+#define BLK_SMART_WARN_CRC           0x0008u
+#define BLK_SMART_WARN_TEMPERATURE   0x0010u
+#define BLK_SMART_WARN_THRESHOLD     0x0020u
+#define BLK_SMART_WARN_WEAR          0x0040u
+#define BLK_SMART_WARN_MEDIA         0x0080u
+#define BLK_SMART_WARN_CRITICAL      0x0100u
+
+/* blk_smart_fn return values. */
+#define BLK_SMART_RC_OK          0
+#define BLK_SMART_RC_UNSUPPORTED 1
+#define BLK_SMART_RC_ERROR       (-1)
+
+typedef struct {
+  UINT32 kind;   /* BLK_SMART_KIND_* */
+  UINT32 health; /* BLK_SMART_HEALTH_* */
+  INT32  temperature_c; /* valid only with BLK_SMART_INFO_TEMP_VALID */
+  UINT32 flags;  /* BLK_SMART_INFO_* */
+  UINT32 power_on_hours;
+  UINT32 power_cycles;
+  UINT32 reallocated_sectors;  /* ATA attribute 5 */
+  UINT32 pending_sectors;      /* ATA attribute 197 */
+  UINT32 uncorrectable_sectors;/* ATA 198/187, or NVMe media errors */
+  UINT32 crc_errors;           /* ATA attribute 199 */
+  UINT32 wear_percent;         /* ATA 100-normalized or NVMe percentage used */
+  UINT32 media_errors;         /* NVMe log page 0x02 media/integrity errors */
+  UINT32 critical_warning;     /* NVMe critical warning bitmask */
+  UINT32 warning_flags;        /* BLK_SMART_WARN_* */
+  char   model[24];
+  char   serial[16];
+} blk_smart_t;
+
+/* Read a fresh health snapshot. Returns BLK_SMART_RC_OK, UNSUPPORTED when
+ * the medium has no SMART interface, or ERROR on a failed command. Optional:
+ * NULL on the block device; blkdev_smart() answers UNSUPPORTED. */
+typedef int (*blk_smart_fn)(void *ctx, blk_smart_t *out);
+
 typedef struct blkdev {
   const char  *name;         /* short static name, e.g. "ramdisk" */
   UINT64       sector_count; /* total addressable 512-byte sectors */
@@ -134,6 +196,8 @@ typedef struct blkdev {
   blk_power_fn powerdown;
   /* NULL when the backend cannot read its power state. */
   blk_power_state_fn power_state;
+  /* NULL when the medium has no SMART interface (memory, firmware, CD). */
+  blk_smart_fn smart;
   /* Set by a backend whose spin-down may run from the timer interrupt:
    * one that only ever touches a register and polls, like AHCI and IDE.
    * USB mass storage keeps a multi-step Bulk-Only state machine and must
@@ -288,6 +352,23 @@ static inline int blkdev_power_state(blkdev_t *dev, UINT32 *state) {
     return -1;
   }
   return dev->power_state(dev->ctx, state);
+}
+
+/* Query the backend's SMART / health snapshot. A medium without a SMART
+ * interface reports UNSUPPORTED instead of an I/O error; a missing hook is
+ * the same case. Callers own `out` and should treat it as untouched on
+ * anything other than BLK_SMART_RC_OK (the backend resets it first). */
+static inline int blkdev_smart(blkdev_t *dev, blk_smart_t *out) {
+  if (out == NULL) {
+    return BLK_SMART_RC_ERROR;
+  }
+  if (dev == NULL || dev->smart == NULL) {
+    return BLK_SMART_RC_UNSUPPORTED;
+  }
+  if ((dev->flags & BLKDEV_FLAG_MEDIA_GONE) != 0) {
+    return BLK_SMART_RC_ERROR;
+  }
+  return dev->smart(dev->ctx, out);
 }
 
 /* --- automatic spin-down ------------------------------------------------ */
