@@ -256,6 +256,9 @@ pub mod sys {
     pub fn wait(_pid: u64) -> Result<i32, i64> {
         Err(-1)
     }
+    pub fn execve(_path: &str) -> i64 {
+        -1
+    }
     pub fn getpid() -> u64 {
         1
     }
