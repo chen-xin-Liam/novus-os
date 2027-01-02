@@ -260,7 +260,8 @@ OPTIONAL_SHELL = (
     # ext4_map_block() still reports the physical block so directory walks and
     # the rollback collector keep working.
     "ext4-unwritten-selftest.sh",
-    "check-stage3-installer-text.sh", "hid-boot-selftest.sh",
+    "check-stage3-installer-text.sh", "install-script-selftest.sh",
+    "hid-boot-selftest.sh",
     "hid-pushpop-selftest.sh", "usb-defer-selftest.sh",
     "vfs-mount-rename-selftest.sh",
     # A delete can be refused for seven different reasons that need seven
