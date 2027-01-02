@@ -26,6 +26,7 @@
 #include "irq.h"
 #include "serial.h"
 #include "con.h"
+#include "vga.h"
 #include "../fs/novusfs/novusfs.h"
 #include "../fs/vfs.h"
 #include "../fs/vfs_mount.h"
@@ -1173,6 +1174,9 @@ static void sys_session(trap_frame_t *f) {
     return;
   }
   rc = session_handle(&req, t->pid);
+  if (rc >= 0 && req.op == SESSION_OP_WHOAMI) {
+    (void)user_copy(t->cr3, f->rdi, &req, sizeof(req), 1);
+  }
   memset(&req, 0, sizeof(req));
   f->rax = (UINT64)(INT64)rc;
 }
@@ -1687,6 +1691,10 @@ static void sys_console(trap_frame_t *f) {
   UINT64 op = f->rdi;
   UINT64 len = f->rdx;
   UINT8  tmp[128];
+  /* Input source of the console shell: 0 = display (PS/2 keyboard),
+   * 1 = serial line. Output goes only to the device the user typed on,
+   * so the two consoles never interleave or echo into each other. */
+  static int console_input_dev = 0;
 
   if (cr3 == 0) {
     f->rax = (UINT64)-1;
@@ -1705,7 +1713,15 @@ static void sys_console(trap_frame_t *f) {
         f->rax = (UINT64)-1;
         return;
       }
-      con_out(tmp, (UINT32)chunk);
+      if (vga_text_active() != 0 && console_input_dev == 0) {
+        vga_con_out(tmp, (UINT32)chunk);
+      } else if (vga_text_active() == 0) {
+        con_out(tmp, (UINT32)chunk);
+      } else {
+        for (UINT64 k = 0u; k < chunk; k++) {
+          serial_putc((char)tmp[k]);
+        }
+      }
       done += chunk;
     }
     f->rax = len;
@@ -1726,8 +1742,25 @@ static void sys_console(trap_frame_t *f) {
       if (room > sizeof(tmp)) {
         room = sizeof(tmp);
       }
-      if (con_ready()) {
+      if (vga_text_active() != 0) {
+        n = vga_con_read(tmp, (UINT32)room);
+        if (n > 0u) {
+          console_input_dev = 0;
+        } else {
+          while (n < room) {
+            int r = serial_getc();
+            if (r < 0) {
+              break;
+            }
+            tmp[n++] = (UINT8)r;
+          }
+          if (n > 0u) {
+            console_input_dev = 1;
+          }
+        }
+      } else if (con_ready()) {
         n = con_in_read(tmp, (UINT32)room);
+        if (n > 0u) console_input_dev = 1;
       } else {
         int r;
         while (n < room) {
@@ -1749,6 +1782,12 @@ static void sys_console(trap_frame_t *f) {
       got += n;
     }
     f->rax = got;
+  } else if (op == 2u) { /* takeover: clear display, logs to serial only */
+    if (vga_text_active() != 0) {
+      vga_text_takeover();
+      console_input_dev = 0;
+    }
+    f->rax = 0;
   } else {
     f->rax = (UINT64)-1;
   }

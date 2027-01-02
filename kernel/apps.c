@@ -7,6 +7,7 @@
  */
 
 #include "apps.h"
+#include "boot_menu.h"
 #if CONFIG_NOVUS_APPS
 #include "apps_blobs.h"
 #endif
@@ -289,8 +290,12 @@ static int name_is(const char *a, const char *b) {
  * being installed has no account yet). Names, not table positions - the
  * setup app shifted every index once already. */
 static int app_is_bootstrap(const char *name) {
+  /* The text console shell is the login surface on a text-only system
+   * (server edition / no-desktop boot): it must start before anyone has
+   * logged in, because it is what asks for the account. */
   return name_is(name, "session") || name_is(name, "setup") ||
-         name_is(name, "oobe");
+         name_is(name, "oobe") ||
+         (g_console_session != 0 && name_is(name, "nsh"));
 }
 #endif
 

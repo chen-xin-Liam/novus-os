@@ -1267,18 +1267,25 @@ impl Shell {
         self.hash_count = 0;
     }
 
-    /// Build the prompt string `user@novus:<cwd>$ ` into `out`.
+    /// Build the prompt string `<user>@novus:<cwd>$ ` into `out`. The
+    /// user name comes from the USER variable when set (the text console
+    /// sets it from the session after login / "root" on a live medium) and
+    /// falls back to "user"; root keeps the traditional `#` terminator.
     pub fn prompt(&self, out: &mut [u8]) -> usize {
-        let prefix = b"user@novus:";
+        let user: &[u8] = match self.get_var(b"USER") {
+            Some(v) if !v.is_empty() => v,
+            _ => b"user",
+        };
         let mut n = 0;
-        for &b in prefix.iter().chain(self.cwd[..self.cwd_len].iter()) {
+        for &b in user.iter().chain(b"@novus:".iter())
+            .chain(self.cwd[..self.cwd_len].iter()) {
             if n < out.len() {
                 out[n] = b;
                 n += 1;
             }
         }
         if n + 2 <= out.len() {
-            out[n] = b'$';
+            out[n] = if user == b"root" { b'#' } else { b'$' };
             out[n + 1] = b' ';
             n += 2;
         }
