@@ -18,6 +18,7 @@
 #include "klog.h"
 #include "nvgui.h"
 #include "nd_theme.h"
+#include "nd_dock.h"
 #include "nd_wallpaper.h"
 #include "nd_input.h"
 #include "nd_ime.h"
@@ -624,6 +625,9 @@ static UINT32       g_start_tile_app[6];
 static UINT32       g_start_tile_n;
 static UINT32       g_theme_seen;
 static UINT32       g_lang_seen;
+static UINT32       g_dock_seen;
+static INT32        g_autohide_y;    /* current downward shift, 0 = shown */
+static int          g_reopen_quick;  /* keep quick card open across dock rebuild */
 static char         g_clock[8] = "00:00";
 static char         g_date[12] = "----/--/--";
 static char         g_search[48];
@@ -648,10 +652,13 @@ static const char *const g_app_names[7] = {"fileman", "taskman", "settings",
 #define ND_DOCK_GAP     10   /* gap between the pill and the bottom edge */
 #define ND_TRAY_W       220  /* net + volume + clock cluster, right aligned */
 #define ND_QUICK_W      340
-#define ND_QUICK_H      352
+#define ND_QUICK_H      548
 #define ND_QUICK_GAP    8    /* gap between the card and the pill */
-#define ND_QUICK_BTN_Y  310
-#define ND_QUICK_BTN_W  92
+#define ND_QUICK_DOCK_Y 306  /* "Dock 栏" section caption */
+#define ND_QUICK_ROW_Y  326  /* first dock option row; rows are 36 px apart */
+#define ND_QUICK_ROW_GAP 36
+#define ND_QUICK_BTN_Y  508
+#define ND_QUICK_BTN_W  100
 #define ND_QUICK_BTN_H  32
 #define ND_QUICK_POWER  32   /* the round power icon shares the button row */
 
@@ -681,24 +688,88 @@ typedef struct {
   INT32 clock_h;
 } nd_dock_geom_t;
 
+/* Scale one design-space length by the interface scale and then by the
+ * dock's own size preference. Every item in the pill (icon boxes, gaps,
+ * tray cluster, clock) goes through this single helper, so the painter and
+ * hit tester stay aligned for small/medium/large. */
+static INT32 dock_s(INT32 v, INT32 permille) {
+  INT32 p = ng_ui_px(v);
+
+  p = (p * permille + 500) / 1000;
+  if (v > 0 && p < 1) {
+    p = 1;
+  }
+  return p;
+}
+
 static void dock_geom(nd_dock_geom_t *g, INT32 screen_w, INT32 screen_h) {
-  g->w = ng_ui_px(ND_DOCK_W);
-  g->h = ng_ui_px(ND_DOCK_H);
-  g->gap = ng_ui_px(ND_DOCK_GAP);
-  g->x = (screen_w - g->w) / 2;
-  g->y = screen_h - g->h - g->gap;
-  g->icon = ng_ui_px(44);
-  g->glyph = ng_ui_px(24);
-  g->step = ng_ui_px(46);
-  g->app_x = ng_ui_px(116);
-  g->start_x = ng_ui_px(8);
-  g->search_x = ng_ui_px(56);
-  g->tray_x = g->w - ng_ui_px(ND_TRAY_W);
-  g->tray_icon_x = g->w - ng_ui_px(196);
-  g->tray_icon = ng_ui_px(36);
-  g->clock_x = g->w - ng_ui_px(112);
+  const nd_dock_cfg_t *cfg = nd_dock_cfg();
+  INT32 k = (INT32)nd_dock_scale();
+  INT32 x;
+
+  g->gap = dock_s(ND_DOCK_GAP, k);
+  g->h = dock_s(ND_DOCK_H, k);
+  g->icon = dock_s(44, k);
+  g->glyph = dock_s(24, k);
+  g->step = dock_s(46, k);
+  g->tray_icon = dock_s(36, k);
+  /* Clock text is drawn at 1x, so its box keeps the interface scale and is
+   * not shrunk below what a full date string needs. */
   g->clock_w = ng_ui_px(96);
   g->clock_h = ng_ui_px(18);
+  g->search_x = -1;
+  g->tray_icon_x = -1;
+  g->clock_x = -1;
+
+  x = dock_s(8, k);
+  g->start_x = x;
+  x += g->icon + dock_s(4, k);
+  if (cfg->show_search) {
+    g->search_x = x;
+    x += g->icon + dock_s(16, k);
+  } else {
+    x += dock_s(8, k);
+  }
+  g->app_x = x;
+  x += 7 * g->step;
+  if (cfg->show_tray || cfg->show_clock) {
+    x += dock_s(8, k);
+    g->tray_x = x;
+    if (cfg->show_tray) {
+      x += dock_s(8, k);
+      g->tray_icon_x = x;
+      x += g->tray_icon + dock_s(4, k) + g->tray_icon;
+    }
+    if (cfg->show_clock) {
+      if (cfg->show_tray) {
+        x += dock_s(12, k);
+      }
+      g->clock_x = x;
+      x += g->clock_w;
+    }
+    x += dock_s(8, k);
+  } else {
+    g->tray_x = x;
+    x += dock_s(8, k);
+  }
+  g->w = x + dock_s(12, k);
+  if (cfg->align == ND_DOCK_ALIGN_LEFT) {
+    g->x = dock_s(12, k);
+  } else if (cfg->align == ND_DOCK_ALIGN_RIGHT) {
+    g->x = screen_w - g->w - dock_s(12, k);
+  } else {
+    g->x = (screen_w - g->w) / 2;
+  }
+  if (g->x < 0) {
+    g->x = 0;
+  }
+  if (g->x + g->w > screen_w) {
+    g->x = screen_w - g->w;
+    if (g->x < 0) {
+      g->x = 0;
+    }
+  }
+  g->y = screen_h - g->h - g->gap;
 }
 
 static ng_widget_t *g_dock[ND_DOCK_MAX];
@@ -1084,6 +1155,64 @@ static void status_refresh(void) {
   status_text_refresh(g_net_icon_name, g_vol_icon_name);
 }
 
+/* Auto-hide: when enabled, the pill slides down by its own height and
+ * leaves only its top lip at the bottom edge. Moving the pointer into the
+ * bottom trigger band or having the start menu / quick settings open brings
+ * it back. Movement is stepped one small increment per 100 Hz tick, using
+ * nd_dock_shift so paint damage and the built-in boot/shutdown slide share
+ * the same resting-position bookkeeping. */
+static void dock_autohide_tick(void) {
+  const nd_dock_cfg_t *cfg = nd_dock_cfg();
+  nd_surface_t *s;
+  nd_dock_geom_t dg;
+  INT32 px = 0;
+  INT32 py = 0;
+  INT32 target;
+  INT32 step;
+
+  if (!cfg->auto_hide) {
+    if (g_autohide_y != 0) {
+      g_autohide_y = 0;
+      nd_dock_shift(0);
+    }
+    return;
+  }
+  s = nd_screen();
+  if (s == 0) {
+    return;
+  }
+  dock_geom(&dg, s->w, s->h);
+  nd_cursor_get(&px, &py);
+  target = dg.h;
+  if ((g_start_menu != 0 && (g_start_menu->flags & NG_WF_VISIBLE) != 0u) ||
+      (g_quick != 0 && (g_quick->flags & NG_WF_VISIBLE) != 0u) ||
+      /* The cursor is clamped to h - cursor_height, so an 8 px band at the
+       * very bottom is unreachable; use a finger-friendly edge zone. */
+      py >= s->h - ng_ui_px(40) ||
+      (px >= dg.x && px < dg.x + dg.w && py >= dg.y)) {
+    target = 0;
+  }
+  if (g_autohide_y == target) {
+    return;
+  }
+  step = dg.h / 6;
+  if (step < 1) {
+    step = 1;
+  }
+  if (g_autohide_y < target) {
+    g_autohide_y += step;
+    if (g_autohide_y > target) {
+      g_autohide_y = target;
+    }
+  } else {
+    g_autohide_y -= step;
+    if (g_autohide_y < target) {
+      g_autohide_y = target;
+    }
+  }
+  nd_dock_shift(g_autohide_y);
+}
+
 /* Called from the window manager's tick: the shell owns the clock, but the
  * WM owns the timer path once it is running. */
 void nd_demo_idle(void) {
@@ -1094,9 +1223,10 @@ void nd_demo_idle(void) {
    * from the settings panel or the quick-settings card. Either way the
    * static widget tree is rebuilt once, not repainted colour by colour. */
   (void)nd_theme_resolve();
-  if (nd_theme_version() != g_theme_seen) {
+  if (nd_theme_version() != g_theme_seen || nd_dock_version() != g_dock_seen) {
     nd_demo_theme_sync();
   }
+  dock_autohide_tick();
   /* Language needs no rebuild (the renderer resolves each label), only a
    * full repaint so every cached pixel is replaced. */
   if (nd_lang_version() != g_lang_seen) {
@@ -1297,6 +1427,56 @@ static void on_paper8(ng_ctx_t *c, ng_widget_t *w) { (void)c; (void)w; nwm_wallp
 static void on_paper9(ng_ctx_t *c, ng_widget_t *w) { (void)c; (void)w; nwm_wallpaper_set(9); }
 static void on_paper10(ng_ctx_t *c, ng_widget_t *w) { (void)c; (void)w; nwm_wallpaper_set(10); }
 static void on_paper11(ng_ctx_t *c, ng_widget_t *w) { (void)c; (void)w; nwm_wallpaper_set(11); }
+
+/* Dock configuration actions. The setting lives in graphics/nd_dock.c;
+ * bumping its version makes nd_demo_idle rebuild the shell once with the
+ * new geometry/material, while g_reopen_quick keeps this very card open so
+ * several options can be adjusted in a row. */
+static void dock_apply(UINT32 id, UINT32 value) {
+  g_reopen_quick = 1;
+  (void)nd_dock_set(id, value);
+}
+
+static void on_dock_align_l(ng_ctx_t *c, ng_widget_t *w) { (void)c; (void)w; dock_apply(ND_DOCK_SET_ALIGN, ND_DOCK_ALIGN_LEFT); }
+static void on_dock_align_c(ng_ctx_t *c, ng_widget_t *w) { (void)c; (void)w; dock_apply(ND_DOCK_SET_ALIGN, ND_DOCK_ALIGN_CENTER); }
+static void on_dock_align_r(ng_ctx_t *c, ng_widget_t *w) { (void)c; (void)w; dock_apply(ND_DOCK_SET_ALIGN, ND_DOCK_ALIGN_RIGHT); }
+static void on_dock_size_s(ng_ctx_t *c, ng_widget_t *w) { (void)c; (void)w; dock_apply(ND_DOCK_SET_SIZE, ND_DOCK_SIZE_SMALL); }
+static void on_dock_size_m(ng_ctx_t *c, ng_widget_t *w) { (void)c; (void)w; dock_apply(ND_DOCK_SET_SIZE, ND_DOCK_SIZE_MEDIUM); }
+static void on_dock_size_l(ng_ctx_t *c, ng_widget_t *w) { (void)c; (void)w; dock_apply(ND_DOCK_SET_SIZE, ND_DOCK_SIZE_LARGE); }
+static void on_dock_op_g(ng_ctx_t *c, ng_widget_t *w) { (void)c; (void)w; dock_apply(ND_DOCK_SET_OPACITY, ND_DOCK_GLASS); }
+static void on_dock_op_f(ng_ctx_t *c, ng_widget_t *w) { (void)c; (void)w; dock_apply(ND_DOCK_SET_OPACITY, ND_DOCK_FROSTED); }
+static void on_dock_op_s(ng_ctx_t *c, ng_widget_t *w) { (void)c; (void)w; dock_apply(ND_DOCK_SET_OPACITY, ND_DOCK_SOLID); }
+
+static void on_dock_autohide(ng_ctx_t *c, ng_widget_t *w) {
+  (void)c; (void)w;
+  dock_apply(ND_DOCK_SET_AUTO_HIDE, nd_dock_cfg()->auto_hide ? 0u : 1u);
+}
+
+static void on_dock_search(ng_ctx_t *c, ng_widget_t *w) {
+  (void)c; (void)w;
+  dock_apply(ND_DOCK_SET_SHOW_SEARCH, nd_dock_cfg()->show_search ? 0u : 1u);
+}
+
+static void on_dock_tray(ng_ctx_t *c, ng_widget_t *w) {
+  (void)c; (void)w;
+  dock_apply(ND_DOCK_SET_SHOW_TRAY, nd_dock_cfg()->show_tray ? 0u : 1u);
+}
+
+static void on_dock_clock(ng_ctx_t *c, ng_widget_t *w) {
+  (void)c; (void)w;
+  dock_apply(ND_DOCK_SET_SHOW_CLOCK, nd_dock_cfg()->show_clock ? 0u : 1u);
+}
+
+static void on_dock_dots(ng_ctx_t *c, ng_widget_t *w) {
+  (void)c; (void)w;
+  dock_apply(ND_DOCK_SET_SHOW_DOTS, nd_dock_cfg()->show_dots ? 0u : 1u);
+}
+
+static void on_dock_reset(ng_ctx_t *c, ng_widget_t *w) {
+  (void)c; (void)w;
+  g_reopen_quick = 1;
+  nd_dock_reset();
+}
 
 static void on_shutdown(ng_ctx_t *c, ng_widget_t *w) {
   (void)c;
@@ -1743,12 +1923,31 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
   mx = tx;
   my = ty - ng_ui_px(8) - 560;
   /* The quick card and the start menu keep their authored size; only their
-   * anchoring follows the scaled pill. */
+   * anchoring follows the scaled pill. A left/right aligned pill can sit
+   * near a screen edge, so both cards are clamped back into view. */
   qx = tx + tw - ND_QUICK_W;
   qy = ty - ng_ui_px(ND_QUICK_GAP) - ND_QUICK_H;
 
+  if (mx < 8) {
+    mx = 8;
+  }
+  if (mx + 480 > W - 8) {
+    mx = W - 480 - 8;
+    if (mx < 8) {
+      mx = 8;
+    }
+  }
   if (my < 8) {
     my = 8;
+  }
+  if (qx < 8) {
+    qx = 8;
+  }
+  if (qx + ND_QUICK_W > W - 8) {
+    qx = W - ND_QUICK_W - 8;
+    if (qx < 8) {
+      qx = 8;
+    }
   }
   if (qy < 8) {
     qy = 8;
@@ -2056,6 +2255,56 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
   }
   g_status_label = ng_label(ng_create(g_quick, NG_LABEL, 20, 286, 300, 16),
                             g_status_text, ctx->theme.text_dim, 1);
+  {
+    const nd_dock_cfg_t *dc = nd_dock_cfg();
+    static const char *const align_lbl[3] = {"居左", "居中", "居右"};
+    static const char *const size_lbl[3] = {"小号", "中号", "大号"};
+    static const char *const op_lbl[3] = {"玻璃", "磨砂", "不透明"};
+    ng_action_fn align_act[3] = {on_dock_align_l, on_dock_align_c,
+                                 on_dock_align_r};
+    ng_action_fn size_act[3] = {on_dock_size_s, on_dock_size_m,
+                                on_dock_size_l};
+    ng_action_fn op_act[3] = {on_dock_op_g, on_dock_op_f, on_dock_op_s};
+    const char *comp_lbl[4];
+    ng_action_fn comp_act[4] = {on_dock_search, on_dock_tray, on_dock_clock,
+                                on_dock_dots};
+    INT32 ry = ND_QUICK_ROW_Y;
+
+    ng_label(ng_create(g_quick, NG_LABEL, 20, ND_QUICK_DOCK_Y, 300, 16),
+             "Dock 栏", ctx->theme.text_dim, 1);
+    for (i = 0; i < 3; i++) {
+      ng_button(ng_create(g_quick, NG_BUTTON, 20 + i * 104, ry,
+                          ND_QUICK_BTN_W, ND_QUICK_BTN_H),
+                align_lbl[i], align_act[i]);
+    }
+    ry += ND_QUICK_ROW_GAP;
+    for (i = 0; i < 3; i++) {
+      ng_button(ng_create(g_quick, NG_BUTTON, 20 + i * 104, ry,
+                          ND_QUICK_BTN_W, ND_QUICK_BTN_H),
+                size_lbl[i], size_act[i]);
+    }
+    ry += ND_QUICK_ROW_GAP;
+    for (i = 0; i < 3; i++) {
+      ng_button(ng_create(g_quick, NG_BUTTON, 20 + i * 104, ry,
+                          ND_QUICK_BTN_W, ND_QUICK_BTN_H),
+                op_lbl[i], op_act[i]);
+    }
+    ry += ND_QUICK_ROW_GAP;
+    ng_button(ng_create(g_quick, NG_BUTTON, 20, ry, 144, ND_QUICK_BTN_H),
+              dc->auto_hide ? "自隐 开" : "自隐 关", on_dock_autohide);
+    ng_button(ng_create(g_quick, NG_BUTTON, 172, ry, 144, ND_QUICK_BTN_H),
+              "恢复默认", on_dock_reset);
+    ry += ND_QUICK_ROW_GAP;
+    comp_lbl[0] = dc->show_search ? ND_L("搜开", "Srch+") : ND_L("搜关", "Srch-");
+    comp_lbl[1] = dc->show_tray ? ND_L("盘开", "Tray+") : ND_L("盘关", "Tray-");
+    comp_lbl[2] = dc->show_clock ? ND_L("时开", "Clk+") : ND_L("时关", "Clk-");
+    comp_lbl[3] = dc->show_dots ? ND_L("点开", "Dot+") : ND_L("点关", "Dot-");
+    for (i = 0; i < 4; i++) {
+      ng_button(ng_create(g_quick, NG_BUTTON, 20 + i * 76, ry, 72,
+                          ND_QUICK_BTN_H),
+                comp_lbl[i], comp_act[i]);
+    }
+  }
   ng_button(ng_create(g_quick, NG_BUTTON, 20, ND_QUICK_BTN_Y, ND_QUICK_BTN_W,
                       ND_QUICK_BTN_H), "重启", on_reboot);
   ng_button(ng_create(g_quick, NG_BUTTON, 120, ND_QUICK_BTN_Y, ND_QUICK_BTN_W,
@@ -2077,14 +2326,17 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
    * offset comes from the scaled layout so hit regions stay aligned with
    * the pixels after a resolution change. */
   {
+    const nd_dock_cfg_t *dc = nd_dock_cfg();
+    INT32                k = (INT32)nd_dock_scale();
     ng_widget_t *bar = ng_panel(ng_create(ctx->root, NG_PANEL, tx, ty, tw, th),
                                 ctx->theme.win_bg);
-    INT32        icon_y = ty + ng_ui_px(6);
-    INT32        tray_y = ty + ng_ui_px(10);
+    INT32        icon_y = ty + dock_s(6, k);
+    INT32        tray_y = ty + dock_s(10, k);
     UINT32       glyph = (UINT32)dg.glyph;
     UINT32       small = (UINT32)ng_ui_px(20);
 
     ng_panel_frame(bar, 1);
+    ng_panel_glass(bar, (int)dc->opacity);
     dock_add(bar);
     {
       ng_widget_t *ic;
@@ -2095,11 +2347,13 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
       g_start_btn = ic;
       ng_icon_image(ic, nd_icon_get("start", glyph));
       dock_add(ic);
-      ic = ng_icon(ng_create(ctx->root, NG_ICON, tx + dg.search_x, icon_y,
-                             dg.icon, dg.icon),
-                   NG_ICON_SEARCH, small, on_start);
-      ng_icon_image(ic, nd_icon_get("search", small));
-      dock_add(ic);
+      if (dc->show_search && dg.search_x >= 0) {
+        ic = ng_icon(ng_create(ctx->root, NG_ICON, tx + dg.search_x, icon_y,
+                               dg.icon, dg.icon),
+                     NG_ICON_SEARCH, small, on_start);
+        ng_icon_image(ic, nd_icon_get("search", small));
+        dock_add(ic);
+      }
     }
 
     {
@@ -2113,6 +2367,8 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
                               on_launch_settings, on_launch_net,
                               on_launch_terminal, on_launch_devmgmt,
                               on_launch_browser};
+      INT32 dot_w = dock_s(16, k);
+      INT32 dot_h = dock_s(3, k);
 
       for (i = 0; i < 7; i++) {
         INT32        ax = tx + dg.app_x + i * dg.step;
@@ -2122,11 +2378,14 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
 
         ng_icon_image(ic, nd_icon_get(icon_names[i], glyph));
         dock_add(ic);
-        g_run_dot[i] = ng_panel(
-            ng_create(ctx->root, NG_PANEL, ax + ng_ui_px(14),
-                      ty + th - ng_ui_px(7), ng_ui_px(16), ng_ui_px(3)),
-            nd_theme_accent());
-        dock_add(g_run_dot[i]);
+        if (dc->show_dots) {
+          g_run_dot[i] = ng_panel(
+              ng_create(ctx->root, NG_PANEL,
+                        ax + (dg.icon - dot_w) / 2, ty + th - dock_s(7, k),
+                        dot_w, dot_h),
+              nd_theme_accent());
+          dock_add(g_run_dot[i]);
+        }
       }
     }
 
@@ -2134,14 +2393,16 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
      * clock as two right-aligned rows (time over date). The icons are
      * real images - nd_icon_get pulls /Novus/icons/<name>.ico or falls
      * back to the built-in blob - so the shell no longer draws them from
-     * a vector shape. */
-    {
+     * a vector shape. Each piece is only built when the dock config has
+     * its component switched on. */
+    if (dc->show_tray && dg.tray_icon_x >= 0) {
       g_net_icon_w = ng_icon(
           ng_create(ctx->root, NG_ICON, tx + dg.tray_icon_x, tray_y,
                     dg.tray_icon, dg.tray_icon),
           NG_ICON_WIFI, small, on_quick);
       g_vol_icon_w = ng_icon(
-          ng_create(ctx->root, NG_ICON, tx + dg.tray_icon_x + ng_ui_px(40),
+          ng_create(ctx->root, NG_ICON,
+                    tx + dg.tray_icon_x + dg.tray_icon + dock_s(4, k),
                     tray_y, dg.tray_icon, dg.tray_icon),
           NG_ICON_VOLUME, small, on_volume);
       dock_add(g_net_icon_w);
@@ -2149,16 +2410,18 @@ static void build_desktop(nd_surface_t *screen, ng_ctx_t *ctx) {
     }
     /* Time over date, both at the same small size and right aligned, so
      * the pair reads as one block the way Windows 11 draws it. */
-    g_clock_label = ng_label(
-        ng_create(ctx->root, NG_LABEL, tx + dg.clock_x, ty + ng_ui_px(9),
-                  dg.clock_w, dg.clock_h), g_clock, ctx->theme.text_dim, 1);
-    g_clock_label->u.label.align = 2; /* right aligned */
-    g_date_label = ng_label(
-        ng_create(ctx->root, NG_LABEL, tx + dg.clock_x, ty + ng_ui_px(31),
-                  dg.clock_w, dg.clock_h), g_date, ctx->theme.text_dim, 1);
-    g_date_label->u.label.align = 2;
-    dock_add(g_clock_label);
-    dock_add(g_date_label);
+    if (dc->show_clock && dg.clock_x >= 0) {
+      g_clock_label = ng_label(
+          ng_create(ctx->root, NG_LABEL, tx + dg.clock_x, ty + dock_s(9, k),
+                    dg.clock_w, dg.clock_h), g_clock, ctx->theme.text_dim, 1);
+      g_clock_label->u.label.align = 2; /* right aligned */
+      g_date_label = ng_label(
+          ng_create(ctx->root, NG_LABEL, tx + dg.clock_x, ty + dock_s(31, k),
+                    dg.clock_w, dg.clock_h), g_date, ctx->theme.text_dim, 1);
+      g_date_label->u.label.align = 2;
+      dock_add(g_clock_label);
+      dock_add(g_date_label);
+    }
   }
 
   g_menu = ng_menu(ctx->root, on_menu_context, on_menu_select);
@@ -2408,6 +2671,8 @@ void nd_demo_init(void) {
   g_demo_ready = 1;
   g_theme_seen = nd_theme_version();
   g_lang_seen = nd_lang_version();
+  g_dock_seen = nd_dock_version();
+  g_autohide_y = 0;
 
   /* The boot animation's last authored step: the rail reaches 100% and the
    * line says what the machine has arrived at, one frame before the dim and
@@ -2503,10 +2768,12 @@ void nd_demo_init(void) {
 void nd_demo_theme_sync(void) {
   nd_surface_t *canvas = nd_canvas();
   ng_ctx_t     *ctx;
+  int           reopen_quick = g_reopen_quick;
 
   if (!g_demo_ready || canvas == 0) {
     return;
   }
+  g_reopen_quick = 0;
   g_win_demo = 0;
   g_win_widgets = 0;
   g_start_menu = 0;
@@ -2531,6 +2798,10 @@ void nd_demo_theme_sync(void) {
   }
   nd_ime_init();
   build_desktop(canvas, ctx);
+  if (reopen_quick && g_quick != 0) {
+    ng_show(g_quick, 1);
+    ng_raise(g_quick);
+  }
   ng_render_all();
   /* ng_init() cleared the damage list, and ng_render_all() only drew into
    * the compositor buffer. Without this the new theme (and every dock
@@ -2539,6 +2810,8 @@ void nd_demo_theme_sync(void) {
   ng_damage(nd_rect(0, 0, canvas->w, canvas->h));
   g_theme_seen = nd_theme_version();
   g_lang_seen = nd_lang_version();
+  g_dock_seen = nd_dock_version();
+  g_autohide_y = 0;
   kputs("[ND] theme applied: ");
   kputs(nd_theme_is_dark() ? "dark\n" : "light\n");
 }

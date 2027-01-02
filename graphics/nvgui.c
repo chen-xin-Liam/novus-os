@@ -663,6 +663,7 @@ ng_widget_t *ng_panel(ng_widget_t *w, nd_color_t color) {
   w->u.panel.color = color;
   w->u.panel.frame = 0;
   w->u.panel.radius = 0;
+  w->u.panel.glass = 0;
   return w;
 }
 
@@ -692,6 +693,20 @@ void ng_panel_frame(ng_widget_t *w, int on) {
    * corner is generous: the old 8 px card radius kept them looking like
    * Windows 11 flyouts. 18 px is the pill radius from the token table. */
   w->u.panel.radius = (UINT8)NG_PILL_CORNER;
+  ng_damage_widget(w);
+}
+
+void ng_panel_glass(ng_widget_t *w, int level) {
+  if (w == 0 || w->type != NG_PANEL) {
+    return;
+  }
+  if (level < 0) {
+    level = 0;
+  }
+  if (level > 2) {
+    level = 2;
+  }
+  w->u.panel.glass = (UINT8)level;
   ng_damage_widget(w);
 }
 
@@ -1862,8 +1877,19 @@ static void draw_self(ng_widget_t *w) {
       if (w->u.panel.frame != 0u) {
         /* Floating shell surfaces (dock, start, quick settings) are Liquid
          * Glass: the wallpaper behind them is defocused and tinted, and the
-         * rim carries the light from above. */
-        nd_liquid_panel(g_ctx.surf, w->abs, (INT32)w->u.panel.radius);
+         * rim carries the light from above. The dock's opacity preference
+         * picks how dense that tint is or swaps it for an opaque card. */
+        if (w->u.panel.glass == 2u) {
+          nd_round_rect(g_ctx.surf, w->abs, (INT32)w->u.panel.radius,
+                        g_ctx.theme.win_bg);
+          nd_round_rim(g_ctx.surf, w->abs, (INT32)w->u.panel.radius, 150, 54);
+        } else if (w->u.panel.glass == 1u) {
+          nd_liquid_panel_alpha(g_ctx.surf, w->abs,
+                                (INT32)w->u.panel.radius,
+                                (UINT8)(nd_theme_is_dark() ? 204 : 188));
+        } else {
+          nd_liquid_panel(g_ctx.surf, w->abs, (INT32)w->u.panel.radius);
+        }
       } else {
         nd_round_rect(g_ctx.surf, w->abs, (INT32)w->u.panel.radius,
                       w->u.panel.color);
