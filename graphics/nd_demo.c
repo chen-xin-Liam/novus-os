@@ -203,7 +203,7 @@ void nd_selftest(void) {
     UINT32 lit = 0;
     INT32  y;
     INT32  x;
-    for (y = 10; y < 17; y++) {
+    for (y = 10; y < 10 + 16; y++) {
       for (x = 10; x < 15; x++) {
         if (pixel(&s, x, y) != ND_RGB(0, 0, 0)) {
           lit++;

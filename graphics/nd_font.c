@@ -227,6 +227,54 @@ static UINT32 popcount8(UINT8 v) {
  * non-ASCII faces; the ASCII 5x7 face is embedded and always available. */
 static const UINT8 *g_font_data = NULL;
 
+/* ND_BITMAP_ASCII_TOP (nd.h) is where the 5x7 ASCII face sits inside the
+ * 16-row line cell. */
+
+/* ---- built-in face registry ------------------------------------------- */
+#define ND_FACE_OUTLINE 0u
+#define ND_FACE_BITMAP  1u
+#define ND_FACE_COUNT   4u
+#define ND_FACE_SANS    0u
+#define ND_FACE_SANS_B 1u
+#define ND_FACE_MONO    2u
+#define ND_FACE_COMPACT 3u
+
+typedef struct {
+  const char *id;
+  const char *label;
+  UINT8       kind;
+  UINT8       style;
+  UINT8       unifont_ascii; /* draw ASCII from the 8x16 bitmap table */
+} nd_face_desc_t;
+
+static const nd_face_desc_t g_faces[ND_FACE_COUNT] = {
+    {"sans", "Novus Sans", ND_FACE_OUTLINE, ND_TTF_STYLE_REGULAR, 0u},
+    {"sans-bold", "Novus Sans Bold", ND_FACE_OUTLINE, ND_TTF_STYLE_BOLD, 0u},
+    {"mono", "Novus Mono", ND_FACE_BITMAP, ND_TTF_STYLE_REGULAR, 1u},
+    {"mono-compact", "Novus Mono Compact", ND_FACE_BITMAP,
+     ND_TTF_STYLE_REGULAR, 0u},
+};
+
+/* Legacy bitmap face until a boot path calls nd_font_init_builtin(); the
+ * host renderer tests therefore keep their original 6 px ASCII metrics. */
+static UINT32 g_face_index = ND_FACE_COMPACT;
+static UINT8  g_face_user;
+static const UINT8 *g_builtin_data;
+static UINT64       g_builtin_size;
+
+static int face_is_outline(void) {
+  return g_face_user != 0u || g_faces[g_face_index].kind == ND_FACE_OUTLINE;
+}
+
+static int face_uses_unifont_ascii(void) {
+  return g_face_user == 0u &&
+         g_faces[g_face_index].kind == ND_FACE_BITMAP &&
+         g_faces[g_face_index].unifont_ascii != 0u;
+}
+
+static const UINT8 *font_bitmap_find(UINT32 cp, UINT32 *wide,
+                                     int allow_ascii);
+
 void nd_font_set_data(const UINT8 *data) {
   g_font_data = data;
 }
@@ -421,17 +469,36 @@ static const UINT8 *aa_build(UINT32 cp, UINT32 cell) {
   }
 
   if (cp < 0x80u) {
-    const UINT8 *rows = nd_font_rows((UINT8)cp);
-    UINT32       top = ND_CJK_H - ND_GLYPH_H;
+    UINT32       w = 8u;
+    const UINT8 *rows = 0;
 
-    for (i = 0; i < ND_GLYPH_H; i++) {
-      for (j = 0; j < ND_GLYPH_W; j++) {
-        if ((rows[i] & (UINT8)(1u << (4u - j))) != 0u) m[top + i][j] = 1u;
+    if (face_uses_unifont_ascii() != 0 && g_font_data != 0) {
+      rows = font_bitmap_find(cp, &w, 1);
+    }
+    if (rows != 0) {
+      /* Novus Mono: the 8x16 Unifont half-width ASCII cell, so Latin and
+       * hanzi come from one table and one baseline inside the line. */
+      if (w > ND_CJK_W) w = ND_CJK_W;
+      for (i = 0; i < ND_CJK_H; i++) {
+        UINT16 bits = (UINT16)(((UINT16)rows[i * 2u] << 8) | rows[i * 2u + 1u]);
+
+        for (j = 0; j < w; j++) {
+          if ((bits & (UINT16)(0x8000u >> j)) != 0u) m[i][j] = 1u;
+        }
+      }
+    } else {
+      const UINT8 *bits5 = nd_font_rows((UINT8)cp);
+      UINT32       top = ND_BITMAP_ASCII_TOP;
+
+      for (i = 0; i < ND_GLYPH_H; i++) {
+        for (j = 0; j < ND_GLYPH_W; j++) {
+          if ((bits5[i] & (UINT8)(1u << (4u - j))) != 0u) m[top + i][j] = 1u;
+        }
       }
     }
   } else {
     UINT32       w = ND_CJK_W;
-    const UINT8 *rows = nd_glyph_find(cp, &w);
+    const UINT8 *rows = font_bitmap_find(cp, &w, 0);
 
     if (rows == 0) {
       return 0;
@@ -506,9 +573,37 @@ static const UINT8 *aa_lookup(UINT32 cp, UINT32 cell) {
  * "no .ttf dropped into /Novus/font" no longer means "no antialiasing". */
 /* Pick the raster cell for a text scale: one em is ND_CJK_W pixels, and
  * larger text is rasterised larger rather than magnified, up to three times
- * the base cell. A scale that is not a clean multiple of that falls back to
- * plain magnification of the 16 pixel raster.
- * `*px` is the cell in pixels, `*blk` how many pixels each coverage cell
+ * the base cell. `*k` is the cache cell multiplier (1, 2 or 3) and `*blk`
+ * how many pixels each coverage cell covers on screen; k is chosen as a
+ * divisor of scale so the glyph fills the requested size exactly. */
+static void font_glyph_cell(UINT32 scale, UINT32 *k, UINT32 *blk) {
+  UINT32 kk;
+
+  if (scale == 0u) {
+    scale = 1u;
+  }
+  if (scale % 3u == 0u) {
+    kk = 3u;
+  } else if (scale % 2u == 0u) {
+    kk = 2u;
+  } else {
+    kk = 1u;
+  }
+  if (kk > scale) {
+    kk = scale;
+  }
+  if (kk > 3u) {
+    kk = 3u;
+  }
+  *k = kk;
+  *blk = scale / kk;
+}
+
+/* Antialiased variant of nd_glyph_find: returns a coverage map for any
+ * codepoint the UI can draw. An outline face is rasterised when one is
+ * loaded; otherwise the bitmap is blurred and sampled into the same shape, so
+ * "no .ttf dropped into /Novus/font" no longer means "no antialiasing". */
+/* `*px` is the cell in pixels, `*blk` how many pixels each coverage cell
  * covers on screen. */
 const UINT8 *nd_glyph_gray(UINT32 cp, UINT32 scale, UINT32 *px,
                            UINT32 *blk) {
@@ -519,23 +614,9 @@ const UINT8 *nd_glyph_gray(UINT32 cp, UINT32 scale, UINT32 *px,
   if (scale == 0u) {
     scale = 1u;
   }
-  /* Largest cell multiplier the cache holds that divides the scale, so
-   * text is rasterised as close to its final size as possible: 1 -> 16 px,
-   * 2 -> 32 px, 4 -> 32 px at 2x, 6 -> 48 px at 2x. */
-  k = 1u;
-  if ((scale & 1u) == 0u && scale >= 6u) {
-    k = 3u;
-  } else if ((scale & 1u) == 0u) {
-    k = 2u;
-  } else if (scale >= 3u) {
-    k = 3u;
-  }
-  if (k > scale) {
-    k = scale;
-  }
-  b = scale / k;
+  font_glyph_cell(scale, &k, &b);
   cell = ND_CJK_W * k;
-  if (cp >= 0x20u && nd_ttf_active() != 0) {
+  if (cp >= 0x20u && face_is_outline() != 0 && nd_ttf_active() != 0) {
     UINT32       wide = cell;
     const UINT8 *gray = nd_ttf_glyph_gray(cp, cell, &wide);
 
@@ -620,22 +701,21 @@ static void nd_font_gray_selftest(void) {
   }
 }
 
-const UINT8 *nd_glyph_find(UINT32 cp, UINT32 *wide) {
+static const UINT8 *font_bitmap_find(UINT32 cp, UINT32 *wide,
+                                     int allow_ascii) {
   UINT16       slot;
-  /* A TrueType face dropped into /Novus/font wins over the shipped bitmap
-   * table: the user put it there precisely to change how text looks. Any
-   * codepoint the face does not cover falls through to the bitmap paths
-   * below, so a Latin-only face does not lose CJK. */
-  if (cp >= 0x20u && nd_ttf_active() != 0) {
-    const UINT8 *rows = nd_ttf_glyph(cp, wide);
-
-    if (rows != 0) {
-      return rows;
-    }
-  }
+  UINT32       byte;
+  UINT32       bit;
+  UINT32       rank;
+  UINT32       i;
+  const UINT8 *valid;
 
   if (g_font_data == NULL) {
     UINT32 lo = 0, hi = sizeof(g_fallback_font) / sizeof(g_fallback_font[0]);
+
+    if (cp < 0x80u) {
+      return 0;
+    }
     while (lo < hi) {
       UINT32 mid = lo + (hi - lo) / 2;
       if (cp < g_fallback_font[mid].cp) hi = mid;
@@ -647,13 +727,7 @@ const UINT8 *nd_glyph_find(UINT32 cp, UINT32 *wide) {
     }
     return 0;
   }
-  UINT32       byte;
-  UINT32       bit;
-  UINT32       rank;
-  UINT32       i;
-  const UINT8 *valid;
-
-  if (cp < 0x80u || cp > 0x10FFFFu) {
+  if ((allow_ascii == 0 && cp < 0x80u) || cp < 0x20u || cp > 0x10FFFFu) {
     return 0;
   }
   slot = g_uni_page[cp >> 8];
@@ -679,6 +753,21 @@ const UINT8 *nd_glyph_find(UINT32 cp, UINT32 *wide) {
   return g_font_data + (g_uni_base[slot] + rank) * ND_UNI_GLYPH_BYTES;
 }
 
+const UINT8 *nd_glyph_find(UINT32 cp, UINT32 *wide) {
+  /* A selected outline face wins over the shipped bitmap table: the user
+   * dropped it there (or picked a built-in sans face) precisely to change
+   * how text looks. Any codepoint the face does not cover falls through to
+   * the bitmap paths below, so a Latin-only face does not lose CJK. */
+  if (cp >= 0x20u && face_is_outline() != 0 && nd_ttf_active() != 0) {
+    const UINT8 *rows = nd_ttf_glyph(cp, wide);
+
+    if (rows != 0) {
+      return rows;
+    }
+  }
+  return font_bitmap_find(cp, wide, face_uses_unifont_ascii());
+}
+
 /* Binary search over the generated advance ranges. The table starts at
  * U+0080; ASCII keeps its own 5x7 face and 6 pixel cell. */
 UINT32 nd_uni_adv(UINT32 cp) {
@@ -690,16 +779,19 @@ UINT32 nd_uni_adv(UINT32 cp) {
     return 0u;
   }
   /* The advance must come from whatever face actually draws the glyph,
-   * otherwise a loaded TTF renders into a column width taken from the
-   * bitmap table and the text drifts apart. ASCII is no exception: the
-   * 6 pixel monospace cell made digits and letters narrower and shorter
-   * than the hanzi they sit next to. */
-  ttf = nd_ttf_advance(cp);
-  if (ttf != 0u) {
-    return ttf;
+   * otherwise a loaded face renders into a column width taken from the
+   * bitmap table and the text drifts apart. */
+  if (face_is_outline() != 0) {
+    ttf = nd_ttf_advance(cp);
+    if (ttf != 0u) {
+      return ttf;
+    }
   }
   if (cp < 0x80u) {
-    return ND_FONT_ADV;
+    /* Novus Mono uses Unifont's 8 px half-width Latin cell so terminal
+     * columns line up with the 8/16 px Unicode cells; the compact face
+     * keeps the original 5x7 6 px cell. */
+    return (face_uses_unifont_ascii() != 0) ? 8u : (UINT32)ND_FONT_ADV;
   }
   while (lo < hi) {
     UINT32 mid = (lo + hi) / 2u;
@@ -757,11 +849,12 @@ UINT32 nd_text_width_n(const char *text, UINT32 bytes, UINT32 scale) {
   return w;
 }
 
-/* Height is chosen for the whole line: any codepoint the TrueType face can
- * actually draw selects the 16 pixel cell, so mixed Latin/CJK text shares
- * one baseline and one cap height. Only text that still falls back to the
- * built-in 5x7 cells stays on the short line. Combining marks advance by
- * zero and never raise the line on their own. */
+/* One 16-row cell for every printable string, whatever face draws it.
+ * Latin-only text used to report a 7-row cell and then rely on the old
+ * bottom-flush ASCII bitmap to land in it with a negative y offset; that
+ * made mixed lines put Latin at a different baseline from hanzi and broke
+ * as soon as the ASCII bitmap moved onto the shared baseline. The grey
+ * renderer always builds a 16-row cell, so report the same height here. */
 UINT32 nd_text_height(const char *text, UINT32 scale) {
   const char *p = nd_lang_tr(text);
   UINT32      h = (scale != 0u) ? ND_GLYPH_H * scale : ND_GLYPH_H;
@@ -773,13 +866,8 @@ UINT32 nd_text_height(const char *text, UINT32 scale) {
   while (p != 0 && *p != '\0') {
     UINT32 cp = nd_utf8_next(&p);
 
-    if (cp < 0x20u) {
-      continue;
-    }
-    if (nd_uni_adv(cp) != 0u) {
-      if (cp >= 0x80u || (nd_ttf_active() != 0 && nd_ttf_advance(cp) != 0u)) {
-        return (h > uni) ? h : uni;
-      }
+    if (cp >= 0x20u) {
+      return (h > uni) ? h : uni;
     }
   }
   return h;
@@ -796,7 +884,9 @@ typedef struct {
   UINT32 n;
 } font_cands_t;
 
-static UINT8 *g_ttf_file; /* the face's bytes: owned here, never freed */
+static UINT8 *g_ttf_file; /* user drop-in face bytes: owned here */
+static UINT64 g_ttf_size;
+static char   g_ttf_name[NOVUSFS_NAME_MAX];
 
 static char font_lower(char c) {
   return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
@@ -905,9 +995,15 @@ static int font_load_one(struct novusfs_fs *fs, const char *dir,
     return -1;
   }
   if (g_ttf_file != NULL) {
-    kfree(g_ttf_file); /* replace the previous face */
+    kfree(g_ttf_file); /* replace the previous user face */
   }
   g_ttf_file = buf;
+  g_ttf_size = size;
+  for (i = 0; i < sizeof(g_ttf_name) - 1u && name[i] != '\0'; i++) {
+    g_ttf_name[i] = name[i];
+  }
+  g_ttf_name[i] = '\0';
+  g_face_user = 1u; /* a user drop-in wins until a config selects a built-in */
   kputs("[FONT] outline face ");
   kputs(name);
   kputs(": ");
@@ -987,4 +1083,218 @@ int nd_font_load_ttf(struct novusfs_fs *fs) {
     }
   }
   return -1;
+}
+
+/* ---- built-in family selection ----------------------------------------- */
+
+UINT32 nd_font_face_count(void) { return ND_FACE_COUNT; }
+
+const char *nd_font_face_id(UINT32 index) {
+  return (index < ND_FACE_COUNT) ? g_faces[index].id : 0;
+}
+
+const char *nd_font_face_label(UINT32 index) {
+  return (index < ND_FACE_COUNT) ? g_faces[index].label : 0;
+}
+
+const char *nd_font_current_id(void) {
+  return (g_face_user != 0u) ? "user" : g_faces[g_face_index].id;
+}
+
+const char *nd_font_current_label(void) {
+  return (g_face_user != 0u) ? "User Font" : g_faces[g_face_index].label;
+}
+
+/* Case-insensitive, length-bounded compare used for config tokens. */
+static int font_id_eq(const char *a, UINT32 n, const char *b) {
+  UINT32 i = 0;
+
+  while (i < n && b[i] != '\0') {
+    char ca = font_lower(a[i]);
+    char cb = font_lower(b[i]);
+
+    if (ca != cb) {
+      return 0;
+    }
+    i++;
+  }
+  return i == n && b[i] == '\0';
+}
+
+int nd_font_select_index(UINT32 index) {
+  if (index >= ND_FACE_COUNT) {
+    return -1;
+  }
+  if (g_faces[index].kind == ND_FACE_OUTLINE) {
+    if (g_builtin_data == 0 || g_builtin_size < 64u) {
+      kputs("[FONT] built-in outline data is not present\n");
+      return -1;
+    }
+    if (nd_ttf_load_image_style(g_builtin_data, g_builtin_size,
+                                g_faces[index].label,
+                                g_faces[index].style) != 0) {
+      kputs("[FONT] built-in outline face failed to load\n");
+      return -1;
+    }
+  }
+  g_face_user = 0u;
+  g_face_index = index;
+  kputs("[FONT] active face ");
+  kputs(g_faces[index].id);
+  kputs(" (");
+  kputs(g_faces[index].label);
+  kputs("), A=");
+  kputs_hex(nd_char_adv('A', 1u));
+  kputs("px space=");
+  kputs_hex(nd_char_adv(' ', 1u));
+  kputs("px\n");
+  return 0;
+}
+
+int nd_font_select(const char *id) {
+  UINT32 i;
+
+  if (id == 0) {
+    return -1;
+  }
+  /* Trim ASCII whitespace at both ends so a config line with CR/LF or
+   * indentation selects the same face as the bare id. */
+  {
+    UINT32 start = 0;
+    UINT32 end = 0;
+
+    while (id[start] == ' ' || id[start] == '\t' || id[start] == '\r' ||
+           id[start] == '\n') {
+      start++;
+    }
+    while (id[start + end] != '\0') {
+      end++;
+    }
+    while (end > 0u && (id[start + end - 1u] == ' ' ||
+                        id[start + end - 1u] == '\t' ||
+                        id[start + end - 1u] == '\r' ||
+                        id[start + end - 1u] == '\n')) {
+      end--;
+    }
+    if (end == 0u) {
+      return -1;
+    }
+    if (font_id_eq(&id[start], end, "user") != 0) {
+      if (g_ttf_file == 0) {
+        return -1;
+      }
+      if (nd_ttf_load_image_style(g_ttf_file, g_ttf_size, g_ttf_name,
+                                  ND_TTF_STYLE_REGULAR) != 0) {
+        return -1;
+      }
+      g_face_user = 1u;
+      kputs("[FONT] active face user (");
+      kputs(g_ttf_name);
+      kputs(")\n");
+      return 0;
+    }
+    if (font_id_eq(&id[start], end, "legacy") != 0) {
+      return nd_font_select_index(ND_FACE_COMPACT);
+    }
+    for (i = 0; i < ND_FACE_COUNT; i++) {
+      if (font_id_eq(&id[start], end, g_faces[i].id) != 0) {
+        return nd_font_select_index(i);
+      }
+    }
+  }
+  return -1;
+}
+
+void nd_font_set_builtin_face(const UINT8 *data, UINT64 size) {
+  g_builtin_data = data;
+  g_builtin_size = size;
+}
+
+/* Read /Novus/fonts/font.cfg. Returns 1 when a valid choice was applied. */
+static int font_apply_config(struct novusfs_fs *fs) {
+  char   raw[64];
+  UINT32 ino;
+  UINT64 size = 0;
+  UINT16 mode = 0;
+  INT64  n;
+  UINT32 i;
+  UINT32 len;
+  UINT32 start = 0;
+  UINT32 end;
+
+  if (fs == 0) {
+    return 0;
+  }
+  ino = novusfs_lookup_path(fs, NOVUSFS_ROOT_INO, NVUS_FONT_CFG);
+  if (ino == 0) {
+    return 0;
+  }
+  if (novusfs_stat(fs, ino, &size, &mode) != 0 || size == 0 ||
+      size >= sizeof(raw)) {
+    kputs("[FONT] " NVUS_FONT_CFG ": invalid size, ignored\n");
+    return 0;
+  }
+  n = novusfs_read(fs, ino, 0, raw, size);
+  if (n < 0 || (UINT64)n != size) {
+    kputs("[FONT] " NVUS_FONT_CFG ": read failed, ignored\n");
+    return 0;
+  }
+  len = (UINT32)size;
+  raw[len] = '\0';
+  /* Stop at the first comment / newline / NUL. */
+  for (i = 0; i < len; i++) {
+    if (raw[i] == '#' || raw[i] == '\r' || raw[i] == '\n' ||
+        raw[i] == '\0') {
+      raw[i] = '\0';
+      len = i;
+      break;
+    }
+  }
+  while (start < len && (raw[start] == ' ' || raw[start] == '\t')) {
+    start++;
+  }
+  end = len;
+  while (end > start && (raw[end - 1u] == ' ' || raw[end - 1u] == '\t')) {
+    end--;
+  }
+  raw[end] = '\0';
+  if (end == start) {
+    return 0;
+  }
+  if (nd_font_select(&raw[start]) == 0) {
+    kputs("[FONT] " NVUS_FONT_CFG ": selected ");
+    kputs(nd_font_current_id());
+    kputs("\n");
+    return 1;
+  }
+  kputs("[FONT] " NVUS_FONT_CFG ": unknown face, using default\n");
+  return 0;
+}
+
+void nd_font_init_builtin(struct novusfs_fs *fs) {
+  static UINT8 listed;
+
+  if (listed == 0u) {
+    kputs("[FONT] built-in faces: sans, sans-bold, mono, mono-compact\n");
+    listed = 1u;
+  }
+  /* An explicit config file always wins, including over a user drop-in
+   * font, so a broken download cannot keep the chosen UI face away. */
+  if (font_apply_config(fs) != 0) {
+    return;
+  }
+  if (g_face_user != 0u) {
+    kputs("[FONT] user drop-in face active: ");
+    kputs(g_ttf_name);
+    kputs("\n");
+    return;
+  }
+  if (g_builtin_data != 0 && g_builtin_size >= 64u) {
+    if (nd_font_select_index(ND_FACE_SANS) == 0) {
+      return;
+    }
+  }
+  g_face_user = 0u;
+  g_face_index = ND_FACE_COMPACT;
+  kputs("[FONT] built-in outline unavailable, using Novus Mono Compact\n");
 }

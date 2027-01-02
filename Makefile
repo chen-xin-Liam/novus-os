@@ -351,7 +351,8 @@ endif
 
 # Assembly sources. Uppercase .S (case-sensitive) makes gcc run the C
 # preprocessor over the file first; gcc invokes the assembler itself.
-ASM_SRC := arch/x86_64/kernel/entry.S arch/x86_64/kernel/trap.S arch/x86_64/kernel/chkstk.S
+ASM_SRC := arch/x86_64/kernel/entry.S arch/x86_64/kernel/trap.S arch/x86_64/kernel/chkstk.S \
+           graphics/nd_font_builtin.S
 
 # Explicit module registry. Included after SRC/ASM_SRC are assembled and
 # before OBJS is derived, so ENABLE_* switches and per-module targets apply

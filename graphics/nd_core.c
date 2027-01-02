@@ -1474,7 +1474,7 @@ void nd_text_limit(nd_surface_t *s, INT32 x, INT32 y, const char *text,
       }
     }
     if (cp < 0x80u) {
-      draw_ascii(s, gx, y + (INT32)(cell - ND_GLYPH_H * scale), (UINT8)cp, c,
+      draw_ascii(s, gx, y + (INT32)(ND_BITMAP_ASCII_TOP * scale), (UINT8)cp, c,
                  scale);
     } else {
       UINT32       wide = 8u;

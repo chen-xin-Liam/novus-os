@@ -76,6 +76,9 @@
 #include "pe.h"
 /* M5: NovusDisplay and the GUI widget library. */
 #include "nd.h"
+/* Embedded default outline face, provided by graphics/nd_font_builtin.S. */
+extern const UINT8 g_nd_builtin_sans[];
+extern const UINT8 g_nd_builtin_sans_end[];
 #include "nd_input.h"
 #include "con.h"
 #include "fbcon.h"
@@ -822,8 +825,12 @@ static int adopt_live_root(void) {
         : status == NOVUSFS_MERKLE_MISMATCH ? "MISMATCH\n"
         : status == NOVUSFS_MERKLE_NOT_BUILT ? "NOT BUILT\n"
                                              : "UNREADABLE\n");
+  nd_font_set_builtin_face(g_nd_builtin_sans,
+                           (UINT64)(g_nd_builtin_sans_end -
+                                    g_nd_builtin_sans));
   nd_font_load_from(&g_livefs);
   (void)nd_font_load_ttf(&g_livefs);
+  nd_font_init_builtin(&g_livefs);
   nd_icon_init(&g_livefs);
   novusfs_set_root(&g_livefs);
   novus_timeline("live root");
@@ -1420,8 +1427,12 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * Then look for an outline face in /Novus/font: when one is present it
    * takes over drawing, and the bitmap table stays as the fallback for
    * codepoints that face does not cover. */
+  nd_font_set_builtin_face(g_nd_builtin_sans,
+                           (UINT64)(g_nd_builtin_sans_end -
+                                    g_nd_builtin_sans));
   nd_font_load_from(novusfs_root());
   (void)nd_font_load_ttf(novusfs_root());
+  nd_font_init_builtin(novusfs_root());
   /* Shell icons: the built-in ICO set is in the loader already; telling
    * the decoder where the system partition is lets a user icon dropped
    * into /Novus/icons override one of them. */
