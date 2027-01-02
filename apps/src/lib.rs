@@ -39,6 +39,7 @@ pub mod charset;
 pub mod inflate;
 pub mod url;
 pub mod tzfmt;
+pub mod pkgdep;
 pub mod svc;
 pub mod fs;
 pub mod sinfo;

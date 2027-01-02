@@ -20,6 +20,8 @@
 pub mod archive;
 #[path = "../apps/src/fs.rs"]
 pub mod fs;
+#[path = "../apps/src/pkgdep.rs"]
+pub mod pkgdep;
 #[path = "../apps/src/ipc.rs"]
 pub mod ipc;
 #[path = "../apps/src/novusd_proto.rs"]
@@ -1609,6 +1611,7 @@ fn main() {
     test_shell_posix_688_awk_find_test_ps_return(&mut h);
     test_shell_posix_689_awk_flow_readonly_help(&mut h);
     test_shell_posix_690_export_readonly_awk_find_getconf(&mut h);
+    test_shell_posix_703_pkg_manager(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -25635,4 +25638,251 @@ fn test_shell_posix_690_export_readonly_awk_find_getconf(h: &mut Harness) {
         "getconf: Unrecognized variable 'NOPE'\nrc=1\n");
     h.expect_out("n690.getconf.noargs", "getconf >/dev/null 2>&1; echo rc=$?", "rc=2\n");
     h.expect_out("n690.getconf.bad_opt", "getconf -x >/dev/null 2>&1; echo rc=$?", "rc=2\n");
+}
+
+// ---- Round 703: software package dependency resolver / auto-pull / conflicts ----
+fn put_le16(v: &mut Vec<u8>, x: u16) {
+    v.push((x & 0xff) as u8);
+    v.push((x >> 8) as u8);
+}
+
+fn put_le32(v: &mut Vec<u8>, x: u32) {
+    v.push((x & 0xff) as u8);
+    v.push(((x >> 8) & 0xff) as u8);
+    v.push(((x >> 16) & 0xff) as u8);
+    v.push(((x >> 24) & 0xff) as u8);
+}
+
+fn make_nup(name: &str, ver: &str, release: u32, deps: &[&str], files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut manifest = String::new();
+    manifest.push_str("[Package]\nName=");
+    manifest.push_str(name);
+    manifest.push_str("\nVersion=");
+    manifest.push_str(ver);
+    manifest.push_str("\nRelease=");
+    manifest.push_str(&release.to_string());
+    manifest.push_str("\nArch=x86_64\nSummary=test package ");
+    manifest.push_str(name);
+    manifest.push_str("\nLicense=GPLv2\nCategory=Test\n\n[Dependencies]\n");
+    for (i, d) in deps.iter().enumerate() {
+        manifest.push_str(&format!("Dep{}={}\n", i + 1, d));
+    }
+    manifest.push_str("\n[Files]\n");
+    for (i, (p, _)) in files.iter().enumerate() {
+        manifest.push_str(&format!("File{}={}\n", i + 1, p));
+    }
+    let mbytes = manifest.as_bytes();
+    let table_off = 64 + mbytes.len();
+    let mut path_blob = Vec::new();
+    for (p, _) in files {
+        path_blob.extend_from_slice(p.as_bytes());
+    }
+    let data_off = table_off + files.len() * 16 + path_blob.len();
+    let mut data = Vec::new();
+    let mut entries = Vec::new();
+    for (p, bytes) in files {
+        let off = data_off + data.len();
+        data.extend_from_slice(bytes);
+        entries.push((off as u32, bytes.len() as u32, p.len() as u16));
+        let _ = p;
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"NUP!");
+    put_le16(&mut out, 1);
+    put_le16(&mut out, 0);
+    put_le32(&mut out, 64);
+    put_le32(&mut out, mbytes.len() as u32);
+    put_le32(&mut out, table_off as u32);
+    put_le16(&mut out, files.len() as u16);
+    put_le16(&mut out, 0);
+    put_le32(&mut out, data.len() as u32);
+    put_le32(&mut out, 0);
+    put_le32(&mut out, 0);
+    while out.len() < 64 {
+        out.push(0);
+    }
+    out.extend_from_slice(mbytes);
+    for (off, size, plen) in entries {
+        put_le32(&mut out, off);
+        put_le32(&mut out, size);
+        put_le32(&mut out, size);
+        put_le16(&mut out, plen);
+        out.push(0); // compression: stored
+        out.push(0);
+    }
+    out.extend_from_slice(&path_blob);
+    out.extend_from_slice(&data);
+    out
+}
+
+fn test_shell_posix_703_pkg_manager(h: &mut Harness) {
+    h.sh = Shell::new(0);
+    let _ = h.run("rm -rf /ProgramData/NovusApps /repo703 /local703");
+    let _ = h.run("mkdir -p /ProgramData/NovusApps");
+
+    let core15 = make_nup("libcore", "1.5.0", 1, &[], &[("/Novus/lib/libcore.txt", b"core15")]);
+    let core21 = make_nup("libcore", "2.1.0", 2, &[], &[("/Novus/lib/libcore.txt", b"core21")]);
+    let libui = make_nup(
+        "libui",
+        "1.0.0",
+        1,
+        &["libcore >= 2.0.0"],
+        &[("/Novus/lib/libui.txt", b"ui")],
+    );
+    let app = make_nup(
+        "app",
+        "2.0.0",
+        1,
+        &["libui >= 1.0.0"],
+        &[("/Novus/bin/app.nuc", b"app-binary")],
+    );
+    let newapp = make_nup(
+        "newapp",
+        "1.0.0",
+        1,
+        &["libcore >= 2.0.0"],
+        &[("/Novus/bin/newapp.nuc", b"newapp")],
+    );
+    let legacyapp = make_nup(
+        "legacyapp",
+        "1.0.0",
+        1,
+        &["libcore < 2.0.0"],
+        &[("/Novus/bin/legacyapp.nuc", b"legacy")],
+    );
+    let localapp = make_nup(
+        "localapp",
+        "1.0.0",
+        1,
+        &["libcore >= 2.0.0"],
+        &[("/Novus/bin/localapp.nuc", b"localapp")],
+    );
+    let badpath = make_nup(
+        "badpath",
+        "1.0.0",
+        1,
+        &[],
+        &[("/Novus/bin/../evil", b"bad")],
+    );
+
+    sys::vfs::put_file("/repo703/libcore-1.5.0.nup", &core15);
+    sys::vfs::put_file("/repo703/libcore-2.1.0.nup", &core21);
+    sys::vfs::put_file("/repo703/libui-1.0.0.nup", &libui);
+    sys::vfs::put_file("/repo703/app-2.0.0.nup", &app);
+    sys::vfs::put_file("/repo703/newapp-1.0.0.nup", &newapp);
+    sys::vfs::put_file("/repo703/legacyapp-1.0.0.nup", &legacyapp);
+    sys::vfs::put_file("/repo703/badpath-1.0.0.nup", &badpath);
+    sys::vfs::put_file("/local703/localapp-1.0.0.nup", &localapp);
+    sys::vfs::put_file(
+        "/ProgramData/NovusApps/repo.conf",
+        b"Repo=/repo703\n",
+    );
+
+    /* Builtins are registered and have help topics. */
+    h.expect_out("p703.help.pkg", "help novus-pkg | head -n 1", "Usage: novus-pkg install [--dry-run] [--repo DIR] [--drop NAME] [--pin NAME=VER] SPEC...\n");
+    h.expect_out("p703.help.install", "help novus-install | head -n 1", "Usage: novus-install [--dry-run] [--repo DIR] [--pin NAME=VER] FILE.nup\n");
+    h.expect_out("p703.help.remove", "help novus-remove | head -n 1", "Usage: novus-remove [--force] NAME...\n");
+    h.expect_out("p703.which", "which novus-pkg", "novus-pkg is a shell builtin\n");
+
+    /* Catalog scan/search/info from the default repo.conf. */
+    h.expect_out("p703.search.hit", "novus-pkg search libcore | sort",
+        "libcore 1.5.0 r1 - test package libcore\nlibcore 2.1.0 r2 - test package libcore\n");
+    let (rc, out) = h.run("novus-pkg info app");
+    h.check("p703.info", rc == 0 && out.contains("Available: 2.0.0 x86_64 release 1")
+        && out.contains("Dependencies:") && out.contains("  libui >=1.0.0\n")
+        && out.contains("File: app-2.0.0.nup"), &format!("rc={} out={:?}", rc, out));
+    h.expect("p703.info.missing", "novus-pkg info ghost; echo rc=$?",
+        0, "novus-pkg: 未找到软件包 ghost\nrc=1\n");
+
+    /* Dry-run resolves transitive dependencies in dependency-first order. */
+    let (rc, out) = h.run("novus-pkg resolve app");
+    h.check("p703.resolve.rc", rc == 0, &format!("rc={} out={:?}", rc, out));
+    h.check("p703.resolve.order", out.contains("1. [安装] libcore 2.1.0")
+        && out.contains("2. [安装] libui 1.0.0") && out.contains("3. [安装] app 2.0.0"),
+        &out);
+    h.check("p703.resolve.nofiles", !sys::vfs::exists("/Novus/lib/libcore.txt") && !sys::vfs::exists("/ProgramData/NovusApps/cache/libcore-2.1.0.nup"),
+        "dry-run wrote files");
+
+    /* Install app: automatically pulls and installs libcore + libui + app. */
+    let (rc, out) = h.run("novus-pkg install app");
+    h.check("p703.install.rc", rc == 0, &format!("rc={} out={:?}", rc, out));
+    h.check("p703.install.pull_cache", out.contains("拉取 libcore-2.1.0.nup -> /ProgramData/NovusApps/cache/libcore-2.1.0.nup")
+        && sys::vfs::exists("/ProgramData/NovusApps/cache/libcore-2.1.0.nup"),
+        &out);
+    h.check("p703.install.extracted",
+        sys::vfs::get_file("/Novus/lib/libcore.txt").as_deref() == Some(&b"core21"[..])
+            && sys::vfs::get_file("/Novus/lib/libui.txt").as_deref() == Some(&b"ui"[..])
+            && sys::vfs::get_file("/Novus/bin/app.nuc").as_deref() == Some(&b"app-binary"[..]),
+        "files not extracted correctly");
+    let db = sys::vfs::get_file("/ProgramData/NovusApps/packages/app.nupdb").unwrap_or_default();
+    let dbt = String::from_utf8_lossy(&db);
+    h.check("p703.install.db", dbt.contains("Name=app\n") && dbt.contains("Version=2.0.0\n")
+        && dbt.contains("File1=/Novus/bin/app.nuc\n"), &dbt);
+    let (rc, out) = h.run("novus-pkg list");
+    h.check("p703.list.installed", rc == 0 && out.contains("app 2.0.0\n")
+        && out.contains("libcore 2.1.0\n") && out.contains("libui 1.0.0\n"), &out);
+    let (rc, out) = h.run("novus-pkg check");
+    h.check("p703.check.ok", rc == 0 && out.contains("依赖检查通过：3 个已安装软件包依赖均满足。"), &format!("rc={} out={:?}", rc, out));
+
+    /* Already satisfied install is a no-op (keeps installed packages). */
+    let (rc, out) = h.run("novus-pkg install app");
+    h.check("p703.install.idempotent", rc == 0 && out.contains("无需安装") && out.contains("已安装且满足 3 个包"),
+        &format!("rc={} out={:?}", rc, out));
+
+    /* Versions conflict: both roots cannot be installed together. */
+    let (rc, out) = h.run("novus-pkg resolve newapp legacyapp");
+    h.check("p703.conflict.rc", rc == 1, &format!("rc={} out={:?}", rc, out));
+    h.check("p703.conflict.msg", out.contains("依赖解析失败（版本冲突）：libcore")
+        && out.contains("newapp 要求 libcore >=2.0.0")
+        && out.contains("legacyapp 要求 libcore <2.0.0")
+        && out.contains("仓库可用版本：2.1.0, 1.5.0")
+        && out.contains("处理方案：")
+        && out.contains("novus-pkg install newapp --drop legacyapp")
+        && out.contains("novus-pkg install legacyapp --drop newapp"),
+        &out);
+    h.expect_rc("p703.conflict.suggested_works", "novus-pkg resolve newapp --drop legacyapp", 0);
+    h.expect_rc("p703.pin.conflict", "novus-pkg resolve app --pin libcore=1.5.0", 1);
+    h.expect_rc("p703.pin.ok", "novus-pkg resolve app --pin libcore=2.1.0", 0);
+
+    /* Installed package conflict: never silently downgrades libcore 2.1.0. */
+    let (rc, out) = h.run("novus-pkg resolve legacyapp");
+    h.check("p703.installed_conflict", rc == 1
+        && out.contains("已安装版本：2.1.0")
+        && out.contains("移除已安装的冲突版本 libcore：novus-remove libcore")
+        && out.contains("novus-pkg install legacyapp --pin libcore=1.5.0") == false,
+        &out);
+
+    /* Reverse dependency protection on remove. */
+    let (rc, out) = h.run("novus-remove libui");
+    h.check("p703.remove.reverse_block", rc == 1 && out.contains("无法移除 libui：已安装的 app 依赖它"),
+        &format!("rc={} out={:?}", rc, out));
+    let (rc, out) = h.run("novus-remove app");
+    h.check("p703.remove.app", rc == 0 && out.contains("已移除 app 2.0.0（删除 1 个文件）")
+        && !sys::vfs::exists("/Novus/bin/app.nuc") && !sys::vfs::exists("/ProgramData/NovusApps/packages/app.nupdb"),
+        &format!("rc={} out={:?}", rc, out));
+    h.expect_rc("p703.remove.libui_after_app", "novus-remove libui", 0);
+    h.expect_rc("p703.remove.libcore_after_ui", "novus-remove libcore", 0);
+
+    /* Local novus-install pulls missing dependencies automatically. */
+    let _ = h.run("rm -f /ProgramData/NovusApps/cache/libcore-2.1.0.nup");
+    let (rc, out) = h.run("novus-install --dry-run /local703/localapp-1.0.0.nup");
+    h.check("p703.local_dry", rc == 0 && out.contains("依赖解析结果（dry-run）")
+        && !sys::vfs::exists("/ProgramData/NovusApps/cache/libcore-2.1.0.nup")
+        && !sys::vfs::exists("/Novus/bin/localapp.nuc"), &out);
+    let (rc, out) = h.run("novus-install /local703/localapp-1.0.0.nup");
+    h.check("p703.local_install.rc", rc == 0, &format!("rc={} out={:?}", rc, out));
+    h.check("p703.local_install.pull", out.contains("拉取 libcore-2.1.0.nup")
+        && out.contains("安装本地包 localapp 1.0.0"),
+        &out);
+    h.check("p703.local_install.files",
+        sys::vfs::get_file("/Novus/bin/localapp.nuc").as_deref() == Some(&b"localapp"[..])
+            && sys::vfs::exists("/ProgramData/NovusApps/packages/localapp.nupdb"),
+        "local package files missing");
+    h.expect_rc("p703.cleanup_local", "novus-remove --force localapp", 0);
+    h.expect_rc("p703.cleanup_core", "novus-remove --force libcore", 0);
+
+    /* Malformed/traversal package is rejected before writing anything. */
+    let (rc, out) = h.run("novus-install --repo /repo703 /repo703/badpath-1.0.0.nup");
+    h.check("p703.badpath.reject", rc == 1 && out.contains("目标路径非法")
+        && !sys::vfs::exists("/Novus/bin/evil"), &format!("rc={} out={:?}", rc, out));
 }

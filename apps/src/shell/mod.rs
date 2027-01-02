@@ -26,6 +26,7 @@ mod search;
 pub mod parse;
 pub mod path;
 pub mod update;
+pub mod pkg;
 pub mod crypto;
 mod wcwidth;
 mod cut;

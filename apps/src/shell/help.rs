@@ -53,6 +53,26 @@ pub(super) const TOPICS: &[(&str, &str)] = &[
         Use cp to another disk, then cmp SOURCE COPY to compare.\n\
         Close open files and use umount PATH before disconnecting.\n\
         Live files can disappear after reboot.\n"),
+    ("novus-pkg", "Usage: novus-pkg install [--dry-run] [--repo DIR] [--drop NAME] [--pin NAME=VER] SPEC...
+       novus-pkg resolve [OPTIONS] SPEC...
+       novus-pkg list
+       novus-pkg info NAME
+       novus-pkg search [TERM]
+       novus-pkg check
+       novus-pkg remove [--force] NAME...
+Software package manager with dependency resolution and automatic repository pull.
+SPEC is NAME, NAME@VERSION or NAME>=VERSION. Repositories are directories of .nup files
+listed as Repo= lines in /ProgramData/NovusApps/repo.conf (default /ProgramData/NovusApps/repo).
+Missing dependencies are resolved and pulled into /ProgramData/NovusApps/cache; version
+conflicts print every competing requirement plus executable resolution commands.
+"),
+    ("novus-install", "Usage: novus-install [--dry-run] [--repo DIR] [--pin NAME=VER] FILE.nup
+Install a NUP package and automatically pull missing dependencies from the repository.
+"),
+    ("novus-remove", "Usage: novus-remove [--force] NAME...
+Remove installed NUP packages and their recorded files. Refuses to break installed
+dependents unless --force is given.
+"),
     ("install", "Usage: install [--dry-run] FILE.exe\nCopy one PE32 (x86) or PE32+ (x64) application into /Program Files/WinApps without overwriting.\nWith --dry-run, show the destination and byte count without writing files.\n"),
     ("uninstall", "Usage: uninstall NAME.exe\nRemove a single file from WinApps. Leave user data in place.\n"),
     ("top", "Usage: top [-n 1..60]\nShow 3 task snapshots by default. CPU% needs two samples of the same PID.\n"),
