@@ -1188,7 +1188,8 @@ static void sys_session(trap_frame_t *f) {
     return;
   }
   rc = session_handle(&req, t->pid);
-  if (rc >= 0 && req.op == SESSION_OP_WHOAMI) {
+  if (rc >= 0 && (req.op == SESSION_OP_WHOAMI ||
+                  req.op == SESSION_OP_USER_AT)) {
     (void)user_copy(t->cr3, f->rdi, &req, sizeof(req), 1);
   }
   memset(&req, 0, sizeof(req));

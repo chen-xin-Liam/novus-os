@@ -33,6 +33,7 @@
 #include "nwm.h"
 #include "novus/usb.h"
 #include "nwm_proto.h"
+#include "session.h"
 #include "power.h"
 #include "mountcfg.h"
 #if CONFIG_NOVUS_DWM
@@ -3106,6 +3107,65 @@ static void route(const nd_event_t *ev) {
 
   g_mouse_x = ev->x;
   g_mouse_y = ev->y;
+
+  /* Lock screen input isolation: while the session is locked or switching
+   * user, only the session manager window may receive keys or client-area
+   * pointer events. Shell overlays, desktop widgets and every other window
+   * (including their caption buttons) are ignored, and global shortcuts do
+   * not fire. */
+  if (session_locked()) {
+    task_t *st = sched_find_name("session");
+    UINT64 spid = st != NULL ? st->pid : 0u;
+    int sidx = -1;
+    UINT32 i;
+
+    for (i = 0; i < NWM_MAX_WINDOWS; i++) {
+      if (g_wins[i].used != 0u && spid != 0u && g_wins[i].owner == spid) {
+        sidx = (int)i;
+        break;
+      }
+    }
+    if (ev->type == ND_EV_MOUSE_MOVE) {
+      nd_cursor_set(ev->x, ev->y);
+      return;
+    }
+    if (sidx < 0) return;
+    if (g_capture >= 0 &&
+        (g_wins[g_capture].used == 0u || g_wins[g_capture].owner != spid)) {
+      g_capture = -1;
+    }
+    g_rsz = -1;
+    g_drag = -1;
+    g_drag_max = -1;
+    g_swallow_up = 0u;
+    if (g_wins[sidx].state == 1u) {
+      g_wins[sidx].state = 0u;
+      damage_frame(g_wins[sidx].rect);
+    }
+    if (g_focus != sidx) focus_set(sidx);
+    z_raise(sidx);
+    if (ev->type == ND_EV_KEY) {
+      deliver_key(&g_wins[sidx], ev);
+      return;
+    }
+    if (ev->type == ND_EV_MOUSE_DOWN || ev->type == ND_EV_WHEEL) {
+      if (hit_test(ev->x, ev->y) == sidx &&
+          ev->y >= g_wins[sidx].rect.y + NWM_TITLE_H) {
+        caption_click_forget();
+        g_capture = sidx;
+        deliver_mouse(&g_wins[sidx], ev);
+      }
+      return;
+    }
+    if (ev->type == ND_EV_MOUSE_UP) {
+      if (g_capture == sidx && g_wins[sidx].used != 0u) {
+        g_capture = -1;
+        deliver_mouse(&g_wins[sidx], ev);
+      }
+      return;
+    }
+    return;
+  }
 
   /* B-33 (second half): a release whose press was consumed by a caption
    * button belongs to nobody, and that has to be decided before anything

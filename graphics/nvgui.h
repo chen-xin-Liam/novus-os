@@ -103,8 +103,9 @@ typedef enum {
 } ng_type_t;
 
 /* Context menu items are fixed-size static tables: no allocation in the
- * input path. Large enough for rich desktop/application context menus. */
-#define NG_MENU_MAX 20u
+ * input path. Large enough for rich desktop/application context menus
+ * (the desktop menu carries 22 entries after the session actions). */
+#define NG_MENU_MAX 24u
 #define NG_MENU_DISABLED 0x01u
 #define NG_MENU_DANGER   0x02u
 #define NG_MENU_SEPARATOR 0x04u
