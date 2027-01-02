@@ -596,6 +596,146 @@ static void req_netdevs(const ipc_msg_t *m) {
   answer(m, SYSINFO_RSP_NET, &out, sizeof(out));
 }
 
+/* ---- network diagnostics: ARP, route table, route cache ---------------- */
+
+static void req_netdiag(const ipc_msg_t *m) {
+  sysinfo_netdiag_req_t q;
+  sysinfo_netdiag_rsp_t r;
+  UINT32 i;
+
+  for (i = 0; i < sizeof(r); i++) {
+    ((UINT8 *)&r)[i] = 0;
+  }
+  if (m->hdr.len < sizeof(q)) {
+    r.op = 0;
+    r.status = SYSINFO_NETDIAG_BAD_REQ;
+    answer(m, SYSINFO_RSP_NETDIAG, &r, sizeof(r));
+    return;
+  }
+  memcpy(&q, m->payload, sizeof(q));
+  r.op = q.op;
+  r.status = SYSINFO_NETDIAG_OK;
+
+  switch (q.op) {
+  case SYSINFO_NETDIAG_OP_ARP: {
+    net_arp_info_t a[NET_ARP_SLOTS];
+    UINT32 total = net_arp_snapshot(a, NET_ARP_SLOTS);
+
+    if (q.offset > total) {
+      r.status = SYSINFO_NETDIAG_BAD_OFFSET;
+      break;
+    }
+    r.total = (UINT16)total;
+    for (i = 0; i < SYSINFO_NETDIAG_RECS && q.offset + i < total; i++) {
+      const net_arp_info_t *src = &a[q.offset + i];
+      sysinfo_netdiag_arp_t e;
+      UINT32 k;
+
+      for (k = 0; k < sizeof(e); k++) {
+        ((UINT8 *)&e)[k] = 0;
+      }
+      e.ip = src->ip;
+      for (k = 0; k < 6u; k++) {
+        e.mac[k] = src->mac[k];
+      }
+      e.flags = src->flags;
+      e.age_ms = src->age_ms;
+      e.ttl_ms = src->ttl_ms;
+      e.hits = src->hits;
+      e.slot = src->slot;
+      memcpy(r.rec + i * SYSINFO_NETDIAG_REC_SIZE, &e, sizeof(e));
+      r.n++;
+    }
+    break;
+  }
+  case SYSINFO_NETDIAG_OP_ROUTES:
+  case SYSINFO_NETDIAG_OP_RCACHE: {
+    net_route_info_t a[NET_ROUTE_CACHE_SLOTS];
+    UINT32 cap = (q.op == SYSINFO_NETDIAG_OP_ROUTES) ? NET_ROUTE_MAX :
+                 NET_ROUTE_CACHE_SLOTS;
+    UINT32 total;
+
+    if (cap > NET_ROUTE_CACHE_SLOTS) {
+      cap = NET_ROUTE_CACHE_SLOTS;
+    }
+    total = (q.op == SYSINFO_NETDIAG_OP_ROUTES)
+                ? net_route_snapshot(a, cap)
+                : net_route_cache_snapshot(a, cap);
+    if (q.offset > total) {
+      r.status = SYSINFO_NETDIAG_BAD_OFFSET;
+      break;
+    }
+    r.total = (UINT16)total;
+    for (i = 0; i < SYSINFO_NETDIAG_RECS && q.offset + i < total; i++) {
+      const net_route_info_t *src = &a[q.offset + i];
+      sysinfo_netdiag_route_t e;
+      UINT32 k;
+
+      for (k = 0; k < sizeof(e); k++) {
+        ((UINT8 *)&e)[k] = 0;
+      }
+      e.dest = src->dest;
+      e.mask = src->mask;
+      e.gateway = src->gateway;
+      e.metric = src->metric;
+      e.flags = src->flags;
+      e.age_ms = src->age_ms;
+      e.hits = src->hits;
+      copy_str(e.iface, sizeof(e.iface), src->iface);
+      e.prefix = src->prefix;
+      memcpy(r.rec + i * SYSINFO_NETDIAG_REC_SIZE, &e, sizeof(e));
+      r.n++;
+    }
+    break;
+  }
+  case SYSINFO_NETDIAG_OP_FLUSH_ARP: {
+    UINT32 cleared = net_arp_flush();
+
+    r.total = (UINT16)(cleared > 0xFFFFu ? 0xFFFFu : cleared);
+    break;
+  }
+  case SYSINFO_NETDIAG_OP_FLUSH_ROUTE: {
+    UINT32 cleared = net_route_flush();
+
+    r.total = (UINT16)(cleared > 0xFFFFu ? 0xFFFFu : cleared);
+    break;
+  }
+  case SYSINFO_NETDIAG_OP_STATS: {
+    net_diag_stats_t s;
+    sysinfo_netdiag_stats_t e;
+
+    net_diag_stats(&s);
+    for (i = 0; i < sizeof(e); i++) {
+      ((UINT8 *)&e)[i] = 0;
+    }
+    e.arp_entries = s.arp_entries;
+    e.arp_capacity = s.arp_capacity;
+    e.arp_hits = s.arp_hits;
+    e.arp_misses = s.arp_misses;
+    e.arp_learns = s.arp_learns;
+    e.arp_expired = s.arp_expired;
+    e.arp_evictions = s.arp_evictions;
+    e.arp_flushes = s.arp_flushes;
+    e.route_entries = s.route_entries;
+    e.route_capacity = s.route_capacity;
+    e.route_cache_entries = s.route_cache_entries;
+    e.route_cache_capacity = s.route_cache_capacity;
+    e.route_hits = s.route_hits;
+    e.route_misses = s.route_misses;
+    e.route_flushes = s.route_flushes;
+    e.route_rebuilds = s.route_rebuilds;
+    e.route_generation = s.route_generation;
+    memcpy(r.rec, &e, sizeof(e));
+    r.n = 1;
+    break;
+  }
+  default:
+    r.status = SYSINFO_NETDIAG_BAD_OP;
+    break;
+  }
+  answer(m, SYSINFO_RSP_NETDIAG, &r, sizeof(r));
+}
+
 static void req_ping(const ipc_msg_t *m) {
   UINT32 ip = 0;
   INT32  rc;
@@ -1210,6 +1350,9 @@ static void handle(const ipc_msg_t *m) {
     break;
   case SYSINFO_REQ_NETDEVS:
     req_netdevs(m);
+    break;
+  case SYSINFO_REQ_NETDIAG:
+    req_netdiag(m);
     break;
   case SYSINFO_REQ_PING:
     req_ping(m);

@@ -166,17 +166,19 @@ int net_send_frame(const UINT8 *frame, UINT32 len) {
  * recovered. Lookup now leaves the age alone, so a stale mapping dies on its
  * own and the next send re-ARPs.
  */
-#define ARP_TTL_TICKS 3000u /* 30 s at 100 Hz */
-#define ARP_SLOTS     8
+#define ARP_TTL_TICKS (NET_ARP_TTL_MS / 10u) /* 30 s at 100 Hz */
+#define ARP_SLOTS     NET_ARP_SLOTS
 
 typedef struct {
   UINT32 ip;
   UINT8  mac[6];
   UINT8  valid;
   UINT32 age;   /* tick of the last packet that taught us this mapping */
+  UINT32 hits;  /* successful lookups since this mapping was learned */
 } arp_entry_t;
 
-static arp_entry_t g_arp[ARP_SLOTS];
+static arp_entry_t      g_arp[ARP_SLOTS];
+static net_diag_stats_t g_diag;
 static UINT32      g_arp_log;
 static UINT32      g_arp_req_log;  /* how many request lines were printed */
 static UINT32      g_arp_exp_log;  /* how many expiry lines were printed */
@@ -194,6 +196,10 @@ int net_arp_lookup(UINT32 ip, UINT8 *mac) {
       /* Over-age but net_arp_tick() has not swept it yet: a miss, so expiry
        * does not depend on how promptly the tick runs. */
       g_arp[i].valid = 0;
+      if (g_diag.arp_entries > 0u) {
+        g_diag.arp_entries--;
+      }
+      g_diag.arp_expired++;
       continue;
     }
     if (mac != 0) {
@@ -202,8 +208,11 @@ int net_arp_lookup(UINT32 ip, UINT8 *mac) {
         mac[k] = g_arp[i].mac[k];
       }
     }
+    g_arp[i].hits++;
+    g_diag.arp_hits++;
     return 1;
   }
+  g_diag.arp_misses++;
   return 0;
 }
 
@@ -273,6 +282,7 @@ static void arp_learn(UINT32 ip, const UINT8 *mac, UINT8 from_reply) {
   }
   if (slot < 0) {
     slot = arp_evict_slot();
+    g_diag.arp_evictions++;
   }
   if (g_arp_log < 6u) {
     g_arp_log++;
@@ -280,9 +290,14 @@ static void arp_learn(UINT32 ip, const UINT8 *mac, UINT8 from_reply) {
     kputs_hex(ip);
     kputs("\n");
   }
+  if (!g_arp[slot].valid) {
+    g_diag.arp_entries++;
+  }
+  g_diag.arp_learns++;
   g_arp[slot].ip = ip;
   g_arp[slot].valid = 1;
   g_arp[slot].age = sched_ticks();
+  g_arp[slot].hits = 0;
   for (i = 0; i < 6; i++) {
     g_arp[slot].mac[i] = mac[i];
   }
@@ -392,8 +407,406 @@ void net_arp_tick(void) {
         kputs("\n");
       }
       g_arp[i].valid = 0;
+      if (g_diag.arp_entries > 0u) {
+        g_diag.arp_entries--;
+      }
+      g_diag.arp_expired++;
     }
   }
+}
+
+UINT32 net_arp_snapshot(net_arp_info_t *out, UINT32 max) {
+  UINT32 now = sched_ticks();
+  UINT32 count = 0;
+  int    i;
+
+  for (i = 0; i < ARP_SLOTS; i++) {
+    UINT32 age;
+    net_arp_info_t *e;
+
+    if (!g_arp[i].valid) {
+      continue;
+    }
+    age = now - g_arp[i].age;
+    if (age > ARP_TTL_TICKS) {
+      g_arp[i].valid = 0;
+      if (g_diag.arp_entries > 0u) {
+        g_diag.arp_entries--;
+      }
+      g_diag.arp_expired++;
+      continue;
+    }
+    if (out != 0 && count < max) {
+      UINT32 k;
+
+      e = &out[count];
+      e->ip = g_arp[i].ip;
+      for (k = 0; k < 6u; k++) {
+        e->mac[k] = g_arp[i].mac[k];
+      }
+      e->flags = NET_ARP_FLAG_VALID;
+      if (g_cfg.gw != 0u && g_arp[i].ip == g_cfg.gw) {
+        e->flags |= NET_ARP_FLAG_GATEWAY;
+      }
+      e->pad = 0;
+      e->age_ms = age * 10u;
+      e->ttl_ms = ARP_TTL_TICKS * 10u;
+      e->hits = g_arp[i].hits;
+      e->slot = (UINT32)i;
+    }
+    count++;
+  }
+  return count;
+}
+
+UINT32 net_arp_flush(void) {
+  UINT32 cleared = 0;
+  int    i;
+
+  for (i = 0; i < ARP_SLOTS; i++) {
+    if (g_arp[i].valid) {
+      g_arp[i].valid = 0;
+      g_arp[i].hits = 0;
+      cleared++;
+    }
+  }
+  if (g_diag.arp_entries >= cleared) {
+    g_diag.arp_entries -= cleared;
+  } else {
+    g_diag.arp_entries = 0;
+  }
+  g_diag.arp_flushes++;
+  if (cleared != 0u) {
+    kputs("[NET] arp cache flushed count=");
+    kputs_dec(cleared);
+    kputs("\n");
+  }
+  return cleared;
+}
+
+/* ---- routing table and next-hop cache ---------------------------------- */
+
+#define ROUTE_CACHE_TTL_TICKS (NET_ROUTE_CACHE_TTL_MS / 10u)
+
+typedef struct {
+  UINT8  valid;
+  UINT32 dest;
+  UINT32 mask;
+  UINT32 gateway;
+  UINT32 metric;
+  UINT32 flags;
+  UINT8  prefix;
+  char   iface[12];
+} route_entry_t;
+
+typedef struct {
+  UINT8  valid;
+  UINT32 dst;
+  UINT32 gateway;
+  UINT32 mask;
+  UINT32 metric;
+  UINT32 flags;
+  UINT32 age;  /* tick when this decision was cached */
+  UINT32 hits;
+  UINT8  prefix;
+  char   iface[12];
+} route_cache_entry_t;
+
+static route_entry_t       g_routes[NET_ROUTE_MAX];
+static route_cache_entry_t g_rcache[NET_ROUTE_CACHE_SLOTS];
+static UINT32              g_route_count;
+static UINT32              g_route_generation;
+
+static void route_name_copy(char *dst, UINT32 cap, const char *src) {
+  UINT32 i = 0;
+
+  if (cap == 0u) {
+    return;
+  }
+  while (i + 1u < cap && src != 0 && src[i] != '\0') {
+    dst[i] = src[i];
+    i++;
+  }
+  dst[i] = '\0';
+}
+
+static UINT8 mask_prefix(UINT32 mask) {
+  UINT8 n = 0;
+  UINT32 bits = mask;
+
+  while (bits != 0u) {
+    n = (UINT8)(n + (bits & 1u));
+    bits >>= 1;
+  }
+  return n;
+}
+
+static void route_cache_clear(void) {
+  UINT32 i;
+  for (i = 0; i < NET_ROUTE_CACHE_SLOTS; i++) {
+    g_rcache[i].valid = 0;
+    g_rcache[i].hits = 0;
+  }
+  g_diag.route_cache_entries = 0;
+}
+
+void net_route_rebuild(void) {
+  const char *ifname = (g_active != 0) ? g_active->name : "";
+
+  g_route_count = 0;
+  route_cache_clear();
+  g_route_generation++;
+  g_diag.route_generation = g_route_generation;
+  g_diag.route_rebuilds++;
+
+  if (g_active == 0) {
+    return;
+  }
+  if (g_cfg.ip != 0u && g_cfg.mask != 0u) {
+    route_entry_t *r = &g_routes[g_route_count++];
+
+    r->valid = 1;
+    r->dest = g_cfg.ip & g_cfg.mask;
+    r->mask = g_cfg.mask;
+    r->gateway = 0;
+    r->metric = 0;
+    r->flags = NET_ROUTE_FLAG_UP | NET_ROUTE_FLAG_CONNECTED;
+    r->prefix = mask_prefix(r->mask);
+    route_name_copy(r->iface, sizeof(r->iface), ifname);
+  }
+  if (g_cfg.gw != 0u && g_route_count < NET_ROUTE_MAX) {
+    route_entry_t *r = &g_routes[g_route_count++];
+
+    r->valid = 1;
+    r->dest = 0;
+    r->mask = 0;
+    r->gateway = g_cfg.gw;
+    r->metric = 100;
+    r->flags = NET_ROUTE_FLAG_UP | NET_ROUTE_FLAG_DEFAULT;
+    r->prefix = 0;
+    route_name_copy(r->iface, sizeof(r->iface), ifname);
+  }
+}
+
+UINT32 net_route_flush(void) {
+  UINT32 cleared = 0;
+  UINT32 i;
+
+  for (i = 0; i < NET_ROUTE_CACHE_SLOTS; i++) {
+    if (g_rcache[i].valid) {
+      g_rcache[i].valid = 0;
+      g_rcache[i].hits = 0;
+      cleared++;
+    }
+  }
+  g_diag.route_cache_entries = 0;
+  g_diag.route_flushes++;
+  if (cleared != 0u) {
+    kputs("[NET] route cache flushed count=");
+    kputs_dec(cleared);
+    kputs("\n");
+  }
+  return cleared;
+}
+
+static void route_cache_insert(UINT32 dst, const route_entry_t *r, UINT32 hop) {
+  UINT32 now = sched_ticks();
+  UINT32 slot = NET_ROUTE_CACHE_SLOTS;
+  UINT32 oldest_age = 0;
+  UINT32 oldest = 0;
+  UINT32 i;
+
+  for (i = 0; i < NET_ROUTE_CACHE_SLOTS; i++) {
+    UINT32 age;
+
+    if (!g_rcache[i].valid) {
+      slot = i;
+      break;
+    }
+    age = now - g_rcache[i].age;
+    if (age > ROUTE_CACHE_TTL_TICKS) {
+      g_rcache[i].valid = 0;
+      if (g_diag.route_cache_entries > 0u) {
+        g_diag.route_cache_entries--;
+      }
+      slot = i;
+      break;
+    }
+    if (age >= oldest_age) {
+      oldest_age = age;
+      oldest = i;
+    }
+  }
+  if (slot >= NET_ROUTE_CACHE_SLOTS) {
+    slot = oldest;
+  }
+  if (!g_rcache[slot].valid) {
+    g_diag.route_cache_entries++;
+  }
+  g_rcache[slot].valid = 1;
+  g_rcache[slot].dst = dst;
+  g_rcache[slot].gateway = hop;
+  g_rcache[slot].mask = r->mask;
+  g_rcache[slot].metric = r->metric;
+  g_rcache[slot].flags = r->flags | NET_ROUTE_FLAG_CACHE;
+  g_rcache[slot].age = now;
+  g_rcache[slot].hits = 0;
+  g_rcache[slot].prefix = r->prefix;
+  route_name_copy(g_rcache[slot].iface, sizeof(g_rcache[slot].iface), r->iface);
+}
+
+UINT32 net_route_lookup(UINT32 dst) {
+  UINT32 now = sched_ticks();
+  UINT32 i;
+  UINT32 best = 0;
+  int    found = 0;
+
+  for (i = 0; i < NET_ROUTE_CACHE_SLOTS; i++) {
+    if (!g_rcache[i].valid) {
+      continue;
+    }
+    if ((now - g_rcache[i].age) > ROUTE_CACHE_TTL_TICKS) {
+      g_rcache[i].valid = 0;
+      if (g_diag.route_cache_entries > 0u) {
+        g_diag.route_cache_entries--;
+      }
+      continue;
+    }
+    if (g_rcache[i].dst == dst) {
+      g_rcache[i].hits++;
+      g_diag.route_hits++;
+      return g_rcache[i].gateway;
+    }
+  }
+
+  g_diag.route_misses++;
+  for (i = 0; i < g_route_count && i < NET_ROUTE_MAX; i++) {
+    const route_entry_t *r = &g_routes[i];
+
+    if (!r->valid) {
+      continue;
+    }
+    if ((dst & r->mask) != (r->dest & r->mask)) {
+      continue;
+    }
+    if (!found || r->prefix > g_routes[best].prefix) {
+      best = i;
+      found = 1;
+    }
+  }
+  if (!found) {
+    /* No route yet (before DHCP or a static setup): preserve the old
+     * gateway-less behaviour and send directly only when ARP can resolve it. */
+    return dst;
+  }
+  {
+    const route_entry_t *r = &g_routes[best];
+    UINT32 hop = (r->gateway != 0u) ? r->gateway : dst;
+
+    route_cache_insert(dst, r, hop);
+    return hop;
+  }
+}
+
+UINT32 net_route_snapshot(net_route_info_t *out, UINT32 max) {
+  UINT32 i;
+  UINT32 count = 0;
+
+  for (i = 0; i < g_route_count && i < NET_ROUTE_MAX; i++) {
+    const route_entry_t *r = &g_routes[i];
+    net_route_info_t *e;
+
+    if (!r->valid) {
+      continue;
+    }
+    if (out != 0 && count < max) {
+      UINT32 k;
+
+      e = &out[count];
+      e->dest = r->dest;
+      e->mask = r->mask;
+      e->gateway = r->gateway;
+      e->metric = r->metric;
+      e->flags = r->flags;
+      e->age_ms = 0;
+      e->hits = 0;
+      for (k = 0; k < sizeof(e->iface); k++) {
+        e->iface[k] = 0;
+      }
+      route_name_copy(e->iface, sizeof(e->iface), r->iface);
+      e->prefix = r->prefix;
+      e->pad[0] = 0;
+      e->pad[1] = 0;
+      e->pad[2] = 0;
+    }
+    count++;
+  }
+  return count;
+}
+
+UINT32 net_route_cache_snapshot(net_route_info_t *out, UINT32 max) {
+  UINT32 now = sched_ticks();
+  UINT32 count = 0;
+  UINT32 i;
+
+  for (i = 0; i < NET_ROUTE_CACHE_SLOTS; i++) {
+    UINT32 age;
+    net_route_info_t *e;
+
+    if (!g_rcache[i].valid) {
+      continue;
+    }
+    age = now - g_rcache[i].age;
+    if (age > ROUTE_CACHE_TTL_TICKS) {
+      g_rcache[i].valid = 0;
+      if (g_diag.route_cache_entries > 0u) {
+        g_diag.route_cache_entries--;
+      }
+      continue;
+    }
+    if (out != 0 && count < max) {
+      UINT32 k;
+
+      e = &out[count];
+      e->dest = g_rcache[i].dst;
+      e->mask = g_rcache[i].mask;
+      e->gateway = g_rcache[i].gateway;
+      e->metric = g_rcache[i].metric;
+      e->flags = g_rcache[i].flags;
+      e->age_ms = age * 10u;
+      e->hits = g_rcache[i].hits;
+      for (k = 0; k < sizeof(e->iface); k++) {
+        e->iface[k] = 0;
+      }
+      route_name_copy(e->iface, sizeof(e->iface), g_rcache[i].iface);
+      e->prefix = g_rcache[i].prefix;
+      e->pad[0] = 0;
+      e->pad[1] = 0;
+      e->pad[2] = 0;
+    }
+    count++;
+  }
+  return count;
+}
+
+void net_diag_stats(net_diag_stats_t *out) {
+  UINT32 arp_count;
+  UINT32 cache_count;
+
+  if (out == 0) {
+    return;
+  }
+  arp_count = net_arp_snapshot(0, 0);
+  cache_count = net_route_cache_snapshot(0, 0);
+  *out = g_diag;
+  out->arp_capacity = NET_ARP_SLOTS;
+  out->route_capacity = NET_ROUTE_MAX;
+  out->route_cache_capacity = NET_ROUTE_CACHE_SLOTS;
+  out->arp_entries = arp_count;
+  out->route_cache_entries = cache_count;
+  out->route_entries = g_route_count;
+  out->route_generation = g_route_generation;
+  out->reserved = 0;
 }
 
 /* ---- IPv4 ------------------------------------------------------------- */
@@ -407,13 +820,7 @@ static UINT16 g_ip_id;
  * IP, so the ARP request goes unanswered forever.
  */
 static UINT32 ip_next_hop(UINT32 dst) {
-  if (g_cfg.gw == 0u) {
-    return dst;
-  }
-  if ((dst & g_cfg.mask) == (g_cfg.ip & g_cfg.mask)) {
-    return dst;
-  }
-  return g_cfg.gw;
+  return net_route_lookup(dst);
 }
 
 int net_send_ip(UINT32 dst, UINT8 proto, const UINT8 *payload, UINT32 len) {
@@ -967,6 +1374,7 @@ void net_dhcp_apply(UINT32 ip, UINT32 mask, UINT32 gw) {
   g_cfg.gw = gw;
   g_dhcp_state = NET_DHCP_BOUND;
   g_dhcp_since = sched_ticks();
+  net_route_rebuild();
   /* One ping straight after the lease: it is the cheapest end-to-end proof
    * that ARP, IPv4 and ICMP work, and it lands in the boot log. */
   if (g_ping_state == 0u && gw != 0u) {
@@ -1004,6 +1412,7 @@ void net_dhcp_release(void) {
   g_cfg.gw = 0;
   g_dhcp_state = NET_DHCP_IDLE;
   g_dhcp_since = sched_ticks();
+  net_route_rebuild();
   kputs("[NET] dhcp address released\n");
 }
 
@@ -1048,6 +1457,7 @@ int net_init(void) {
   g_cfg.mask = NET_IP(255, 255, 255, 0);
   g_cfg.gw = 0;
   g_dhcp_state = NET_DHCP_IDLE;
+  net_route_rebuild();
 
   pci_log();
   /* Paravirtual first: in a VM it is the fastest link, and the first device
@@ -1098,6 +1508,14 @@ void net_arp_input(const UINT8 *p, UINT32 l) { (void)p; (void)l; }
 int net_arp_lookup(UINT32 ip, UINT8 *m) { (void)ip; (void)m; return 0; }
 void net_arp_request(UINT32 ip) { (void)ip; }
 void net_arp_tick(void) {}
+UINT32 net_arp_snapshot(net_arp_info_t *out, UINT32 max) { (void)out; (void)max; return 0; }
+UINT32 net_arp_flush(void) { return 0; }
+UINT32 net_route_snapshot(net_route_info_t *out, UINT32 max) { (void)out; (void)max; return 0; }
+UINT32 net_route_cache_snapshot(net_route_info_t *out, UINT32 max) { (void)out; (void)max; return 0; }
+UINT32 net_route_flush(void) { return 0; }
+UINT32 net_route_lookup(UINT32 dst) { return dst; }
+void   net_route_rebuild(void) {}
+void   net_diag_stats(net_diag_stats_t *out) { (void)out; }
 void net_icmp_input(const UINT8 *p, UINT32 l, UINT32 s) { (void)p; (void)l; (void)s; }
 void net_icmp_tick(void) {}
 void net_udp_input(const UINT8 *p, UINT32 l, UINT32 s) { (void)p; (void)l; (void)s; }

@@ -55,6 +55,8 @@
 #define SYSINFO_REQ_HOTKEYS   0x032Bu /* global hotkey table, query or modify */
 #define SYSINFO_REQ_NOTIFY    0x032Du /* notification center: post/history/perms */
 #define SYSINFO_RSP_NOTIFY    0x032Eu /* notification status/history/perms (128 B) */
+#define SYSINFO_REQ_NETDIAG   0x0339u /* ARP table, route table/cache, cache flushes */
+#define SYSINFO_RSP_NETDIAG   0x033Au /* 8-byte header + 3 x 40-byte records = 128 B */
 
 typedef struct {
   UINT32 lang;    /* 0 zh, 1 en */
@@ -388,6 +390,93 @@ typedef struct {
   UINT8            pad[3];
   sysinfo_netdev_t dev[2];
 } sysinfo_netdevs_t;
+
+/* ---- network diagnostics: ARP table, routes and route cache ------------- */
+#define SYSINFO_NETDIAG_OP_ARP         0u /* paged ARP cache entries */
+#define SYSINFO_NETDIAG_OP_ROUTES      1u /* paged routing-table entries */
+#define SYSINFO_NETDIAG_OP_RCACHE      2u /* paged next-hop cache entries */
+#define SYSINFO_NETDIAG_OP_FLUSH_ARP   3u /* total = number of entries cleared */
+#define SYSINFO_NETDIAG_OP_FLUSH_ROUTE 4u /* total = number of cache entries cleared */
+#define SYSINFO_NETDIAG_OP_STATS       5u /* n=1, rec holds sysinfo_netdiag_stats_t */
+
+#define SYSINFO_NETDIAG_OK           0u
+#define SYSINFO_NETDIAG_BAD_REQ      1u
+#define SYSINFO_NETDIAG_BAD_OP       2u
+#define SYSINFO_NETDIAG_BAD_OFFSET   3u
+
+#define SYSINFO_NETDIAG_REC_SIZE     40u
+#define SYSINFO_NETDIAG_RECS         3u
+
+typedef struct {
+  UINT32 op;     /* SYSINFO_NETDIAG_OP_* */
+  UINT32 offset; /* record offset for paged queries */
+} sysinfo_netdiag_req_t; /* 8 bytes */
+
+typedef struct {
+  UINT32 ip;
+  UINT8  mac[6];
+  UINT8  flags; /* NET_ARP_FLAG_* */
+  UINT8  pad;
+  UINT32 age_ms;
+  UINT32 ttl_ms;
+  UINT32 hits;
+  UINT32 slot;
+  UINT32 reserved[3];
+} sysinfo_netdiag_arp_t; /* 40 bytes */
+
+typedef struct {
+  UINT32 dest;
+  UINT32 mask;
+  UINT32 gateway;
+  UINT32 metric;
+  UINT32 flags; /* NET_ROUTE_FLAG_* (CACHE set for next-hop cache entries) */
+  UINT32 age_ms; /* 0 for table routes, cache age otherwise */
+  UINT32 hits;   /* cache hits */
+  char   iface[8];
+  UINT8  prefix;
+  UINT8  pad[3];
+} sysinfo_netdiag_route_t; /* 40 bytes */
+
+typedef struct {
+  UINT32 arp_entries;
+  UINT32 arp_capacity;
+  UINT32 arp_hits;
+  UINT32 arp_misses;
+  UINT32 arp_learns;
+  UINT32 arp_expired;
+  UINT32 arp_evictions;
+  UINT32 arp_flushes;
+  UINT32 route_entries;
+  UINT32 route_capacity;
+  UINT32 route_cache_entries;
+  UINT32 route_cache_capacity;
+  UINT32 route_hits;
+  UINT32 route_misses;
+  UINT32 route_flushes;
+  UINT32 route_rebuilds;
+  UINT32 route_generation;
+  UINT32 reserved;
+} sysinfo_netdiag_stats_t; /* 72 bytes */
+
+typedef struct {
+  UINT32 op;      /* echoed request op */
+  UINT16 total;   /* total records, or cleared count for FLUSH ops */
+  UINT8  n;       /* records present in rec[] */
+  UINT8  status;  /* SYSINFO_NETDIAG_* */
+  UINT8  rec[SYSINFO_NETDIAG_RECS * SYSINFO_NETDIAG_REC_SIZE]; /* 120 bytes */
+} sysinfo_netdiag_rsp_t; /* 128 bytes */
+
+_Static_assert(sizeof(sysinfo_netdiag_req_t) == 8u,
+               "netdiag request must stay 8 bytes");
+_Static_assert(sizeof(sysinfo_netdiag_arp_t) == SYSINFO_NETDIAG_REC_SIZE,
+               "ARP diagnostic record must be 40 bytes");
+_Static_assert(sizeof(sysinfo_netdiag_route_t) == SYSINFO_NETDIAG_REC_SIZE,
+               "route diagnostic record must be 40 bytes");
+_Static_assert(sizeof(sysinfo_netdiag_stats_t) <=
+                   SYSINFO_NETDIAG_RECS * SYSINFO_NETDIAG_REC_SIZE,
+               "netdiag stats must fit in the reply record area");
+_Static_assert(sizeof(sysinfo_netdiag_rsp_t) <= 128u,
+               "netdiag reply must fit one IPC payload");
 
 typedef struct {
   UINT16 total;
