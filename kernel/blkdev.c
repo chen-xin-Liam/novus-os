@@ -146,6 +146,20 @@ blkdev_t *blkdev_get_at(UINTN index) {
   return blkdev_table[index];
 }
 
+int blkdev_registered(const blkdev_t *dev) {
+  UINTN i;
+
+  if (dev == NULL) {
+    return 0;
+  }
+  for (i = 0; i < blkdev_used; i++) {
+    if (blkdev_table[i] == dev) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 void blkdev_detach_boot_only(void) {
   UINTN i;
   UINTN kept = 0;
@@ -162,6 +176,9 @@ void blkdev_detach_boot_only(void) {
 
 int blkdev_read(blkdev_t *dev, UINT64 sector, UINTN count, void *buf) {
   if (dev == NULL || dev->read == NULL) {
+    return -1;
+  }
+  if ((dev->flags & BLKDEV_FLAG_MEDIA_GONE) != 0) {
     return -1;
   }
   if (count == 0) {
@@ -193,7 +210,7 @@ int blkdev_write(blkdev_t *dev, UINT64 sector, UINTN count,
   if (dev == NULL || dev->write == NULL) {
     return -1;
   }
-  if ((dev->flags & BLKDEV_FLAG_READONLY) != 0) {
+  if ((dev->flags & (BLKDEV_FLAG_READONLY | BLKDEV_FLAG_MEDIA_GONE)) != 0) {
     return -1;
   }
   if (count == 0) {
@@ -326,7 +343,6 @@ typedef struct {
 static blkpart_ctx_t blkpart_ctx[BLKDEV_MAX_DEVICES];
 static blkdev_t blkpart_dev[BLKDEV_MAX_DEVICES];
 static char blkpart_name[BLKDEV_MAX_DEVICES][16];
-static UINTN blkpart_used;
 
 /* Which static slot a device lives in, or -1. The firmware devices and the
  * partition views are both fixed pools, and every caller that has to reach
@@ -384,6 +400,8 @@ static int blkpart_flush(void *ctx) {
 blkdev_t *blkdev_partition_init(const char *name, blkdev_t *parent,
                                 UINT64 first_sector, UINT64 sector_count) {
   UINTN name_len = 0;
+  UINTN slot = BLKDEV_MAX_DEVICES;
+  UINTN i;
   UINT32 spb;
   blkpart_ctx_t *ctx;
   blkdev_t *dev;
@@ -393,8 +411,7 @@ blkdev_t *blkdev_partition_init(const char *name, blkdev_t *parent,
    * Otherwise a partition edge could split a parent's physical block. */
   if (name == NULL || parent == NULL || sector_count == 0 ||
       first_sector > parent->sector_count ||
-      sector_count > parent->sector_count - first_sector ||
-      blkpart_used >= BLKDEV_MAX_DEVICES) {
+      sector_count > parent->sector_count - first_sector) {
     return NULL;
   }
   spb = blkdev_sectors_per_block(parent);
@@ -402,25 +419,40 @@ blkdev_t *blkdev_partition_init(const char *name, blkdev_t *parent,
     return NULL;
   }
   while (name[name_len] != '\0' && name_len < sizeof(blkpart_name[0]) - 1u) {
-    blkpart_name[blkpart_used][name_len] = name[name_len];
     name_len++;
   }
   if (name[name_len] != '\0') {
     return NULL;
   }
-  blkpart_name[blkpart_used][name_len] = '\0';
-  ctx = &blkpart_ctx[blkpart_used];
-  dev = &blkpart_dev[blkpart_used];
+  /* Reuse released slots: a stick pulled and re-plugged many times in one
+   * boot must not run out of the fixed partition pool. */
+  for (i = 0; i < BLKDEV_MAX_DEVICES; i++) {
+    if (blkpart_dev[i].read == NULL) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot >= BLKDEV_MAX_DEVICES) {
+    return NULL;
+  }
+  for (i = 0; i < name_len; i++) {
+    blkpart_name[slot][i] = name[i];
+  }
+  blkpart_name[slot][name_len] = '\0';
+  ctx = &blkpart_ctx[slot];
+  dev = &blkpart_dev[slot];
   ctx->parent = parent;
   ctx->first_sector = first_sector;
   ctx->sector_count = sector_count;
-  dev->name = blkpart_name[blkpart_used];
+  dev->name = blkpart_name[slot];
   dev->sector_count = sector_count;
   dev->block_size = blkdev_block_size(parent);
   dev->flags = BLKDEV_FLAG_PARTITION |
                (parent->flags & (BLKDEV_FLAG_READONLY |
                                  BLKDEV_FLAG_REMOVABLE |
-                                 BLKDEV_FLAG_BOOT_ONLY));
+                                 BLKDEV_FLAG_BOOT_ONLY |
+                                 BLKDEV_FLAG_USB |
+                                 BLKDEV_FLAG_MEDIA_GONE));
   /* Carry these parent restrictions into the view so detach/lookup policy
    * sees the same lifetime and write constraints as the parent device.
    * The partition view must not weaken the owner's hardware policy. */
@@ -431,10 +463,9 @@ blkdev_t *blkdev_partition_init(const char *name, blkdev_t *parent,
   if (blkdev_register(dev) < 0) {
     memset(ctx, 0, sizeof(*ctx));
     memset(dev, 0, sizeof(*dev));
-    memset(blkpart_name[blkpart_used], 0, sizeof(blkpart_name[0]));
+    memset(blkpart_name[slot], 0, sizeof(blkpart_name[0]));
     return NULL;
   }
-  blkpart_used++;
   return dev;
 }
 
@@ -453,14 +484,46 @@ int blkdev_release(blkdev_t *dev) {
   if (i >= blkdev_used) {
     return -1;
   }
+  /* A whole disk cannot be retired while views carved from it still sit in
+   * the table: they would point at zeroed partition storage and keep the
+   * old medium reachable under another name. Drop those first. */
+  if ((dev->flags & BLKDEV_FLAG_PARTITION) == 0) {
+    for (;;) {
+      blkdev_t *child = NULL;
+
+      for (i = 0; i < blkdev_used; i++) {
+        blkdev_t *cand = blkdev_table[i];
+
+        if (cand != dev &&
+            (cand->flags & BLKDEV_FLAG_PARTITION) != 0) {
+          int idx = blkpart_slot(cand);
+
+          if (idx >= 0 && blkpart_ctx[idx].parent == dev) {
+            child = cand;
+            break;
+          }
+        }
+      }
+      if (child == NULL) {
+        break;
+      }
+      (void)blkdev_release(child);
+    }
+    for (i = 0; i < blkdev_used; i++) {
+      if (blkdev_table[i] == dev) {
+        break;
+      }
+    }
+    if (i >= blkdev_used) {
+      return -1;
+    }
+  }
   for (j = i; j + 1u < blkdev_used; j++) {
     blkdev_table[j] = blkdev_table[j + 1u];
   }
   blkdev_table[--blkdev_used] = NULL;
 
-  /* Partition views live in a bump-allocated static pool. Freeing the
-   * newest one restores the bump pointer; older ones are detached and
-   * unusable until the next boot. */
+  /* Detach the backing slot so it can be handed out again. */
   {
     int idx = blkpart_slot(dev);
 
@@ -468,9 +531,6 @@ int blkdev_release(blkdev_t *dev) {
       memset(&blkpart_ctx[idx], 0, sizeof(blkpart_ctx[idx]));
       memset(blkpart_name[idx], 0, sizeof(blkpart_name[idx]));
       memset(&blkpart_dev[idx], 0, sizeof(blkpart_dev[idx]));
-      if ((UINTN)idx + 1u == blkpart_used) {
-        blkpart_used = (UINTN)idx;
-      }
     }
   }
   return 0;
@@ -956,7 +1016,8 @@ int blkdev_uefi_probe(EFI_SYSTEM_TABLE *st, EFI_HANDLE image) {
 int blkdev_medium_writable(const blkdev_t *dev) {
   int slot;
 
-  if (dev == 0 || dev->write == 0) {
+  if (dev == 0 || dev->write == 0 ||
+      (dev->flags & BLKDEV_FLAG_MEDIA_GONE) != 0) {
     return 0;
   }
   slot = uefi_slot(dev);

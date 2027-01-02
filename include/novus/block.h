@@ -67,6 +67,14 @@
 #define BLKDEV_FLAG_READONLY    0x00000002u /* media or backend is RO */
 #define BLKDEV_FLAG_REMOVABLE   0x00000004u /* CD-ROM, card reader, ... */
 #define BLKDEV_FLAG_PARTITION   0x00000008u /* logical partition, not a disk */
+/* A USB mass-storage disk (xHCI/EHCI). Distinct from removable UEFI media:
+ * the hotplug service tracks these and gives them stable usbN names. */
+#define BLKDEV_FLAG_USB         0x00000010u
+/* The medium was pulled. Reads/writes fail and the mount layer forces the
+ * volume read-only until it can be detached, so a newly inserted stick can
+ * never be reached through an old volume (or written through a stale
+ * backend) after a hot unplug. */
+#define BLKDEV_FLAG_MEDIA_GONE  0x00000020u
 
 /* Backend hooks. `ctx` is the per-device private pointer stored in the
  * blkdev_t. Both transfer `count` contiguous sectors starting at
@@ -232,6 +240,9 @@ static inline int blkdev_flush(blkdev_t *dev) {
   if (dev == NULL) {
     return -1;
   }
+  if ((dev->flags & BLKDEV_FLAG_MEDIA_GONE) != 0) {
+    return -1;
+  }
   if ((dev->flags & BLKDEV_FLAG_READONLY) != 0) {
     return 0;
   }
@@ -251,6 +262,9 @@ static inline int blkdev_flush(blkdev_t *dev) {
  * it. */
 static inline int blkdev_powerdown(blkdev_t *dev) {
   if (dev == NULL) {
+    return -1;
+  }
+  if ((dev->flags & BLKDEV_FLAG_MEDIA_GONE) != 0) {
     return -1;
   }
   if ((dev->flags & BLKDEV_FLAG_READONLY) != 0) {
@@ -312,11 +326,15 @@ UINTN blkdev_standby_all(void);
 blkdev_t *blkdev_partition_init(const char *name, blkdev_t *parent,
                                 UINT64 first_sector, UINT64 sector_count);
 
-/* Remove a device from the table and, when it is the newest partition
- * view, return its backing slot for reuse. The installer creates one view
- * per attempt; without this, retrying a failed install would exhaust the
- * sixteen fixed slots. Returns 0 on success. */
+/* Remove a device from the table and return its backing slot for reuse.
+ * Removing a parent also removes every partition view carved from it, so a
+ * pulled USB disk cannot leave child views pointing at freed storage.
+ * Returns 0 on success. */
 int blkdev_release(blkdev_t *dev);
+
+/* 1 while `dev` is still present in the block table. Used by the hotplug
+ * reaper to decide when a pulled USB disk's registration can be retired. */
+int blkdev_registered(const blkdev_t *dev);
 
 /* Ramdisk backend.
  *

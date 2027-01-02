@@ -43,6 +43,7 @@
 #include "../fs/vfs.h"
 /* Local test aid: the boot USB log (usblog.c). */
 #include "usblog.h"
+#include "mountcfg.h"
 #include "novus/usb.h"
 #if CONFIG_NOVUS_DWM
 #include "vidmem.h"
@@ -729,6 +730,7 @@ static void sched_kernel_idle(void) {
      * function enforces its own millisecond cadence, so waking on every
      * tick does not mean scanning on every tick. */
     usb_housekeeping();
+    mountcfg_poll();
     if (sched_ticks() - last_sweep >= 100u) {
       last_sweep = sched_ticks();
       blkdev_idle_sweep(0);
@@ -1587,6 +1589,7 @@ static void work_tick(void *arg) {
    * and at most one damage rectangle is repainted per event, so the cost
    * stays bounded and the scheduler's own work is unaffected. */
   nd_demo_tick();
+  mountcfg_poll();
 #endif
   apps_service_deferred();
   power_shutdown_tick();

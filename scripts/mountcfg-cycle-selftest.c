@@ -183,6 +183,42 @@ blkdev_t *blkdev_get_at(UINTN index) {
   return g_devtab[index];
 }
 
+int blkdev_registered(const blkdev_t *dev) {
+  UINTN i;
+
+  if (g_devtab_on == 0) {
+    return 0;
+  }
+  for (i = 0; i < g_devtab_n; i++) {
+    if (g_devtab[i] == dev) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+blkdev_t *blkdev_partition_init(const char *name, blkdev_t *parent,
+                                UINT64 first_sector, UINT64 sector_count) {
+  (void)name;
+  (void)parent;
+  (void)first_sector;
+  (void)sector_count;
+  return NULL;
+}
+
+blkdev_t *blkdev_partition_parent(const blkdev_t *dev) {
+  (void)dev;
+  return NULL;
+}
+
+int blkdev_release(blkdev_t *dev) {
+  (void)dev;
+  return -1;
+}
+
+static UINT64 g_fake_ticks;
+UINT64 sched_ticks(void) { return g_fake_ticks++; }
+
 int blkdev_read(blkdev_t *dev, UINT64 sector, UINTN count, void *buf) {
   (void)dev;
   return dev_read_stub(NULL, sector, count, buf);

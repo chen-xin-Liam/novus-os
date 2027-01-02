@@ -29,6 +29,13 @@ int mountcfg_umount(const char *path);
 /* Fill up to `cap` user-visible records; returns the active count. */
 UINT32 mountcfg_list(user_mount_t *out, UINT32 cap);
 
+/* Periodic hotplug service: discovers newly inserted USB/removable media,
+ * auto-mounts them at /media/usbN or /media/cdromN, protects mounted volumes
+ * when their medium disappears and periodically flushes writable removable
+ * mounts. Rate-limited internally; safe to call from the desktop tick, the
+ * idle loop and the text console. */
+void mountcfg_poll(void);
+
 /* Logical name for /dev display, NULL when the index is out of range. */
 const char *mountcfg_logical_name(UINT32 index);
 
