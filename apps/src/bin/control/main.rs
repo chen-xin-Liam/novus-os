@@ -19,13 +19,14 @@ const GRID_X: i16 = 14;
 const GRID_Y: i16 = 64;
 
 /* (显示名, spawn 名)。 */
-const APPS: [(&str, &str); 23] = [
+const APPS: [(&str, &str); 24] = [
     ("文件资源管理器", "fileman"),
     ("任务管理器", "taskman"),
     ("设置", "settings"),
     ("网络管理", "netman"),
     ("设备管理器", "devmgmt"),
-    ("媒体播放器", "imgview"),
+    ("图片查看器", "imgview"),
+    ("媒体播放器", "player"),
     ("Python 解释器", "nuspython"),
     ("浏览器", "browser"),
     ("计算器", "calc"),

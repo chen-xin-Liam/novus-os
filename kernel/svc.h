@@ -35,7 +35,7 @@
  * indices into that row, so 1..SVC_OP_MAX is a closed range: a number that
  * is not an operation has an explicit reserved row rather than being a hole
  * the dispatcher might mistake for a valid one. */
-#define SVC_OP_MAX 89u
+#define SVC_OP_MAX 90u
 
 /* Argument ceilings shared by the FS handlers and the service validator.
  * They used to be private #defines in trap.c; keeping them here makes the
@@ -127,6 +127,7 @@
 #define SYS_NETPROTO         86u /* generic TCP/UDP application protocol I/O */
 #define SYS_FTPD             87u /* built-in FTP server control/status */
 #define SYS_SMBD             88u /* built-in SMB2 server control/status */
+#define SYS_AUDIO            90u /* HDA playback ring: open/write/close/pause/status */
 #define SYS_EXIT             60u
 
 /* Sandbox policy bits for SYS_SANDBOX. A task may only add bits, never clear

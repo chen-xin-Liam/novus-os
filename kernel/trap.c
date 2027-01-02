@@ -58,6 +58,7 @@
 #include "hwcap.h"
 #include "ncgl_kernel.h"
 #include "nvgpu_kernel.h"
+#include "hda.h"
 #include "klog.h"
 #include "klog_store.h"
 #include "clock.h"
@@ -1798,6 +1799,75 @@ static void sys_netproto_call(trap_frame_t *f) {
 
 /* SYS_FTPD: control the built-in FTP server. op 0 start(port), 1 stop,
  * 2 status (copies user_ftp_status_t to rdx when rcx is large enough). */
+/* SYS_AUDIO: application PCM playback through the HDA output ring.
+ * op 0 open() -> 0/-1, 1 write(user ptr rsi, byte len rdx) -> bytes accepted,
+ * 2 close(), 3 pause(rsi: 1 pause, 0 resume), 4 status(user ptr rsi, len rdx). */
+static void sys_audio(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT64 op = f->rdi;
+
+  if (op == 0u) {
+    f->rax = (UINT64)(INT64)hda_stream_open();
+    return;
+  }
+  if (op == 1u) {
+    static UINT8 bounce[4096];
+    UINT32 n;
+    INT64 got;
+    if (t == NULL || f->rsi == 0u || f->rdx == 0u) {
+      f->rax = 0u;
+      return;
+    }
+    n = (UINT32)f->rdx;
+    if (n > sizeof(bounce)) n = (UINT32)sizeof(bounce);
+    n &= ~3u; /* whole stereo s16 frames only */
+    if (n == 0u) {
+      f->rax = 0u;
+      return;
+    }
+    if (user_copy(t->cr3, f->rsi, bounce, n, 0) != 0) {
+      f->rax = (UINT64)(INT64)SVC_EFAULT;
+      return;
+    }
+    got = (INT64)hda_stream_write(bounce, n);
+    f->rax = (UINT64)got;
+    return;
+  }
+  if (op == 2u) {
+    hda_stream_close();
+    f->rax = 0u;
+    return;
+  }
+  if (op == 3u) {
+    hda_stream_pause(f->rsi != 0u ? 1 : 0);
+    f->rax = 0u;
+    return;
+  }
+  if (op == 4u) {
+    user_audio_status_t st;
+    if (t == NULL || f->rsi == 0u || f->rdx < sizeof(st)) {
+      f->rax = (UINT64)(INT64)SVC_EINVAL;
+      return;
+    }
+    st.ready = (UINT32)(hda_ready() != 0 ? 1u : 0u);
+    st.active = (UINT32)(hda_stream_active() != 0 ? 1u : 0u);
+    st.paused = (UINT32)(hda_stream_paused() != 0 ? 1u : 0u);
+    st.buffered = (UINT32)hda_stream_buffered();
+    st.capacity = (UINT32)hda_stream_capacity();
+    st.underruns = (UINT32)hda_stream_underruns();
+    st.bytes_written = (unsigned long long)hda_stream_bytes();
+    st.device = 0u;
+    st.reserved = 0u;
+    if (user_copy(t->cr3, f->rsi, &st, sizeof(st), 1) != 0) {
+      f->rax = (UINT64)(INT64)SVC_EFAULT;
+      return;
+    }
+    f->rax = 0u;
+    return;
+  }
+  f->rax = (UINT64)(INT64)SVC_EINVAL;
+}
+
 static void sys_ftpd_call(trap_frame_t *f) {
   task_t *t = sched_current();
   UINT64 op = f->rdi;
@@ -2439,6 +2509,7 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_NETPROTO, "netproto", sys_netproto_call},
     {SYS_FTPD, "ftpd", sys_ftpd_call},
     {SYS_SMBD, "smbd", sys_smbd_call},
+    {SYS_AUDIO, "audio", sys_audio},
     {SYS_DMESG, "dmesg", sys_dmesg},
     {SYS_LSEEK, "lseek", sys_fs_lseek},
     {SYS_PS, "ps", sys_ps},

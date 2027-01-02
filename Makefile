@@ -723,7 +723,7 @@ $(RUST_LIB): $(RUST_DEPS)
 APPS_DIR    := apps
 APPS_TARGET := $(CURDIR)/build/rust-apps
 APPS_STAMP  := build/apps.stamp
-APPS_NAMES  := fileman taskman settings netman session setup nsh devmgmt novusd dwm hello calc notepad paint charmap fontview clock perfmon eventvwr resmon services regedit diskmgmt cleandisk cmd control winver taskbar imgview nuspython oobe browser help sortviz pomodoro age morse wordcount loan counter todo bmi epoch percent prime roman hexdump random tetris tictactoe life snake display timer base64tool hashtool minesweeper game2048 colorpick worldclock calendar dxdiag unitconv stopwatch
+APPS_NAMES  := fileman taskman settings netman session setup nsh devmgmt novusd dwm hello calc notepad paint charmap fontview clock perfmon eventvwr resmon services regedit diskmgmt cleandisk cmd control winver taskbar imgview player nuspython oobe browser help sortviz pomodoro age morse wordcount loan counter todo bmi epoch percent prime roman hexdump random tetris tictactoe life snake display timer base64tool hashtool minesweeper game2048 colorpick worldclock calendar dxdiag unitconv stopwatch
 APPS_NAMES  := $(if $(filter 1,$(ENABLE_apps)),$(filter-out $(if $(filter 0,$(ENABLE_novusd)),novusd),$(APPS_NAMES)))
 # The server edition ships the text shell only: no GUI applications.
 ifeq ($(SERVER),1)
@@ -740,6 +740,11 @@ APPS_DEPS   := $(shell find $(APPS_DIR)/src -type f 2>/dev/null | sort) \
                $(APPS_DIR)/imgview_pnm.c $(APPS_DIR)/imgview_tga.c \
                $(APPS_DIR)/imgview_qoi.c $(APPS_DIR)/imgview_ico.c \
                $(APPS_DIR)/imgview_avi.c \
+               $(APPS_DIR)/player_codecs.c \
+               $(APPS_DIR)/third_party/minimp3.h \
+               $(APPS_DIR)/third_party/dr_flac.h \
+               $(APPS_DIR)/third_party/compat/stdlib.h \
+               $(APPS_DIR)/third_party/compat/string.h \
                graphics/nd_jpeg.c graphics/nd_jpeg.h \
                graphics/nd.h kernel/kernel.h kernel/heap.h arch/x86_64/include/uefi.h
 

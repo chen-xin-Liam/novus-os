@@ -282,6 +282,60 @@ pub fn tune(id: u64, set: bool, value: u64) -> i64 {
     call(89, id, set as u64, value, 0)
 }
 
+/* ---- HDA PCM playback ring (SYS_AUDIO = 90) ---- */
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct AudioStatus {
+    pub ready: u32,
+    pub active: u32,
+    pub paused: u32,
+    pub buffered: u32,
+    pub capacity: u32,
+    pub underruns: u32,
+    pub bytes_written: u64,
+    pub device: u32,
+    pub reserved: u32,
+}
+
+const _: [(); 40] = [(); core::mem::size_of::<AudioStatus>()];
+
+pub fn audio_open() -> i64 { call(90, 0, 0, 0, 0) }
+
+/// Queue interleaved 48 kHz stereo s16 PCM; returns accepted bytes (0 when
+/// the ring is full, negative when the user buffer cannot be read).
+pub fn audio_write(samples: &[i16]) -> i64 {
+    call(90, 1, samples.as_ptr() as u64, (samples.len() * 2) as u64, 0)
+}
+
+pub fn audio_close() -> i64 { call(90, 2, 0, 0, 0) }
+
+pub fn audio_pause(paused: bool) -> i64 { call(90, 3, paused as u64, 0, 0) }
+
+pub fn audio_status(status: &mut AudioStatus) -> i64 {
+    call(90, 4, status as *mut AudioStatus as u64,
+         core::mem::size_of::<AudioStatus>() as u64, 0)
+}
+
+#[repr(C)]
+struct KernelTimespec {
+    sec: i64,
+    nsec: u32,
+    pad: u32,
+}
+
+/// Monotonic clock in microseconds (CLOCK_MONOTONIC = 1). Used by the player
+/// to pace PCM generation and video frame timing; falls back to 0 on failure.
+pub fn monotonic_us() -> u64 {
+    let mut ts = KernelTimespec { sec: 0, nsec: 0, pad: 0 };
+    if call(52, 1, &mut ts as *mut KernelTimespec as u64, 0, 0) != 0 {
+        return 0;
+    }
+    (ts.sec.max(0) as u64) * 1_000_000 + (ts.nsec as u64) / 1000
+}
+
+pub fn monotonic_ms() -> u64 { monotonic_us() / 1000 }
+
 pub fn dmesg(buf: &mut [u8], previous: bool) -> i64 {
     call(61, buf.as_mut_ptr() as u64, buf.len() as u64, previous as u64, 0)
 }
