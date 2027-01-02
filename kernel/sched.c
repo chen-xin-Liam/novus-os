@@ -160,6 +160,9 @@ static UINT32  g_resched_why;
 static UINT32  g_next_id;
 static UINT32  g_exit_count;
 static UINT64  g_ticks;
+static UINT64  g_busy_ticks;
+#define SCHED_MONITOR_CPUS 4u
+static UINT64  g_core_busy[SCHED_MONITOR_CPUS];
 static UINT32  g_logged_switches;
 
 /* Acceptance counters (2.3). They exist because the claims have to be
@@ -241,8 +244,28 @@ static UINT32 task_slice(const task_t *t) {
   return SCHED_SLICE_TICKS * (t->foreground ? 2u : 1u);
 }
 
+static int task_named(const task_t *t, const char *name) {
+  const char *a = t->name;
+  const char *b = name;
+
+  while (*a != '\0' && *a == *b) {
+    a++;
+    b++;
+  }
+  return *a == '\0' && *b == '\0';
+}
+
 static void task_charge_tick(task_t *t) {
   t->ticks++;
+  /* The idle task exists only to keep ring 3 busy while no user work is
+   * runnable; it must not make the monitor report a busy CPU. Kernel idle
+   * (g_current == NULL) never reaches here at all. Only the BSP runs the
+   * scheduler today, so all active work is charged to core 0; the other
+   * slots stay zero until an AP schedules tasks. */
+  if (!task_named(t, "idle")) {
+    g_busy_ticks++;
+    g_core_busy[0]++;
+  }
   if (t->slice > 0u) {
     t->slice--;
   }
@@ -727,6 +750,10 @@ void sched_init(UINT64 mmap, UINT64 size, UINT64 stride) {
   g_next_id = 1;
   g_exit_count = 0;
   g_ticks = 0;
+  g_busy_ticks = 0;
+  for (UINT32 ci = 0; ci < SCHED_MONITOR_CPUS; ci++) {
+    g_core_busy[ci] = 0;
+  }
   g_lost_ticks = 0;
   g_have_tick = 0;
   g_tick_queued = 0;
@@ -937,6 +964,7 @@ INT64 sched_fork(const trap_frame_t *frame) {
     return -1;
   }
   child->waitable = 1;
+  child->sandbox_flags = parent->sandbox_flags;
   /* A fork starts a group of one, like any other task. */
   child->tid = child->pid;
   child->tgid = child->pid;
@@ -1083,6 +1111,7 @@ INT64 sched_clone_thread(const trap_frame_t *frame, UINT64 entry, UINT64 arg,
    * and spends the group's budget. */
   child->owns_uid = 0;
   child->uid = parent->uid;
+  child->sandbox_flags = parent->sandbox_flags;
   child->abi = parent->abi;
   child->state = TASK_FREE;
   child->exit_code = -1;
@@ -2043,6 +2072,23 @@ void sched_wake_port(UINT64 port) {
 
 UINT64 sched_ticks(void) { return g_ticks; }
 UINT64 sched_lost_ticks(void) { return g_lost_ticks; }
+
+void sched_monitor_cpu(UINT64 *total_ticks, UINT64 *busy_ticks,
+                       UINT64 *core_busy, UINT32 max_cores) {
+  UINT32 i;
+
+  if (total_ticks != NULL) {
+    *total_ticks = g_ticks;
+  }
+  if (busy_ticks != NULL) {
+    *busy_ticks = g_busy_ticks;
+  }
+  if (core_busy != NULL) {
+    for (i = 0; i < max_cores; i++) {
+      core_busy[i] = (i < SCHED_MONITOR_CPUS) ? g_core_busy[i] : 0u;
+    }
+  }
+}
 
 /* Task by name, for the M8 launcher: refusing a second copy of an
  * application is a name lookup, and names are what the file manager and

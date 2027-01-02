@@ -1,13 +1,17 @@
-//! Cooperative sandbox for Novus OS.
+//! Kernel-enforced sandbox for Novus OS.
 //!
-//! The kernel has no namespace/seccomp style enforcement, so CAP_SANDBOX stays
-//! clear and `status` reports the degradation. What is real here: the policy
-//! is recorded, the app is launched through sysinfo, and the daemon kills the
-//! process when the session deadline expires. That is the spawn/kill subset
-//! promised by the porting contract, not a claim of kernel isolation.
+//! `sandbox_create` reserves a session and records the timeout policy; the
+//! child is forked, calls SYS_SANDBOX to install the restrictive policy bits
+//! and then execve()s the target. The kernel refuses writes, outbound HTTP,
+//! fork/exec and signals for that task even if it holds normal capabilities.
+//! The daemon still kills the child at the session deadline.
 
 pub const MAX_SESSIONS: usize = 8;
 pub const DEFAULT_TIMEOUT_MS: u32 = 1500;
+
+pub const SANDBOX_DENY_WRITE: u32 = 0x01;
+pub const SANDBOX_DENY_NET: u32 = 0x02;
+pub const SANDBOX_DENY_EXEC: u32 = 0x04;
 
 #[derive(Clone, Copy)]
 pub struct NovusPolicy {
@@ -50,6 +54,19 @@ impl NovusPolicy {
             deny_net: self.deny_net,
             max_syscalls: self.max_syscalls,
         }
+    }
+
+    /// Bits passed to SYS_SANDBOX. A sandboxed app is also refused the right
+    /// to spawn children or signal other tasks.
+    pub fn kernel_flags(&self) -> u32 {
+        let mut f = SANDBOX_DENY_EXEC;
+        if self.deny_file_write {
+            f |= SANDBOX_DENY_WRITE;
+        }
+        if self.deny_net {
+            f |= SANDBOX_DENY_NET;
+        }
+        f
     }
 }
 

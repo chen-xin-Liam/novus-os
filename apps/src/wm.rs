@@ -46,6 +46,8 @@ pub const OP_CIRCLE: u8 = 5;
 /* v1.2: `pad` carries the corner radius. */
 pub const OP_ROUND_FILL: u8 = 6;
 pub const OP_ROUND_FRAME: u8 = 7;
+/* v1.3: straight segment from (x,y) to (x+w,y+h). */
+pub const OP_LINE: u8 = 8;
 
 /* The WM's per-window display list. A client that sends more is cut off
  * silently by the server, which looks like a rendering bug; counting here

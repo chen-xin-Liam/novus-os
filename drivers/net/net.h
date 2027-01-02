@@ -33,6 +33,8 @@
 #define NET_FAMILY_VIRTIO 3u
 #define NET_FAMILY_WIFI   4u
 #define NET_FAMILY_RTL8139 5u
+#define NET_FAMILY_RTL8168 6u
+#define NET_FAMILY_NE2K   7u
 
 #define NET_IP(a, b, c, d)                                                    \
   ((UINT32)(a) | ((UINT32)(b) << 8) | ((UINT32)(c) << 16) |                   \
@@ -52,6 +54,8 @@ struct netdev {
   UINT32   speed_mbps;
   UINT64   rx_pkts;
   UINT64   tx_pkts;
+  UINT64   rx_bytes;
+  UINT64   tx_bytes;
   UINT64   rx_err;
   UINT64   tx_err;
   UINT64   rx_drop;
@@ -86,6 +90,9 @@ void net_tick(void);
 int       net_count(void);
 netdev_t *net_dev(int i);
 netdev_t *net_active(void);
+/* Sum of received/transmitted Ethernet frame bytes over all registered
+ * devices since boot, for the task manager's live network graph. */
+void net_io_stats(UINT64 *rx_bytes, UINT64 *tx_bytes);
 const net_cfg_t *net_cfg(void);
 UINT8     net_dhcp_state(void);
 UINT32    net_dhcp_leased_ms(void);
@@ -131,14 +138,61 @@ const UINT8 *net_tcp_rx_data(void);
 int  net_tcp_send(const UINT8 *data, UINT32 len);
 void net_tcp_consume(UINT32 n);
 
+/* ---- built-in FTP server (passive mode, anonymous login) ---------------- */
+
+typedef struct {
+  UINT32 active;
+  UINT32 port;
+  UINT32 data_connected;
+  UINT32 commands;
+  UINT32 files_sent;
+  UINT32 files_recv;
+} user_ftp_status_t;
+
+int    net_ftp_start(UINT16 port);   /* 0 ok, -1 no active NIC */
+void   net_ftp_stop(void);
+int    net_ftp_active(void);
+UINT16 net_ftp_port(void);
+UINT32 net_ftp_commands(void);
+UINT32 net_ftp_files_sent(void);
+UINT32 net_ftp_files_recv(void);
+int    net_ftp_data_connected(void);
+void   net_ftp_input(const UINT8 *p, UINT32 len, UINT32 src);
+void   net_ftp_tick(void);
+
+/* ---- built-in SMB2/SMB 2.1 file server (port 445) ---------------------- */
+
+typedef struct {
+  UINT32 active;
+  UINT32 port;
+  UINT32 connected;
+  UINT32 connections;
+  UINT32 requests;
+  UINT32 reads;
+  UINT32 writes;
+  UINT32 dialect;
+} user_smb_status_t;
+
+int    net_smb_start(UINT16 port);   /* 0 ok, -1 no active NIC */
+void   net_smb_stop(void);
+int    net_smb_active(void);
+UINT16 net_smb_port(void);
+int    net_smb_connected(void);
+UINT32 net_smb_connections(void);
+UINT32 net_smb_requests(void);
+UINT32 net_smb_reads(void);
+UINT32 net_smb_writes(void);
+UINT32 net_smb_dialect(void);
+void   net_smb_input(const UINT8 *p, UINT32 len, UINT32 src);
+void   net_smb_tick(void);
+
 /* ---- DNS: one A query over UDP ---------------------------------------- */
 
 /* Fixed local port for the single outstanding query; UDP replies are matched
  * on it in net_udp_input(). */
 #define NET_DNS_LOCAL_PORT 5353u
 
-void   net_dns_set_server(UINT32 ip);
-UINT32 net_dns_server(void);
+void   net_dns_set_server(UINT32 ip);UINT32 net_dns_server(void);
 /* 0 = query started, -1 = no link or no server configured. */
 int    net_dns_resolve(const char *name);
 /* Names that must not reach the resolver: an IPv4 literal (a fourth dot is the
@@ -199,6 +253,31 @@ UINT32      net_ncsi_elapsed_ms(void);
 const char *net_ncsi_status_name(void);
 void        net_ncsi_tick(void);
 
+/* ---- generic application-protocol transport (SYS_NETPROTO) ------------ */
+
+#define NETPROTO_MODE_TCP 0u
+#define NETPROTO_MODE_UDP 1u
+#define NETPROTO_TX_MAX   512u
+#define NETPROTO_RX_MAX   8192u
+#define NETPROTO_HOST_MAX 64u
+#define NETPROTO_UDP_LOCAL_PORT 40001u
+
+typedef struct __attribute__((packed)) {
+  UINT32 mode;
+  UINT16 port;
+  UINT16 reserved0;
+  UINT32 timeout_ms;
+  UINT32 tx_len;
+  char   host[NETPROTO_HOST_MAX];
+  UINT8  tx[NETPROTO_TX_MAX];
+} user_netproto_req_t;
+
+int  net_proto_tcp(UINT32 dst, UINT16 dport, const UINT8 *tx, UINT32 txlen,
+                   UINT8 *rx, UINT32 cap, UINT32 timeout_ms);
+int  net_proto_udp(UINT32 dst, UINT16 dport, const UINT8 *tx, UINT32 txlen,
+                   UINT8 *rx, UINT32 cap, UINT32 timeout_ms);
+void net_proto_udp_input(const UINT8 *p, UINT32 len, UINT32 src, UINT16 sport);
+
 /* Used by the protocol modules. */
 int net_send_frame(const UINT8 *frame, UINT32 len);
 int net_send_ip(UINT32 dst, UINT8 proto, const UINT8 *payload, UINT32 len);
@@ -242,6 +321,8 @@ int net_e1000_probe(void);
 int net_igb_probe(void);
 int net_virtio_probe(void);
 int net_rtl8139_probe(void);
+int net_rtl8168_probe(void);
+int net_ne2k_probe(void);
 int net_wifi_probe(void);
 
 /* ---- PCI identity table (net_ids.c) ----------------------------------- */
