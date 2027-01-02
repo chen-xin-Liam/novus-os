@@ -24,12 +24,20 @@ UINT32 g_seen_key;
 UINT8  g_seen_src;
 UINT8  g_seen_mods;
 UINT32 g_seen_count;
+UINT32 g_up_key;
+UINT32 g_up_count;
 
 void nd_input_feed_key(UINT8 src, UINT32 key, UINT8 mods) {
   g_seen_key = key;
   g_seen_src = src;
   g_seen_mods = mods;
   g_seen_count++;
+}
+
+void nd_input_feed_key_up(UINT8 src, UINT32 key) {
+  (void)src;
+  g_up_key = key;
+  g_up_count++;
 }
 
 void nd_input_feed_mouse_src(UINT8 src, INT32 dx, INT32 dy, UINT8 buttons,
@@ -102,6 +110,18 @@ static void check_no_repeat(void) {
     printf("FAIL held Right repeated (%u events)\n", g_seen_count);
   } else {
     printf("ok   held Right does not repeat\n");
+  }
+  /* Releasing the key must notify the input layer so software repeat stops. */
+  g_up_count = 0u;
+  g_up_key = 0u;
+  memset(rep, 0, sizeof(rep));
+  hid_boot_kbd_decode(&s, rep, ND_INPUT_SRC_USB);
+  if (g_up_count != 1u || g_up_key != ND_KEY_RIGHT) {
+    g_fail++;
+    printf("FAIL released Right notification (count %u key 0x%X)\n",
+           g_up_count, g_up_key);
+  } else {
+    printf("ok   released Right notifies input layer\n");
   }
 }
 

@@ -204,6 +204,7 @@ void nd_input_feed_key(UINT8 src, UINT32 key, UINT8 mods) {
   (void)key; (void)mods;
 #endif
 }
+void nd_input_feed_key_up(UINT8 src, UINT32 key) { (void)src; (void)key; }
 void nd_input_feed_mouse_src(UINT8 src, INT32 dx, INT32 dy, UINT8 buttons,
                              int absolute) {
   (void)src; (void)dx; (void)dy; (void)buttons; (void)absolute;

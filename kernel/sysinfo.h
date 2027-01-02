@@ -42,6 +42,8 @@
 #define SYSINFO_RSP_DISPLAY_CFG   0x0330u
 #define SYSINFO_REQ_DISPLAY_MODES 0x0331u /* paged mode list of one output */
 #define SYSINFO_RSP_DISPLAY_MODES 0x0332u
+#define SYSINFO_REQ_INPUTCFG      0x0333u /* pointer/keyboard input tuning */
+#define SYSINFO_RSP_INPUTCFG      0x0334u /* full input config snapshot */
 #define SYSINFO_REQ_NCSI      0x031Au /* start an NCSI connectivity probe */
 #define SYSINFO_REQ_DEVLIST   0x031Bu /* the device manager's device tree */
 #define SYSINFO_REQ_DEVFIELD  0x031Du /* one page of a device's properties */
@@ -238,6 +240,37 @@ typedef struct {
   UINT32 mods[SYSINFO_HOTKEY_SLOTS];
   UINT32 enabled[SYSINFO_HOTKEY_SLOTS];
 } sysinfo_hotkey_rsp_t;
+
+/* Mouse and keyboard input configuration. op = SYSINFO_INPUT_OP_*; SET uses
+ * id = SYSINFO_INPUT_ID_* and value in that field's unit. The reply always
+ * carries the post-change snapshot; status = 0 ok, 1 invalid op/id/value. */
+#define SYSINFO_INPUT_OP_QUERY 0u
+#define SYSINFO_INPUT_OP_SET   1u
+#define SYSINFO_INPUT_OP_RESET 2u
+
+#define SYSINFO_INPUT_ID_SPEED        0u
+#define SYSINFO_INPUT_ID_ACCEL        1u
+#define SYSINFO_INPUT_ID_REPEAT_DELAY 2u
+#define SYSINFO_INPUT_ID_SWAP_BUTTONS 3u
+
+typedef struct {
+  UINT32 op;
+  UINT32 id;
+  UINT32 value;
+  UINT32 pad;
+} sysinfo_inputcfg_req_t;
+
+typedef struct {
+  UINT32 status;
+  UINT32 version;
+  UINT32 speed;           /* percent 20..400 */
+  UINT32 accel;           /* percent 0..100 */
+  UINT32 repeat_delay_ms; /* ms 100..2000 */
+  UINT32 swap_buttons;    /* 0 or 1 */
+} sysinfo_inputcfg_rsp_t;
+
+_Static_assert(sizeof(sysinfo_inputcfg_req_t) == 16u, "inputcfg request layout");
+_Static_assert(sizeof(sysinfo_inputcfg_rsp_t) == 24u, "inputcfg reply layout");
 
 /* The graphics outputs the firmware offered: one entry per display, with
  * the mode in use, the mode the display would prefer, and whether the

@@ -17,6 +17,7 @@
 #include "bsod.h"
 #include "nd.h"
 #include "nd_input.h"
+#include "nd_inputcfg.h"
 #include "irq.h"
 #include "sched.h"
 #include "serial.h"
@@ -207,6 +208,23 @@ static INT32 g_mx;
 static INT32 g_my;
 static UINT8 g_buttons;
 static int g_absolute_mouse;
+
+/* Software key repeat. PS/2 typematic make bytes and USB HID key presses both
+ * end up in nd_input_feed_key(); releases call nd_input_feed_key_up(); the
+ * repeat tick at the end of nd_input_poll() re-emits the held key once the
+ * configured delay has elapsed, then every 40 ms. This gives every keyboard
+ * (including USB boot keyboards, which never repeated before) one cadence
+ * controlled by the input settings. */
+static int    g_rep_active;
+static UINT32 g_rep_key;
+static UINT32 g_rep_src;
+static UINT32 g_rep_mods;
+static UINT32 g_rep_next_tick;
+/* Last PS/2 make that produced a repeatable key, used to drop hardware
+ * typematic duplicates and to stop repeat on the matching break byte. */
+static int    g_ps2_make_held;
+static UINT8  g_ps2_make_code;
+static UINT8  g_ps2_make_ext;
 
 /* ---- same-frame arbitration -------------------------------------------
  * Several devices can feed the one cursor in a single nd_input_poll(): the
@@ -1604,6 +1622,15 @@ void nd_input_init(void) {
     }
   }
   g_arb_stamp = 0u;
+  g_rep_active = 0;
+  g_rep_key = 0u;
+  g_rep_src = 0u;
+  g_rep_mods = 0u;
+  g_rep_next_tick = 0u;
+  g_ps2_make_held = 0;
+  g_ps2_make_code = 0u;
+  g_ps2_make_ext = 0u;
+  nd_inputcfg_move_clear();
   g_absolute_frame = 0;
   g_absolute_src = 0xFFFFFFFFu;
   g_frame_key_count = 0u;
@@ -2172,6 +2199,7 @@ static void key_up(UINT8 code) {
 static void kbd_byte(UINT8 b) {
   UINT32 before = g_diag_key_pushes;
   UINT8  was_extended = g_extended;
+  int    typematic = 0;
 
   if (b == 0xE0) {
     g_extended = 1;
@@ -2203,6 +2231,11 @@ static void kbd_byte(UINT8 b) {
 
     bsod_key_hook(sc, 0);
     key_up(sc);
+    if (g_ps2_make_held && sc == g_ps2_make_code &&
+        was_extended == g_ps2_make_ext) {
+      g_ps2_make_held = 0;
+      nd_input_feed_key_up(ND_INPUT_SRC_PS2_KBD, 0u);
+    }
     /* A break byte closes whatever key the 0xE0 prefix introduced, so the
      * prefix state ends here as well. Only the make path used to clear it:
      * the release of an arrow/Home/End/Delete key (E0 48 then E0 C8) left
@@ -2213,8 +2246,24 @@ static void kbd_byte(UINT8 b) {
       g_extended = 0;
     }
   } else {
+    int modifier = (b == 0x2A || b == 0x36 || b == 0x1D || b == 0x38);
+
     bsod_key_hook(b, 1);
-    key_down(b);
+    /* Hardware typematic repeats send the same make code again while the key
+     * is still down. Ignore those bytes: the software repeat tick applies
+     * the user's configured repeat delay uniformly, including on USB HID
+     * keyboards that never send typematic reports at all. */
+    if (!(g_ps2_make_held && b == g_ps2_make_code &&
+          was_extended == g_ps2_make_ext)) {
+      if (!modifier) {
+        g_ps2_make_held = 1;
+        g_ps2_make_code = b;
+        g_ps2_make_ext = was_extended;
+      }
+      key_down(b);
+    } else {
+      typematic = 1;
+    }
     g_extended = 0;
   }
   /* A byte the decoder swallowed is the one case a "dead keyboard" report
@@ -2223,7 +2272,7 @@ static void kbd_byte(UINT8 b) {
    * make code that produced nothing (modifier and unmapped codes are
    * legitimately silent) with the state that ate it, for the first few only -
    * a whole keyboard of these would bury the console. */
-  if (g_diag_key_pushes == before && (b & 0x80u) == 0u &&
+  if (!typematic && g_diag_key_pushes == before && (b & 0x80u) == 0u &&
       (g_keymap[b] != 0 || g_keymap_shift[b] != 0) &&
       g_kbd_swallow_log < 24u) {
     g_kbd_swallow_log++;
@@ -2465,7 +2514,13 @@ static void nd_flush_src_moves(UINT8 src) {
   }
   s->count = 0u;
   if (dx != 0 || dy != 0) {
-    nd_commit_move(dx, dy);
+    INT32 sx = dx;
+    INT32 sy = dy;
+
+    nd_inputcfg_move(dx, dy, &sx, &sy);
+    if (sx != 0 || sy != 0) {
+      nd_commit_move(sx, sy);
+    }
   }
 }
 
@@ -2510,6 +2565,10 @@ void nd_input_feed_mouse_src(UINT8 src, INT32 dx, INT32 dy, UINT8 buttons,
   if (src >= ND_INPUT_SRC_COUNT) {
     src = ND_INPUT_SRC_OTHER;
   }
+  /* Input settings sit at the hardware boundary: every source reports raw
+   * buttons, and the logical mask compared against g_buttons has left/right
+   * swapped when the user asked for it. */
+  buttons = nd_inputcfg_map_buttons(buttons);
   /* A button edge is an event with a position, and that position must be the
    * one this packet (and the packets before it in this frame) produced. It
    * used to be stamped before the movement was applied, so a press that came
@@ -2524,8 +2583,16 @@ void nd_input_feed_mouse_src(UINT8 src, INT32 dx, INT32 dy, UINT8 buttons,
       if (absolute != 0) {
         g_absolute_frame = 1;
         g_absolute_src = src;
+        nd_commit_move(dx, dy);
+      } else {
+        INT32 sx = dx;
+        INT32 sy = dy;
+
+        nd_inputcfg_move(dx, dy, &sx, &sy);
+        if (sx != 0 || sy != 0) {
+          nd_commit_move(sx, sy);
+        }
       }
-      nd_commit_move(dx, dy);
     }
     nd_commit_buttons(buttons);
     return;
@@ -2588,6 +2655,60 @@ void nd_input_feed_key(UINT8 src, UINT32 key, UINT8 mods) {
   ev.y = (INT16)g_my;
   ev.mods = mods;
   nd_input_push(&ev);
+
+  /* This press owns the repeat timer until it is released or another key is
+   * pressed. Repeats are generated later by nd_input_repeat_tick(). */
+  g_rep_active = 1;
+  g_rep_key = key;
+  g_rep_src = src;
+  g_rep_mods = (UINT32)mods;
+  g_rep_next_tick = (UINT32)sched_ticks() + nd_inputcfg_repeat_ticks();
+}
+
+static int nd_same_key(UINT32 a, UINT32 b) {
+  if (a == b) {
+    return 1;
+  }
+  if (a >= 'A' && a <= 'Z') a = a - 'A' + 'a';
+  if (b >= 'A' && b <= 'Z') b = b - 'A' + 'a';
+  return a == b;
+}
+
+void nd_input_feed_key_up(UINT8 src, UINT32 key) {
+  if (!g_rep_active) {
+    return;
+  }
+  if (src < ND_INPUT_SRC_COUNT && src != g_rep_src) {
+    return;
+  }
+  if (key != 0u && !nd_same_key(key, g_rep_key)) {
+    return;
+  }
+  g_rep_active = 0;
+}
+
+/* Called once per nd_input_poll(), after the hardware sources have been
+ * drained. A repeat bypasses nd_input_feed_key() so it never resets its own
+ * timer and never collides with the one-event-per-key frame de-duplication. */
+static void nd_input_repeat_tick(void) {
+  UINT32 now;
+  nd_event_t ev;
+
+  if (!g_rep_active) {
+    return;
+  }
+  now = (UINT32)sched_ticks();
+  if ((INT32)(now - g_rep_next_tick) < 0) {
+    return;
+  }
+  memset(&ev, 0, sizeof(ev));
+  ev.type = ND_EV_KEY;
+  ev.key = g_rep_key;
+  ev.x = (INT16)g_mx;
+  ev.y = (INT16)g_my;
+  ev.mods = (UINT8)g_rep_mods;
+  nd_input_push(&ev);
+  g_rep_next_tick = now + nd_inputcfg_repeat_interval_ticks();
 }
 
 /* A frame is one nd_input_poll() call: all in-tree sources feed from there. */
@@ -2638,7 +2759,13 @@ static void nd_arb_frame_end(void) {
     s = &g_src_moves[winner];
     commits = s->count;
     for (i = 0; i < s->count; i++) {
-      nd_commit_move(s->move[i].dx, s->move[i].dy);
+      INT32 sx = s->move[i].dx;
+      INT32 sy = s->move[i].dy;
+
+      nd_inputcfg_move(s->move[i].dx, s->move[i].dy, &sx, &sy);
+      if (sx != 0 || sy != 0) {
+        nd_commit_move(sx, sy);
+      }
     }
   }
   for (i = 0; i < ND_INPUT_SRC_COUNT; i++) {
@@ -3141,6 +3268,7 @@ void nd_input_poll(void) {
   usb_hid_poll();    /* collect USB keyboard/mouse reports, if any */
   i2c_hid_poll();    /* the laptop touchpad behind the PCH's I2C block */
   nd_arb_frame_end(); /* one cursor move per source: arbitrate the frame */
+  nd_input_repeat_tick();
 }
 /* Self test for the one thing a mouse-only host cannot prove from outside:
  * an IntelliMouse packet carries wheel notches in the low nibble of its

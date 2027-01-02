@@ -301,6 +301,7 @@ void bsod_key_hook(UINT8 scancode, int down) {
   (void)down;
 }
 #include "../kernel/irq.c"
+#include "../graphics/nd_inputcfg.c"
 #include "../graphics/nd_input.c"
 #include "../kernel/serial.c"
 #include "../drivers/net/net_e1000.c"
@@ -1442,6 +1443,143 @@ static void test_probe_failures(void) {
   CHECK(irq_unregister(20u, counted, &calls) == 0);
 }
 
+static void test_input_config(void) {
+  nd_event_t event;
+  INT32 ox = 0;
+  INT32 oy = 0;
+
+  /* Pure transform: defaults are identity, speed scales, acceleration boosts
+   * large moves, fractional pixels carry across samples. */
+  nd_inputcfg_reset();
+  CHECK(nd_inputcfg_get()->speed == 100u && nd_inputcfg_get()->accel == 0u &&
+        nd_inputcfg_get()->repeat_delay_ms == 500u &&
+        nd_inputcfg_get()->swap_buttons == 0u);
+  nd_inputcfg_move(5, -3, &ox, &oy);
+  CHECK(ox == 5 && oy == -3);
+  CHECK(nd_inputcfg_set_speed(200u) == ND_INPUTCFG_OK);
+  nd_inputcfg_move(5, -3, &ox, &oy);
+  CHECK(ox == 10 && oy == -6);
+  nd_inputcfg_reset();
+  CHECK(nd_inputcfg_set_speed(50u) == ND_INPUTCFG_OK);
+  nd_inputcfg_move(1, 0, &ox, &oy);
+  CHECK(ox == 0);
+  nd_inputcfg_move(1, 0, &ox, &oy);
+  CHECK(ox == 1);
+  nd_inputcfg_reset();
+  CHECK(nd_inputcfg_set_accel(100u) == ND_INPUTCFG_OK);
+  nd_inputcfg_move(16, 16, &ox, &oy);
+  CHECK(ox == 32 && oy == 32);
+  CHECK(nd_inputcfg_set_speed(5u) == ND_INPUTCFG_EINVAL);
+  CHECK(nd_inputcfg_set_repeat_delay(99u) == ND_INPUTCFG_EINVAL);
+  CHECK(nd_inputcfg_set(ND_INPUTCFG_ID_SWAP_BUTTONS, 2u) == ND_INPUTCFG_EINVAL);
+
+  /* Pipeline: pointer speed is applied to relative samples. */
+  nd_inputcfg_reset();
+  CHECK(nd_inputcfg_set_speed(200u) == ND_INPUTCFG_OK);
+  g_head = 0;
+  g_tail = 0;
+  g_mx = 100;
+  g_my = 100;
+  g_buttons = 0;
+  nd_arb_frame_begin();
+  nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, 5, -3, 0, 0);
+  nd_arb_frame_end();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_MOUSE_MOVE &&
+        event.dx == 10 && event.dy == -6 && event.x == 110 && event.y == 94);
+  CHECK(!nd_input_pop(&event));
+
+  /* Pipeline: acceleration doubles a 32 px diagonal move at 100%. */
+  nd_inputcfg_reset();
+  CHECK(nd_inputcfg_set_accel(100u) == ND_INPUTCFG_OK);
+  g_head = 0;
+  g_tail = 0;
+  g_mx = 100;
+  g_my = 100;
+  nd_arb_frame_begin();
+  nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, 16, 16, 0, 0);
+  nd_arb_frame_end();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_MOUSE_MOVE &&
+        event.dx == 32 && event.dy == 32 && event.x == 132 && event.y == 132);
+  CHECK(!nd_input_pop(&event));
+
+  /* Pipeline: swapping buttons reports the physical left button as the
+   * logical right button on press and release, and survives the round trip. */
+  nd_inputcfg_reset();
+  CHECK(nd_inputcfg_set_swap_buttons(1) == ND_INPUTCFG_OK);
+  CHECK(nd_inputcfg_map_buttons(0x01u) == 0x02u);
+  CHECK(nd_inputcfg_map_buttons(0x02u) == 0x01u);
+  CHECK(nd_inputcfg_map_buttons(0x05u) == 0x06u);
+  g_head = 0;
+  g_tail = 0;
+  g_buttons = 0;
+  nd_arb_frame_begin();
+  nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, 0, 0, 0x01u, 0);
+  nd_arb_frame_end();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_MOUSE_DOWN &&
+        event.button == 0x02u && g_buttons == 0x02u);
+  nd_arb_frame_begin();
+  nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, 0, 0, 0x00u, 0);
+  nd_arb_frame_end();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_MOUSE_UP &&
+        event.button == 0x02u && g_buttons == 0u);
+  nd_inputcfg_reset();
+  nd_arb_frame_begin();
+  nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, 0, 0, 0x02u, 0);
+  nd_arb_frame_end();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_MOUSE_DOWN &&
+        event.button == 0x02u);
+  nd_arb_frame_begin();
+  nd_input_feed_mouse_src(ND_INPUT_SRC_PS2_MOUSE, 0, 0, 0x00u, 0);
+  nd_arb_frame_end();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_MOUSE_UP);
+
+  /* Software key repeat honours the configured delay, repeats every 40 ms,
+   * and stops on release. */
+  nd_inputcfg_reset();
+  CHECK(nd_inputcfg_set_repeat_delay(200u) == ND_INPUTCFG_OK);
+  g_head = 0;
+  g_tail = 0;
+  g_rep_active = 0;
+  test_ticks = 1000u;
+  nd_input_feed_key(ND_INPUT_SRC_PS2_KBD, 'A', ND_MOD_SHIFT);
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY &&
+        event.key == 'A' && event.mods == ND_MOD_SHIFT);
+  test_ticks = 1019u;
+  nd_input_repeat_tick();
+  CHECK(!nd_input_pop(&event));
+  test_ticks = 1020u;
+  nd_input_repeat_tick();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY &&
+        event.key == 'A' && event.mods == ND_MOD_SHIFT);
+  test_ticks = 1024u;
+  nd_input_repeat_tick();
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'A');
+  CHECK(!nd_input_pop(&event));
+  nd_input_feed_key_up(ND_INPUT_SRC_PS2_KBD, 'a');
+  test_ticks = 2000u;
+  nd_input_repeat_tick();
+  CHECK(!nd_input_pop(&event));
+
+  /* PS/2 typematic duplicates are ignored so the software delay wins; the
+   * break byte stops repeat and a fresh make works again. */
+  nd_inputcfg_reset();
+  g_head = 0;
+  g_tail = 0;
+  g_rep_active = 0;
+  g_ps2_make_held = 0;
+  test_ticks = 3000u;
+  kbd_byte(0x1Eu);
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
+  kbd_byte(0x1Eu);
+  CHECK(!nd_input_pop(&event));
+  kbd_byte(0x9Eu);
+  test_ticks = 3100u;
+  nd_input_repeat_tick();
+  CHECK(!nd_input_pop(&event));
+  kbd_byte(0x1Eu);
+  CHECK(nd_input_pop(&event) && event.type == ND_EV_KEY && event.key == 'a');
+}
+
 int main(void) {
   test_irq();
   test_accounting();
@@ -1451,6 +1589,7 @@ int main(void) {
   test_ps2_led_parameter();
   test_ps2_kbd_answers();
   test_input_arbitration();
+  test_input_config();
   test_serial();
   test_e1000();
   test_probe_failures();

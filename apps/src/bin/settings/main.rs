@@ -78,28 +78,33 @@ enum Page {
     Time,
     Look,
     Apps,
+    Input,
     Hotkeys,
     Notify,
     Update,
     About,
 }
 
-const PAGES: [Page; 8] = [
+const PAGES: [Page; 9] = [
     Page::System,
     Page::Time,
     Page::Look,
     Page::Apps,
+    Page::Input,
     Page::Hotkeys,
     Page::Notify,
     Page::Update,
     Page::About,
 ];
-const PAGE_NAMES: [&str; 8] = ["系统", "时间", "个性化", "应用", "快捷键", "通知", "更新", "关于"];
-const PAGE_SUB: [&str; 8] = [
+const PAGE_NAMES: [&str; 9] = [
+    "系统", "时间", "个性化", "应用", "输入", "快捷键", "通知", "更新", "关于",
+];
+const PAGE_SUB: [&str; 9] = [
     "设备信息与实时资源",
     "时钟、日期与时区",
     "颜色与应用外观",
     "内置应用的运行状态",
+    "鼠标指针与键盘重复设置",
     "自定义全局快捷键与冲突检测",
     "应用弹窗、历史记录与权限",
     "系统与应用更新",
@@ -116,10 +121,11 @@ fn page_index(p: Page) -> usize {
         Page::Time => 1,
         Page::Look => 2,
         Page::Apps => 3,
-        Page::Hotkeys => 4,
-        Page::Notify => 5,
-        Page::Update => 6,
-        Page::About => 7,
+        Page::Input => 4,
+        Page::Hotkeys => 5,
+        Page::Notify => 6,
+        Page::Update => 7,
+        Page::About => 8,
     }
 }
 
@@ -158,6 +164,8 @@ struct State {
     pending_update: Option<UpdateAction>,
     hk: Option<sinfo::Hotkeys>,
     hk_capture: Option<u8>,
+    /// Cached mouse/keyboard configuration from sysinfo (page "输入").
+    input: Option<sinfo::InputCfg>,
     notify_perm: [sinfo::NotifyPerm; sinfo::NOTIFY_APP_MAX],
     n_notify: usize,
     notify_unread: u32,
@@ -255,6 +263,12 @@ fn nav_glyph(w: &mut wm::Win, x: i16, y: i16, page: Page, c: u32) {
             w.fill(x + s, y, t, t, c);
             w.fill(x, y + s, t, t, c);
             w.fill(x + s, y + s, t, t, c);
+        }
+        Page::Input => {
+            /* Mouse: body outline, centre wheel and the split button line. */
+            w.round_frame(x + g * 2 / 10, y, g * 6 / 10, at(9) - y, 3, c);
+            w.shape(wm::OP_VLINE, cx, y + g * 2 / 10, 0, g * 2 / 10, c);
+            w.shape(wm::OP_HLINE, x + g * 2 / 10, at(5), g * 6 / 10, 1, c);
         }
         Page::Hotkeys => {
             /* Keyboard: body outline, two keys and a space bar. */
@@ -822,6 +836,131 @@ fn load_notify(sys_port: u64, s: &mut State) {
     }
 }
 
+/* ---- 输入页（鼠标与键盘） --------------------------------------------- */
+
+fn input_card_top() -> i16 { ui::px(80) }
+fn input_kbd_top() -> i16 { input_card_top() + ui::px(216) }
+fn input_speed_y() -> i16 { input_card_top() + ui::px(48) }
+fn input_accel_y() -> i16 { input_card_top() + ui::px(96) }
+fn input_swap_y() -> i16 { input_card_top() + ui::px(144) }
+fn input_repeat_y() -> i16 { input_kbd_top() + ui::px(48) }
+
+fn input_dec_rect(y: i16) -> (i16, i16, i16, i16) {
+    let right = ui::content_x() + ui::content_w() - ui::px(14);
+
+    (right - ui::px(86), y, ui::px(36), ui::px(26))
+}
+
+fn input_inc_rect(y: i16) -> (i16, i16, i16, i16) {
+    let right = ui::content_x() + ui::content_w() - ui::px(14);
+
+    (right - ui::px(42), y, ui::px(36), ui::px(26))
+}
+
+fn input_swap_rect(y: i16) -> (i16, i16, i16, i16) {
+    let right = ui::content_x() + ui::content_w() - ui::px(14);
+
+    (right - ui::px(86), y, ui::px(72), ui::px(26))
+}
+
+fn input_reset_rect() -> (i16, i16, i16, i16) {
+    (ui::content_x() + 14, input_kbd_top() + ui::px(138), ui::px(112), ui::px(26))
+}
+
+fn input_apply(s: &mut State, sys_port: u64, id: u32, value: u32, ok: &'static str) {
+    match sinfo::input_set(sys_port, id, value) {
+        Some(r) if r.status == 0 => {
+            s.input = Some(r);
+            s.note = ok;
+        }
+        Some(_) => {
+            s.note = ui::l("输入设置值无效，未修改", "Invalid input setting, not changed");
+        }
+        None => {
+            s.note = ui::l("输入设置服务未响应", "Input settings service did not answer");
+        }
+    }
+}
+
+fn page_input(w: &mut wm::Win, s: &State) {
+    let cx = ui::content_x();
+    let cw = ui::content_w();
+    let top = input_card_top();
+
+    card(w, cx, top, cw, ui::px(200), ui::l("鼠标", "Mouse"));
+    let Some(cfg) = s.input else {
+        w.text(cx + 14, top + ui::px(48), ui::danger(),
+               ui::l("无法读取输入设置（sysinfo 未响应）",
+                     "Input settings unavailable (sysinfo did not answer)"));
+        return;
+    };
+
+    let sy = input_speed_y();
+    w.text(cx + 14, sy + ui::px(6), ui::dim(), ui::l("光标速度", "Pointer speed"));
+    let mut b = ui::Buf::new();
+    b.num(cfg.speed).s("%");
+    w.text(cx + ui::px(150), sy + ui::px(6), ui::text(), b.str());
+    let (dx, dy, dw, dh) = input_dec_rect(sy);
+    ui::ghost(w, dx, dy, dw, dh, "-");
+    let (ix, iy, iw, ih) = input_inc_rect(sy);
+    ui::ghost(w, ix, iy, iw, ih, "+");
+
+    let ay = input_accel_y();
+    w.text(cx + 14, ay + ui::px(6), ui::dim(), ui::l("指针加速度", "Acceleration"));
+    let mut ab = ui::Buf::new();
+    if cfg.accel == 0 {
+        ab.s(ui::l("关闭", "Off"));
+    } else {
+        ab.num(cfg.accel).s("%");
+    }
+    w.text(cx + ui::px(150), ay + ui::px(6),
+           if cfg.accel != 0 { s.accent } else { ui::text() }, ab.str());
+    let (adx, ady, adw, adh) = input_dec_rect(ay);
+    ui::ghost(w, adx, ady, adw, adh, "-");
+    let (aix, aiy, aiw, aih) = input_inc_rect(ay);
+    ui::ghost(w, aix, aiy, aiw, aih, "+");
+
+    let wy = input_swap_y();
+    w.text(cx + 14, wy + ui::px(6), ui::dim(), ui::l("鼠标按键", "Mouse buttons"));
+    let swapped = cfg.swap_buttons != 0;
+    w.text(cx + ui::px(150), wy + ui::px(6),
+           if swapped { s.accent } else { ui::text() },
+           if swapped { ui::l("已交换（左键 ↔ 右键）", "Swapped (left ↔ right)") }
+           else { ui::l("默认（左键为主）", "Default (left button)") });
+    let (wx, wy2, ww, wh) = input_swap_rect(wy);
+    button(w, wx, wy2, ww, wh, if swapped { ui::l("还原", "Restore") } else { ui::l("交换", "Swap") },
+           s.accent, false, false);
+
+    w.text(cx + 14, top + ui::px(178), ui::dim(),
+           ui::l("100% 为原始位移；加速度 0% 关闭，数值越高高速移动时位移越大。",
+                 "100% is raw motion; 0% acceleration is off, higher boosts fast moves."));
+
+    let ktop = input_kbd_top();
+    card(w, cx, ktop, cw, ui::px(190), ui::l("键盘", "Keyboard"));
+    let ry = input_repeat_y();
+    w.text(cx + 14, ry + ui::px(6), ui::dim(),
+           ui::l("按键重复延迟", "Key repeat delay"));
+    let mut rb = ui::Buf::new();
+    rb.num(cfg.repeat_delay_ms).s(" ms");
+    w.text(cx + ui::px(150), ry + ui::px(6), ui::text(), rb.str());
+    let (rdx, rdy, rdw, rdh) = input_dec_rect(ry);
+    ui::ghost(w, rdx, rdy, rdw, rdh, "-");
+    let (rix, riy, riw, rih) = input_inc_rect(ry);
+    ui::ghost(w, rix, riy, riw, rih, "+");
+
+    w.text(cx + 14, ktop + ui::px(90), ui::dim(),
+           ui::l("按住字符键时，首次重复前的等待时间（100–2000 ms）。",
+                 "Wait before a held key starts repeating (100–2000 ms)."));
+    w.text(cx + 14, ktop + ui::px(108), ui::dim(),
+           ui::l("重复间隔固定为 40 ms，PS/2 与 USB 键盘统一由软件重复。",
+                 "Repeat interval is fixed at 40 ms for PS/2 and USB keyboards."));
+    let (rx, ryy, rw, rh) = input_reset_rect();
+    button(w, rx, ryy, rw, rh, ui::l("恢复默认", "Reset defaults"), s.accent, false, false);
+    w.text(cx + 14, ktop + ui::px(170), ui::dim(),
+           ui::l("修改即时生效并保存到 input.cfg（Live 仅本次运行）。",
+                 "Changes apply immediately and save to input.cfg (RAM only on Live)."));
+}
+
 fn page_notify(w: &mut wm::Win, s: &State) {
     let cx = ui::content_x();
     let cw = ui::content_w();
@@ -1311,6 +1450,7 @@ fn draw(w: &mut wm::Win, s: &State, menu: &ui::Menu) {
         Page::Time => page_time(w, s),
         Page::Look => page_look(w, s),
         Page::Apps => page_apps(w, s),
+        Page::Input => page_input(w, s),
         Page::Hotkeys => page_hotkeys(w, s),
         Page::Notify => page_notify(w, s),
         Page::Update => page_update(w, s),
@@ -1373,10 +1513,11 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("时间", "Time"), 12, 0),
             ui::MenuItem::new(ui::l("个性化", "Personalization"), 13, 0),
             ui::MenuItem::new(ui::l("应用", "Apps"), 14, 0),
-            ui::MenuItem::new(ui::l("快捷键", "Shortcuts"), 15, 0),
-            ui::MenuItem::new(ui::l("通知", "Notifications"), 16, 0),
-            ui::MenuItem::new(ui::l("更新", "Update"), 17, 0),
-            ui::MenuItem::new(ui::l("关于", "About"), 18, 0),
+            ui::MenuItem::new(ui::l("输入", "Input"), 15, 0),
+            ui::MenuItem::new(ui::l("快捷键", "Shortcuts"), 16, 0),
+            ui::MenuItem::new(ui::l("通知", "Notifications"), 17, 0),
+            ui::MenuItem::new(ui::l("更新", "Update"), 18, 0),
+            ui::MenuItem::new(ui::l("关于", "About"), 19, 0),
         ]);
     } else if s.install_ok {
         menu.set(&[
@@ -1387,9 +1528,10 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("时间", "Time"), 12, 0),
             ui::MenuItem::new(ui::l("个性化", "Personalization"), 13, 0),
             ui::MenuItem::new(ui::l("应用", "Apps"), 14, 0),
-            ui::MenuItem::new(ui::l("快捷键", "Shortcuts"), 15, 0),
-            ui::MenuItem::new(ui::l("通知", "Notifications"), 16, 0),
-            ui::MenuItem::new(ui::l("更新", "Update"), 17, 0),
+            ui::MenuItem::new(ui::l("输入", "Input"), 15, 0),
+            ui::MenuItem::new(ui::l("快捷键", "Shortcuts"), 16, 0),
+            ui::MenuItem::new(ui::l("通知", "Notifications"), 17, 0),
+            ui::MenuItem::new(ui::l("更新", "Update"), 18, 0),
         ]);
     } else {
         menu.set(&[
@@ -1399,9 +1541,10 @@ fn settings_menu(menu: &mut ui::Menu, x: i32, y: i32, s: &State) {
             ui::MenuItem::new(ui::l("时间", "Time"), 12, 0),
             ui::MenuItem::new(ui::l("个性化", "Personalization"), 13, 0),
             ui::MenuItem::new(ui::l("应用", "Apps"), 14, 0),
-            ui::MenuItem::new(ui::l("快捷键", "Shortcuts"), 15, 0),
-            ui::MenuItem::new(ui::l("通知", "Notifications"), 16, 0),
-            ui::MenuItem::new(ui::l("更新", "Update"), 17, 0),
+            ui::MenuItem::new(ui::l("输入", "Input"), 15, 0),
+            ui::MenuItem::new(ui::l("快捷键", "Shortcuts"), 16, 0),
+            ui::MenuItem::new(ui::l("通知", "Notifications"), 17, 0),
+            ui::MenuItem::new(ui::l("更新", "Update"), 18, 0),
         ]);
     }
     menu.open(x, y, ui::cw(), ui::ch());
@@ -1430,7 +1573,7 @@ fn settings_action(action: u16, w: &mut wm::Win, s: &mut State, sys_port: u64) {
 
             handle_click(w, s, x as i32, y as i32, sys_port)
         }
-        11..=18 => {
+        11..=19 => {
             let i = (action - 11) as i16;
             let y = ui::px(62) + i * ui::px(42) + ui::px(20);
 
@@ -1555,6 +1698,7 @@ pub extern "C" fn _start() -> ! {
         pending_update: None,
         hk: None,
         hk_capture: None,
+        input: None,
         notify_perm: [sinfo::NotifyPerm::EMPTY; sinfo::NOTIFY_APP_MAX],
         n_notify: 0,
         notify_unread: 0,
@@ -1575,6 +1719,7 @@ pub extern "C" fn _start() -> ! {
     load_stats(sys_port, &mut s.st);
     s.n_tasks = load_tasks(sys_port, &mut s.tasks);
     s.hk = sinfo::hotkeys(sys_port);
+    s.input = sinfo::inputcfg(sys_port);
     load_notify(sys_port, &mut s);
     draw(&mut win, &s, &menu);
 
@@ -1772,6 +1917,9 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                 }
                 if *p == Page::Hotkeys {
                     s.hk = sinfo::hotkeys(sys_port);
+                }
+                if *p == Page::Input {
+                    s.input = sinfo::inputcfg(sys_port);
                 }
                 if *p == Page::Update {
                     refresh_updates(s);
@@ -1987,6 +2135,70 @@ fn handle_click(w: &mut wm::Win, s: &mut State, x: i32, y: i32, sys_port: u64) {
                     };
                     return;
                 }
+            }
+        }
+        Page::Input => {
+            let Some(cfg) = s.input else {
+                s.input = sinfo::inputcfg(sys_port);
+                s.note = match s.input {
+                    Some(_) => "已读取输入设置",
+                    None => "输入设置服务未响应",
+                };
+                return;
+            };
+            let sy = input_speed_y();
+            if in_rect(x, y, input_dec_rect(sy)) {
+                let v = cfg.speed.saturating_sub(sinfo::INPUT_SPEED_STEP)
+                    .max(sinfo::INPUT_SPEED_MIN);
+                input_apply(s, sys_port, sinfo::INPUT_ID_SPEED, v, "光标速度已更新");
+                return;
+            }
+            if in_rect(x, y, input_inc_rect(sy)) {
+                let v = (cfg.speed + sinfo::INPUT_SPEED_STEP).min(sinfo::INPUT_SPEED_MAX);
+                input_apply(s, sys_port, sinfo::INPUT_ID_SPEED, v, "光标速度已更新");
+                return;
+            }
+            let ay = input_accel_y();
+            if in_rect(x, y, input_dec_rect(ay)) {
+                let v = cfg.accel.saturating_sub(sinfo::INPUT_ACCEL_STEP);
+                input_apply(s, sys_port, sinfo::INPUT_ID_ACCEL, v, "指针加速度已更新");
+                return;
+            }
+            if in_rect(x, y, input_inc_rect(ay)) {
+                let v = (cfg.accel + sinfo::INPUT_ACCEL_STEP).min(sinfo::INPUT_ACCEL_MAX);
+                input_apply(s, sys_port, sinfo::INPUT_ID_ACCEL, v, "指针加速度已更新");
+                return;
+            }
+            let wy = input_swap_y();
+            if in_rect(x, y, input_swap_rect(wy)) {
+                let v = if cfg.swap_buttons != 0 { 0 } else { 1 };
+                input_apply(s, sys_port, sinfo::INPUT_ID_SWAP_BUTTONS, v,
+                            if v != 0 { "鼠标左右键已交换" } else { "鼠标左右键已还原" });
+                return;
+            }
+            let ry = input_repeat_y();
+            if in_rect(x, y, input_dec_rect(ry)) {
+                let v = cfg.repeat_delay_ms.saturating_sub(sinfo::INPUT_REPEAT_STEP)
+                    .max(sinfo::INPUT_REPEAT_MIN);
+                input_apply(s, sys_port, sinfo::INPUT_ID_REPEAT_DELAY, v, "按键重复延迟已更新");
+                return;
+            }
+            if in_rect(x, y, input_inc_rect(ry)) {
+                let v = (cfg.repeat_delay_ms + sinfo::INPUT_REPEAT_STEP)
+                    .min(sinfo::INPUT_REPEAT_MAX);
+                input_apply(s, sys_port, sinfo::INPUT_ID_REPEAT_DELAY, v, "按键重复延迟已更新");
+                return;
+            }
+            if in_rect(x, y, input_reset_rect()) {
+                match sinfo::input_reset(sys_port) {
+                    Some(r) if r.status == 0 => {
+                        s.input = Some(r);
+                        s.note = "输入设置已恢复默认";
+                    }
+                    Some(_) => s.note = "恢复默认被拒绝",
+                    None => s.note = "输入设置服务未响应",
+                }
+                return;
             }
         }
         Page::Hotkeys => {

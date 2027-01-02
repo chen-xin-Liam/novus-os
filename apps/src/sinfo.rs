@@ -44,6 +44,8 @@ pub const REQ_DISPLAY_CFG: u16 = 0x032F;
 pub const RSP_DISPLAY_CFG: u16 = 0x0330;
 pub const REQ_DISPLAY_MODES: u16 = 0x0331;
 pub const RSP_DISPLAY_MODES: u16 = 0x0332;
+pub const REQ_INPUTCFG: u16 = 0x0333;
+pub const RSP_INPUTCFG: u16 = 0x0334;
 
 /* Multi-monitor control ops (kernel/sysinfo.h). */
 pub const DCFG_OP_QUERY: u32 = 0;
@@ -641,6 +643,69 @@ pub fn hotkey_capture(port: u64, on: bool) -> Option<Hotkeys> {
 pub const MODE_LIGHT: u32 = 0;
 pub const MODE_DARK: u32 = 1;
 pub const MODE_AUTO: u32 = 2;
+
+/* ---- mouse / keyboard input tuning ------------------------------------ */
+
+pub const INPUT_OP_QUERY: u32 = 0;
+pub const INPUT_OP_SET: u32 = 1;
+pub const INPUT_OP_RESET: u32 = 2;
+
+pub const INPUT_ID_SPEED: u32 = 0;
+pub const INPUT_ID_ACCEL: u32 = 1;
+pub const INPUT_ID_REPEAT_DELAY: u32 = 2;
+pub const INPUT_ID_SWAP_BUTTONS: u32 = 3;
+
+pub const INPUT_SPEED_MIN: u32 = 20;
+pub const INPUT_SPEED_MAX: u32 = 400;
+pub const INPUT_SPEED_STEP: u32 = 10;
+pub const INPUT_ACCEL_MAX: u32 = 100;
+pub const INPUT_ACCEL_STEP: u32 = 10;
+pub const INPUT_REPEAT_MIN: u32 = 100;
+pub const INPUT_REPEAT_MAX: u32 = 2000;
+pub const INPUT_REPEAT_STEP: u32 = 50;
+
+/// Mouse and keyboard configuration snapshot (sysinfo_inputcfg_rsp_t).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InputCfg {
+    pub status: u32,
+    pub version: u32,
+    pub speed: u32,
+    pub accel: u32,
+    pub repeat_delay_ms: u32,
+    pub swap_buttons: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<InputCfg>() == 24);
+
+#[repr(C)]
+struct InputCfgReq {
+    op: u32,
+    id: u32,
+    value: u32,
+    pad: u32,
+}
+
+fn input_query(port: u64, op: u32, id: u32, value: u32) -> Option<InputCfg> {
+    let req = InputCfgReq { op, id, value, pad: 0 };
+
+    query(port, REQ_INPUTCFG, ipc::bytes_of(&req), RSP_INPUTCFG)?.read()
+}
+
+/// Current input settings; None when sysinfo did not answer.
+pub fn inputcfg(port: u64) -> Option<InputCfg> {
+    input_query(port, INPUT_OP_QUERY, 0, 0)
+}
+
+/// Change one field (INPUT_ID_*) to a new value; returns the resulting snapshot.
+pub fn input_set(port: u64, id: u32, value: u32) -> Option<InputCfg> {
+    input_query(port, INPUT_OP_SET, id, value)
+}
+
+/// Restore all input settings to their defaults.
+pub fn input_reset(port: u64) -> Option<InputCfg> {
+    input_query(port, INPUT_OP_RESET, 0, 0)
+}
 
 #[repr(C)]
 struct ListReq {

@@ -65,6 +65,7 @@
 #include "boot_menu.h"
 #include "boot_cfg.h"
 #include "hotkey_cfg.h"
+#include "input_cfg.h"
 #include "notify_cfg.h"
 #include "nksym.h"
 #include "nkm.h"
@@ -1654,6 +1655,10 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   /* Load persisted global hotkey bindings before the WM and shell start
    * matching keys against them. */
   hotkey_cfg_init();
+
+  /* Mouse/keyboard tuning: pointer speed, acceleration, key repeat delay
+   * and swapped mouse buttons. Loaded before the input decoders start. */
+  input_cfg_init();
 
   /* Notification center: reset runtime queues and load per-app permissions
    * from /Novus/kernel/core/notify.cfg before any app or shell can post. */

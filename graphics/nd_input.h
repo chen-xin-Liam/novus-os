@@ -138,6 +138,11 @@ void nd_input_feed_wheel(UINT8 src, INT32 notches);
  * produce one event; one source repeating a key keeps its old behaviour. */
 void nd_input_feed_key(UINT8 src, UINT32 key, UINT8 mods);
 
+/* Release notification from a keyboard source. key = 0 stops whatever that
+ * source is repeating; a non-zero key stops only when it matches the held
+ * key (ASCII letters compared case-insensitively). */
+void nd_input_feed_key_up(UINT8 src, UINT32 key);
+
 /* Compatibility wrapper: feeds from an unlabelled source. */
 void nd_input_feed_mouse(INT32 dx, INT32 dy, UINT8 buttons);
 

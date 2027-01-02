@@ -165,6 +165,29 @@ void hid_boot_kbd_decode(hid_boot_kbd_t *s, const UINT8 *rep, UINT8 src) {
       }
     }
   }
+  /* Tell the input layer about keys that left the boot report so the
+   * configured software key repeat stops when the key is released. */
+  for (i = 0; i < 6; i++) {
+    UINT8  old = s->prev[i];
+    UINT32 j;
+    UINT32 key;
+
+    if (old == 0u || old == 0x39u) {
+      continue; /* empty slot or Caps Lock (a toggle, never repeated) */
+    }
+    for (j = 2u; j < HID_BOOT_KBD_REPORT; j++) {
+      if (rep[j] == old) {
+        break;
+      }
+    }
+    if (j < HID_BOOT_KBD_REPORT) {
+      continue; /* still held */
+    }
+    key = hid_key(old, mods, s->caps);
+    if (key != 0u) {
+      nd_input_feed_key_up(src, key);
+    }
+  }
   for (i = 0; i < 6; i++) {
     s->prev[i] = rep[2u + (UINT8)i];
   }

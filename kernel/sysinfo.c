@@ -31,6 +31,8 @@
 #include "install.h"
 #include "hotkey_cfg.h"
 #include "nd_hotkey.h"
+#include "input_cfg.h"
+#include "nd_inputcfg.h"
 
 #if CONFIG_NOVUS_IPC && CONFIG_NOVUS_WM
 
@@ -399,6 +401,48 @@ static void req_hotkeys(const ipc_msg_t *m) {
     }
   }
   answer(m, SYSINFO_RSP_HOTKEYS, &r, sizeof(r));
+}
+
+/* Mouse/keyboard input tuning: query, set one field, or reset all defaults.
+ * Changes apply immediately to the live input decoder and persist to
+ * /Novus/kernel/core/input.cfg (RAM-only on Live media). */
+static void req_inputcfg(const ipc_msg_t *m) {
+  sysinfo_inputcfg_req_t q;
+  sysinfo_inputcfg_rsp_t r;
+  const nd_inputcfg_t *c;
+  UINT32 status = 0u;
+
+  memset(&q, 0, sizeof(q));
+  if (m->hdr.len >= sizeof(q)) {
+    memcpy(&q, m->payload, sizeof(q));
+  }
+  switch (q.op) {
+  case SYSINFO_INPUT_OP_QUERY:
+    break;
+  case SYSINFO_INPUT_OP_SET:
+    if (nd_inputcfg_set(q.id, q.value) != ND_INPUTCFG_OK) {
+      status = 1u;
+    } else {
+      (void)input_cfg_save();
+    }
+    break;
+  case SYSINFO_INPUT_OP_RESET:
+    nd_inputcfg_reset();
+    (void)input_cfg_save();
+    break;
+  default:
+    status = 1u;
+    break;
+  }
+  c = nd_inputcfg_get();
+  memset(&r, 0, sizeof(r));
+  r.status = status;
+  r.version = nd_inputcfg_version();
+  r.speed = c->speed;
+  r.accel = c->accel;
+  r.repeat_delay_ms = c->repeat_delay_ms;
+  r.swap_buttons = c->swap_buttons;
+  answer(m, SYSINFO_RSP_INPUTCFG, &r, sizeof(r));
 }
 
 /* Notification center: post a message, page history, or manage per-app
@@ -1267,6 +1311,9 @@ static void handle(const ipc_msg_t *m) {
     break;
   case SYSINFO_REQ_HOTKEYS:
     req_hotkeys(m);
+    break;
+  case SYSINFO_REQ_INPUTCFG:
+    req_inputcfg(m);
     break;
   case SYSINFO_REQ_NOTIFY:
     req_notify(m);
