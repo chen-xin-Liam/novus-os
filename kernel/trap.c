@@ -2299,6 +2299,58 @@ static void sys_font_table(trap_frame_t *f) {
   }
 }
 
+/* SYS_TUNE(id, set, value): a process tunes only itself.
+ *   id = TUNE_ID_PRIO  value 0..3    set -> 0, query -> current class
+ *   id = TUNE_ID_SLICE value 0..32   set -> 0, query -> configured override
+ *   id = TUNE_ID_RESET set=1         back to NORMAL / auto slice
+ *   id = TUNE_ID_MODE  set=0 query -> global mode; set=1 -> EPERM (global
+ *                      mode changes go through sysinfo, a privileged port).
+ * Apps cannot use this call to touch another task or the global mode. */
+static void sys_tune(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT32 id = (UINT32)f->rdi;
+  UINT32 set = (UINT32)f->rsi;
+  UINT32 value = (UINT32)f->rdx;
+  int rc;
+
+  if (t == NULL) {
+    f->rax = (UINT64)SVC_EFAULT;
+    return;
+  }
+  if (id == TUNE_ID_MODE) {
+    if (set != 0u) {
+      f->rax = (UINT64)SVC_EPERM;
+      return;
+    }
+    f->rax = (UINT64)sched_perf_mode();
+    return;
+  }
+  if (set == 0u) {
+    UINT32 prio = 0, slice = 0;
+
+    if (sched_tune_info(t->pid, &prio, &slice, NULL, NULL, NULL) != 0) {
+      f->rax = (UINT64)SVC_ENOENT;
+      return;
+    }
+    if (id == TUNE_ID_PRIO) {
+      f->rax = (UINT64)prio;
+    } else if (id == TUNE_ID_SLICE) {
+      f->rax = (UINT64)slice;
+    } else {
+      f->rax = (UINT64)SVC_EINVAL;
+    }
+    return;
+  }
+  rc = sched_tune_apply(t->pid, id, value);
+  if (rc == 0) {
+    f->rax = 0;
+  } else if (rc == -2) {
+    f->rax = (UINT64)SVC_EINVAL;
+  } else {
+    f->rax = (UINT64)SVC_ENOENT;
+  }
+}
+
 /* sandbox(flags) - permanently add restrictive policy bits to this task.
  * Forked children and threads inherit the bits; execve preserves them. */
 static void sys_sandbox(trap_frame_t *f) {
@@ -2381,6 +2433,7 @@ static const sys_ent_t g_syscalls[] = {
     {SYS_GFX3D_QUERY, "gfx3d_query", gfx3d_sys_query},
 #endif
     {SYS_NCGL, "ncgl", ncgl_sys_call},
+    {SYS_TUNE, "tune", sys_tune},
     {SYS_NVGPU, "nvgpu", nvgpu_sys_call},
     {SYS_SANDBOX, "sandbox", sys_sandbox},
     {SYS_NETPROTO, "netproto", sys_netproto_call},

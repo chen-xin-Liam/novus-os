@@ -17,6 +17,7 @@
 #define NOVUS_SYSINFO_H
 
 #include "uefi.h"
+#include "tune.h"
 
 #define SYSINFO_PORT_NAME "sys"
 
@@ -43,6 +44,8 @@
 #define SYSINFO_REQ_INSTALL   0x031Fu /* are the installer payloads staged? */
 #define SYSINFO_REQ_TERMS     0x0321u /* get / accept the Terms of Use */
 #define SYSINFO_REQ_COMPONENT 0x0323u /* one component's version by index */
+#define SYSINFO_REQ_TUNE      0x0329u /* low-level scheduler tuning */
+#define SYSINFO_RSP_TUNE      0x032Au /* tuning snapshot (40 bytes) */
 #define SYSINFO_REQ_DOCK      0x0327u /* dock shell config, query or set */
 #define SYSINFO_REQ_MONITOR   0x0325u /* live CPU/memory/disk/network counters */
 
@@ -353,6 +356,32 @@ typedef struct {
   sysinfo_devfield_t rec[SYSINFO_DEVF_RECS];
 } sysinfo_devfields_rsp_t;
 
+/* ---- low-level tuning (TUNE) ----------------------------------------- */
+
+/* pid = target task (0 with id TUNE_ID_MODE for the global scheduler mode).
+ * set = 0 queries, 1 applies value. Reset sets the task back to NORMAL /
+ * auto slice. The reply carries the post-change snapshot so a client can
+ * verify the setting in one round trip. */
+typedef struct {
+  UINT64 pid;
+  UINT8  id;    /* TUNE_ID_* */
+  UINT8  set;   /* 0 query, 1 apply */
+  UINT16 value; /* class, slice ticks, mode or reset mask */
+  UINT32 pad;
+} sysinfo_tune_t;
+
+typedef struct {
+  UINT64 pid;
+  UINT32 supported;  /* TUNE_SUPPORTED_MASK */
+  UINT32 mode;       /* TUNE_MODE_* */
+  UINT8  prio;       /* TUNE_PRIO_* */
+  UINT8  pad[3];
+  UINT32 slice;      /* configured task override, 0 = auto */
+  UINT32 effective;  /* current effective slice in ticks */
+  UINT32 dispatches; /* times the task was scheduled */
+  UINT32 ticks;      /* total CPU ticks charged to the task */
+  UINT32 base_slice; /* global base slice in ticks */
+} sysinfo_tune_rsp_t;
 /* Live device/resource snapshot for the task manager's line graphs.
  * Everything is cumulative since boot except the mostly-static device
  * fields; the client turns consecutive samples into percentages and

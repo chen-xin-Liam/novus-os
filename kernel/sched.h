@@ -27,6 +27,7 @@
 #include "idt.h"
 #include "vm.h"
 #include "signal.h"
+#include "tune.h"
 
 /* The number of task slots. Each slot costs a 64 KiB ring-0 stack out of
  * the kernel's BSS, so the number is a memory decision as much as a
@@ -92,6 +93,14 @@ typedef struct task {
                         * freed only after the task has been switched away */
   UINT32   ticks;
   UINT32   slice;
+  /* Low-level tuning state (TUNE_ID_*). sched_prio defaults to NORMAL;
+   * slice_req 0 means task_slice() calculates the budget from the class,
+   * foreground state and the global mode. dispatches counts how many times
+   * the task was handed the CPU, for tuning feedback. */
+  UINT8    sched_prio;
+  UINT8    tune_pad[3];
+  UINT32   slice_req;
+  UINT32   dispatches;
   /* Tick at which the task last became READY, and whether it became READY
    * because something woke it (an IPC message landed, a sleep expired, a
    * child exited) rather than because its slice ran out. A woken task is
@@ -222,6 +231,15 @@ UINT32 sched_wake_latency_take(void);
 /* Kernel WM only, with interrupts disabled; NONE selects the kernel shell. */
 int sched_set_foreground(UINT64 pid);
 int sched_selftest(void);
+
+/* Low-level tuning (kernel/tune.h). All functions return 0 on success or a
+ * negative errno; sched_tune_info() returns 0 and fills the snapshot. */
+int sched_tune_apply(UINT64 pid, UINT32 id, UINT32 value);
+int sched_tune_info(UINT64 pid, UINT32 *prio, UINT32 *slice_cfg,
+                    UINT32 *slice_eff, UINT32 *dispatches, UINT32 *ticks);
+UINT32 sched_perf_mode(void);
+UINT32 sched_base_slice(void);
+int sched_perf_set_mode(UINT32 mode);
 
 /* Mark the running task as finished. The switch happens on the way out of
  * the trap. */
