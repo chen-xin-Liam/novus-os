@@ -36,6 +36,7 @@
 #include "irqctx.h"
 #include "panic.h"
 #include "signal.h"
+#include "crash.h"
 #include "workqueue.h"
 /* M2: NovusFS lives in fs/novusfs, which the build adds to the include
  * path, so the kernel stage can reach its public header directly. */
@@ -1597,6 +1598,7 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   (void)clock_refresh_realtime();
   workqueue_init();
   signal_init();
+  crash_init();
 #if CONFIG_NOVUS_IRQ
   irq_init(mmap_addr, map_size, desc_size);
   serial_irq_init();

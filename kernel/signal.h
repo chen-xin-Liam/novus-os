@@ -88,6 +88,18 @@ typedef struct {
 } user_sigaction_t;
 _Static_assert(sizeof(user_sigaction_t) == 24u, "sigaction ABI");
 
+/* Last synchronous fault remembered for the current task. A caught
+ * SIGSEGV/SIGBUS/... handler can read this through SYS_CRASH op FAULT to
+ * learn the faulting address and vector instead of crashing again. */
+typedef struct {
+  UINT64 valid;
+  UINT64 signo;
+  UINT64 vector;
+  UINT64 errcode;
+  UINT64 cr2;
+  UINT64 rip;
+} signal_fault_t;
+
 /* The per-task signal state. */
 typedef struct {
   UINT64      handler[NSIG]; /* disposition per signal number */
@@ -100,6 +112,7 @@ typedef struct {
   UINT8       in_handler;
   UINT8       saved_valid;   /* `saved` holds an interrupted frame */
   trap_frame_t saved;        /* the frame the signal interrupted */
+  signal_fault_t fault;      /* last synchronous fault, for SYS_CRASH */
 } signal_state_t;
 
 /* What the scheduler has to do about a pending signal. */
@@ -140,6 +153,19 @@ int signal_default_terminates(UINT32 sig);
  * SIGNAL_TERMINATE the signal number is written to `sig_out`. */
 int signal_deliver(signal_state_t *st, trap_frame_t *f, UINT64 cr3,
                    UINT32 *sig_out);
+
+/* Deliver a synchronous CPU exception as a signal. The faulting task's
+ * frame is rewritten to run an installed handler; default/ignored/blocked
+ * or nested faults return SIGNAL_TERMINATE instead of retrying forever. */
+void signal_note_fault(signal_state_t *st, UINT32 sig, UINT32 vector,
+                       UINT64 errcode, UINT64 cr2, int have_cr2, UINT64 rip);
+int signal_deliver_fault(signal_state_t *st, trap_frame_t *f, UINT64 cr3,
+                         UINT32 sig);
+
+/* Signals whose unhandled death is a program crash and therefore gets a
+ * crash record, log and friendly dialog (SIGQUIT/SIGILL/SIGTRAP/SIGABRT/
+ * SIGBUS/SIGFPE/SIGSEGV). */
+int signal_is_crash_signal(UINT32 sig);
 
 /* Recognise the trampoline address in a page fault. Returns 1 when the
  * fault was the signal trampoline and the interrupted frame has been

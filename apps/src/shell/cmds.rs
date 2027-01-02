@@ -84,6 +84,7 @@ use super::xargs::cmd_xargs;
 use super::archive_cli::{
     cmd_7z, cmd_extract, cmd_tar, cmd_un7z, cmd_unrar, cmd_untar, cmd_unzip,
 };
+use super::crash_cli::cmd_crash;
 use super::update::cmd_update;
 use super::wcwidth::width as wcwidth;
 use super::search::{cmd_find, cmd_grep};
@@ -9077,7 +9078,7 @@ pub fn help_list_builtins(out: &mut dyn Sink) {
         out,
         "Pipes (|), redirection (> >> < <<heredoc), command substitution $(...),\nand $VAR expansion are supported. Run `help <name>` or `man <name>` for detailed usage.\n",
     );
-    puts(out, "Topics: about licenses shortcuts software backup bsod feedback\n");
+    puts(out, "Topics: about licenses shortcuts software backup crash bsod feedback\n");
     puts(out, "Search with 'help -k WORD'.\n");
 }
 
@@ -18330,6 +18331,7 @@ fn cmd_getconf(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn 
 const BUILTINS: &[(&str, Bfn)] = &[
     ("unzip", cmd_unzip),
     ("unrar", cmd_unrar),
+    ("crash", cmd_crash),
     ("7z", cmd_7z),
     ("un7z", cmd_un7z),
     ("tar", cmd_tar),

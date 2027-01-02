@@ -62,6 +62,7 @@
 #include "klog_store.h"
 #include "clock.h"
 #include "signal.h"
+#include "crash.h"
 #include "irqctx.h"
 #include "workqueue.h"
 #if CONFIG_NOVUS_SMEP_SMAP
@@ -2370,6 +2371,81 @@ static void sys_sandbox(trap_frame_t *f) {
   f->rax = t->sandbox_flags;
 }
 
+/* SYS_CRASH(op, buf, len, index): read the kernel crash ring or this task's
+ * last synchronous fault descriptor. No capability bit is needed: records
+ * contain only user fault state and explicitly bounded task identities. */
+static void sys_crash_call(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT32 op = (UINT32)f->rdi;
+  UINT64 buf = f->rsi;
+  UINT64 len = f->rdx;
+
+  if (t == NULL) {
+    f->rax = (UINT64)(INT64)SVC_EFAULT;
+    return;
+  }
+  if (op == CRASH_OP_STATS) {
+    crash_stats_t st;
+
+    if (buf == 0u || len < sizeof(st)) {
+      f->rax = (UINT64)(INT64)SVC_EINVAL;
+      return;
+    }
+    crash_stats(&st);
+    f->rax = user_copy(t->cr3, buf, &st, sizeof(st), 1) == 0
+                 ? 0u : (UINT64)(INT64)SVC_EFAULT;
+    return;
+  }
+  if (op == CRASH_OP_LAST || op == CRASH_OP_GET) {
+    crash_record_t rec;
+    int rc;
+
+    if (buf == 0u || len < sizeof(rec)) {
+      f->rax = (UINT64)(INT64)SVC_EINVAL;
+      return;
+    }
+    if (op == CRASH_OP_LAST) {
+      rc = crash_last(&rec);
+    } else {
+      if (f->r10 >= CRASH_RING_MAX) {
+        f->rax = (UINT64)(INT64)SVC_ENOENT;
+        return;
+      }
+      rc = crash_get((UINT32)f->r10, &rec);
+    }
+    if (rc != 0) {
+      f->rax = (UINT64)(INT64)SVC_ENOENT;
+      return;
+    }
+    f->rax = user_copy(t->cr3, buf, &rec, sizeof(rec), 1) == 0
+                 ? 0u : (UINT64)(INT64)SVC_EFAULT;
+    return;
+  }
+  if (op == CRASH_OP_FAULT) {
+    crash_fault_t fault;
+
+    if (buf == 0u || len < sizeof(fault)) {
+      f->rax = (UINT64)(INT64)SVC_EINVAL;
+      return;
+    }
+    if (t->sig.fault.valid == 0u) {
+      f->rax = (UINT64)(INT64)SVC_ENOENT;
+      return;
+    }
+    memset(&fault, 0, sizeof(fault));
+    fault.valid = t->sig.fault.valid;
+    fault.signo = t->sig.fault.signo;
+    fault.vector = t->sig.fault.vector;
+    fault.errcode = t->sig.fault.errcode;
+    fault.cr2 = t->sig.fault.cr2;
+    fault.rip = t->sig.fault.rip;
+    f->rax = user_copy(t->cr3, buf, &fault, sizeof(fault), 1) == 0
+                 ? 0u : (UINT64)(INT64)SVC_EFAULT;
+    return;
+  }
+  f->rax = (UINT64)(INT64)SVC_EINVAL;
+}
+
 static const sys_ent_t g_syscalls[] = {
     {SYS_YIELD, "yield", sys_yield_call},
     {SYS_WRITE, "write", sys_write},
@@ -2434,6 +2510,7 @@ static const sys_ent_t g_syscalls[] = {
 #endif
     {SYS_NCGL, "ncgl", ncgl_sys_call},
     {SYS_TUNE, "tune", sys_tune},
+    {SYS_CRASH, "crash", sys_crash_call},
     {SYS_NVGPU, "nvgpu", nvgpu_sys_call},
     {SYS_SANDBOX, "sandbox", sys_sandbox},
     {SYS_NETPROTO, "netproto", sys_netproto_call},
@@ -2693,10 +2770,40 @@ static void trap_log_expected_fault(const task_t *t, UINT64 cr2) {
   klog_emit(KLOG_INFO, message);
 }
 
+/* POSIX-shaped mapping of CPU exception vectors to user signals. */
+static UINT32 trap_fault_signal(UINT32 vector) {
+  switch (vector) {
+    case 0u:  /* #DE */
+    case 4u:  /* #OF */
+    case 7u:  /* #NM */
+    case 16u: /* #MF */
+    case 19u: /* #XM */
+      return SIGFPE;
+    case 1u:  /* #DB */
+    case 3u:  /* #BP */
+      return SIGTRAP;
+    case 6u:  /* #UD */
+    case 10u: /* #TS */
+    case 11u: /* #NP */
+      return SIGILL;
+    case 17u: /* #AC */
+    case 18u: /* #MC */
+      return SIGBUS;
+    case 12u: /* #SS */
+    case 13u: /* #GP */
+    case 14u: /* #PF */
+    case 21u: /* #CP */
+      return SIGSEGV;
+    default:
+      return SIGILL;
+  }
+}
+
 static void trap_exception(trap_frame_t *f) {
   if ((f->cs & 3u) == 3u) {
     UINT64 cr2 = 0u;
     int    have_cr2 = 0;
+    UINT32 sig = trap_fault_signal((UINT32)f->vector);
     task_t *t = sched_current();
 
     if (f->vector == 14u) {
@@ -2720,13 +2827,31 @@ static void trap_exception(trap_frame_t *f) {
       sched_exit_current(0);
       return;
     }
+    /* A synchronous CPU exception is a catchable signal: record the fault
+     * for SYS_CRASH and let an installed user handler run instead of
+     * killing the task. Default/ignored/blocked/nested faults fall through
+     * to the fatal path below. */
+    if (t != NULL) {
+      signal_note_fault(&t->sig, sig, (UINT32)f->vector, f->errcode, cr2,
+                        have_cr2, f->rip);
+      if (signal_deliver_fault(&t->sig, f, t->cr3, sig) == SIGNAL_DELIVER) {
+        return;
+      }
+    }
     /* The detail rides on the headline's own budget: a task that dies nine
      * times has already been cut off, and the second line must not become a
      * way around that limit. */
     if (trap_log_exception(1, (UINT32)f->vector, f->errcode)) {
       trap_log_user_detail(t, cr2, f->rip, have_cr2);
     }
-    sched_exit_current(-1);
+    /* Capture before sched_exit_current() releases the task's pages. */
+    if (t != NULL) {
+      crash_capture_exception(t, f, sig, (UINT32)f->vector, f->errcode, cr2,
+                              have_cr2);
+      sched_exit_current(-(int)sig);
+    } else {
+      sched_exit_current(-1);
+    }
     return;
   }
 

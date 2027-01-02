@@ -53,6 +53,15 @@ pub(super) const TOPICS: &[(&str, &str)] = &[
         Use cp to another disk, then cmp SOURCE COPY to compare.\n\
         Close open files and use umount PATH before disconnecting.\n\
         Live files can disappear after reboot.\n"),
+    ("crash", "Usage: crash [COMMAND]\n\
+        Inspect crash records captured by the kernel and the latest crash log.\n\
+        crash | crash info     show the newest crash record and counters\n\
+        crash list             list retained crash records (newest first)\n\
+        crash log              print /Novus/logs/crash/latest.log\n\
+        crash --help | --version\n\
+        Fatal user exceptions and uncaught SIGQUIT/SIGILL/SIGTRAP/SIGABRT/\n\
+        SIGBUS/SIGFPE/SIGSEGV are captured with registers and written to\n\
+        /Novus/logs/crash/crash-NNNNNN.log (newest 8 kept, plus latest.log).\n"),
     ("install", "Usage: install [--dry-run] FILE.exe\nCopy one PE32 (x86) or PE32+ (x64) application into /Program Files/WinApps without overwriting.\nWith --dry-run, show the destination and byte count without writing files.\n"),
     ("uninstall", "Usage: uninstall NAME.exe\nRemove a single file from WinApps. Leave user data in place.\n"),
     ("top", "Usage: top [-n 1..60]\nShow 3 task snapshots by default. CPU% needs two samples of the same PID.\n"),

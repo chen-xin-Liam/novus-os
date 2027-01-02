@@ -33,6 +33,7 @@
 #include "panic.h"
 #include "nwm.h"
 #include "signal.h"
+#include "crash.h"
 #include "sysinfo.h"
 #include "net.h"
 #include "serial.h"
@@ -1270,6 +1271,7 @@ void sched_log_checkpoint(int force) {
   (void)irq_save();
   sched_preempt_enable();
   irq_restore(flags);
+  crash_service();
 }
 
 UINT64 sched_switch_frame(UINT64 current_frame) {
@@ -1963,6 +1965,11 @@ static void sched_deliver_signal(task_t *t, trap_frame_t *f) {
   action = signal_deliver(&t->sig, f, t->cr3, &sig);
   if (action != SIGNAL_TERMINATE) {
     return;
+  }
+  /* Only crash-worthy signals are captured: a normal SIGTERM/SIGINT/SIGKILL
+   * termination must not pop up an error dialog or grow the crash log. */
+  if (crash_is_crash_signal(sig) != 0) {
+    crash_capture_signal(t, f, sig);
   }
   if (t == g_current) {
     sched_exit_current(-(int)sig);
