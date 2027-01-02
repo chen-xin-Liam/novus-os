@@ -15,6 +15,8 @@
 
 /// The image viewer (apps/src/bin/imgview.rs).
 pub const VIEWER: &str = "imgview";
+/// The native PDF viewer (apps/src/bin/pdfview.rs).
+pub const PDFVIEWER: &str = "pdfview";
 /// Slots live here; the directory is created on first use.
 pub const SLOT_DIR: &str = "/temp/launch";
 /// "/temp/launch/" (13) + name (<=24) + NUL-free: 48 is enough for both.
@@ -40,6 +42,9 @@ pub fn is_exe(name: &str) -> bool {
 
 /// The app that opens `name`, or None when nothing built in can.
 pub fn app_for(name: &str) -> Option<&'static str> {
+    if ext_is(name, "pdf") {
+        return Some(PDFVIEWER);
+    }
     const MEDIA_EXTS: [&str; 16] = [
         "jpg", "jpeg", "gif", "png", "bmp", "ppm", "pgm", "pbm", "pnm",
         "tga", "qoi", "ico", "avi", "mjpeg", "mjpg", "jpe",

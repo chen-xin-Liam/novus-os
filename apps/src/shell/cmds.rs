@@ -408,7 +408,7 @@ fn source_leaf(src: &[u8]) -> &[u8] {
 /// were copied here. Keep it in step with `g_apps`.
 const KNOWN_APPS: &[&str] = &[
     "fileman", "taskman", "settings", "netman", "session", "setup", "nsh", "devmgmt", "novusd",
-    "dwm", "hello", "imgview", "oobe", "browser",
+    "dwm", "hello", "imgview", "pdfview", "oobe", "browser",
     /* 应用套件：与 g_apps 表尾保持同步。 */
     "calc", "notepad", "paint", "charmap", "fontview", "clock", "perfmon", "eventvwr",
     "resmon", "services", "regedit", "diskmgmt", "cleandisk", "cmd", "control", "winver",

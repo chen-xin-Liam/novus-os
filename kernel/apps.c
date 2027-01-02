@@ -226,6 +226,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_help
     {"help", k_app_help, &k_app_help_len, &k_app_help_bss},
 #endif
+#ifdef NOVUS_APP_pdfview
+    {"pdfview", k_app_pdfview, &k_app_pdfview_len, &k_app_pdfview_bss},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the

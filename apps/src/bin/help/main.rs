@@ -14,7 +14,7 @@ const CW: i16 = 460;
 const CH: i16 = 380;
 
 /* (启动名, 中文名, 英文名) */
-const APPS: [(&str, &str, &str); 43] = [
+const APPS: [(&str, &str, &str); 44] = [
     ("fileman", "文件管理器", "Files"),
     ("taskman", "任务管理器", "Task Manager"),
     ("settings", "设置", "Settings"),
@@ -27,6 +27,7 @@ const APPS: [(&str, &str, &str); 43] = [
     ("dwm", "合成器", "Compositor"),
     ("hello", "示例程序", "Hello"),
     ("imgview", "图片查看器", "Image Viewer"),
+    ("pdfview", "PDF 查看器", "PDF Viewer"),
     ("oobe", "首次开机向导", "OOBE"),
     ("browser", "浏览器", "Browser"),
     ("calc", "计算器", "Calculator"),

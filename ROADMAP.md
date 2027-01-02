@@ -448,9 +448,13 @@ tpd 后台启停/状态；回环 TCP 宿主机回归 35/35、make all 与 check_
 <<<<<<< integration
 | v2.2 | 2027-01-02 | 第 702 批：启动引导流程完善——引导菜单超时可配置（默认 3s，1..30s 持久化）、默认项记忆（桌面/仅命令行）、启动故障简易诊断（运行标记+阶段/失败计数，D/F1 诊断卡片，Live 不落盘）；新增 boot_cfg 模块与 boot-cfg-selftest 80 checks，make all exit=0、ci_host 199 PASS/0 FAIL；本机无 QEMU 未做实机截图。 |
 <<<<<<< integration
+<<<<<<< integration
 =======
 | v2.2 | 2027-01-02 | 第 703 批：系统自托管服务管理——kernel/service_mgr.c/.h 管理 ftpd/smbd/novusd 启停/重启/开机自启/状态查询，持久化 services.cfg，新增 SYS_SVCMGR=90、nsh svcmgr/service 与图形服务管理器操作；service-mgr-selftest 82 checks 0 failures，make all exit=0，check_svc_abi 17/17，ci_host 199 PASS/0 FAIL；本机无 QEMU 未做实机截图。 |
 >>>>>>> pr-136
 =======
 | v2.3 | 2027-01-02 | 第 704 批：字体渲染修复与内置多套无衬线/等宽字体。`graphics/nd_ttf.c` 增加小字（≤24 px）直段网格拟合、Latin 前进四舍五入、合成粗体与加载失败回滚，并修复 scale=5 栅格倍率；`graphics/nd_font.c` 统一 16 行行盒与第 13 行 ASCII 基线，按实际字体计算前进宽度；`graphics/nd_font_builtin.S` 内嵌 OFL Noto Sans SC 子集，内置 `sans`/`sans-bold`/`mono`/`mono-compact` 四族与 `user` 投放族，支持 `/Novus/fonts/font.cfg` 开机选择。验证：`make all -j4` exit=0（NOVUS.EFI 15,962,152 B）、`display-selftest.sh` PASS（新增字体断言）、`scripts/ci_host.py` 199 PASS/0 FAIL；本机无 QEMU 未做启动截图。 |
 >>>>>>> pr-137
+=======
+| v2.4 | 2027-01-02 | 第 705 批：原生 PDF 查看器——新增纯字节 PDF 解析/内容提取模块 apps/src/pdf.rs 与内置应用 apps/src/bin/pdfview（缩放/跳页/拖选与整页文本复制/目录侧栏、旋转页与路径/图像/Unicode 位图文本渲染、内嵌 font_uni_index.z、6 MiB 静态 arena 分配器）；接入 openwith/fileman/help/control/taskbar/nsh/KNOWN_APPS/kernel/apps.c/Makefile；pdf-selftest 59 checks/0 failures，ci_host 200 PASS/0 FAIL，make all exit=0（NOVUS.EFI 14,002,148 B，pdfview.bin 242,300 B），check_svc_abi 17/17；本机无 QEMU 未做实机渲染/交互验证，PDF 支持子集与限制见批次文档。 |
+>>>>>>> pr-138
