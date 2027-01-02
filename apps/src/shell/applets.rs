@@ -1519,6 +1519,345 @@ pub fn cmd_ping(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn 
     1
 }
 
+fn np_u16(s: &[u8]) -> Option<u16> {
+    if s.is_empty() || s.len() > 5 {
+        return None;
+    }
+    let mut v: u32 = 0;
+    for &c in s {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + (c - b'0') as u32;
+        if v > 65535 {
+            return None;
+        }
+    }
+    Some(v as u16)
+}
+
+fn np_add(dst: &mut [u8; sys::NETPROTO_TX_MAX], n: &mut usize, b: &[u8]) -> bool {
+    if *n + b.len() > dst.len() {
+        return false;
+    }
+    dst[*n..*n + b.len()].copy_from_slice(b);
+    *n += b.len();
+    true
+}
+
+fn np_run(mode: u32, host: &[u8], port: u16, tx: &[u8], out: &mut dyn Sink) -> i32 {
+    if host.is_empty() || host.len() >= sys::NETPROTO_HOST_MAX {
+        puts(out, "netreq: host is empty or too long\n");
+        return 2;
+    }
+    let mut req = sys::NetprotoReq::zeroed();
+    req.mode = mode;
+    req.port = port;
+    req.timeout_ms = 5000;
+    req.tx_len = tx.len() as u32;
+    req.host[..host.len()].copy_from_slice(host);
+    req.tx[..tx.len()].copy_from_slice(tx);
+    let mut rx = [0u8; 4096];
+    let rc = sys::netproto(&req, &mut rx);
+    if rc < 0 {
+        puts(out, "netreq: failed rc=");
+        put_dec(out, (-rc) as u64);
+        putc(out, b'\n');
+        return 1;
+    }
+    let n = rc as usize;
+    if n != 0 {
+        out.write(&rx[..n]);
+        if rx[n - 1] != b'\n' {
+            putc(out, b'\n');
+        }
+    }
+    0
+}
+
+/// Generic TCP/UDP request tool plus presets that build common plaintext and
+/// binary application-protocol exchanges on top of SYS_NETPROTO.
+pub fn cmd_netreq(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc == 2 && (cmd.argv[1] == b"--help" || cmd.argv[1] == b"-h") {
+        super::cmds::help_print_topic(b"netreq", out);
+        return 0;
+    }
+    if cmd.argc < 2 {
+        puts(out, "usage: netreq --help\n");
+        return 2;
+    }
+    let sub = cmd.argv[1];
+    let mut tx = [0u8; sys::NETPROTO_TX_MAX];
+    let mut n = 0usize;
+    if sub == b"tcp" || sub == b"udp" {
+        if cmd.argc < 5 {
+            puts(out, "usage: netreq tcp|udp HOST PORT TEXT...\n");
+            return 2;
+        }
+        let Some(port) = np_u16(cmd.argv[3]) else {
+            puts(out, "netreq: invalid port\n");
+            return 2;
+        };
+        for i in 4..cmd.argc {
+            if i != 4 && !np_add(&mut tx, &mut n, b" ") {
+                puts(out, "netreq: payload too large\n");
+                return 2;
+            }
+            if !np_add(&mut tx, &mut n, cmd.argv[i]) {
+                puts(out, "netreq: payload too large\n");
+                return 2;
+            }
+        }
+        if sub == b"tcp" && !np_add(&mut tx, &mut n, b"\r\n") {
+            puts(out, "netreq: payload too large\n");
+            return 2;
+        }
+        let mode = if sub == b"tcp" { sys::NETPROTO_MODE_TCP } else { sys::NETPROTO_MODE_UDP };
+        return np_run(mode, cmd.argv[2], port, &tx[..n], out);
+    }
+    if sub == b"http" && cmd.argc == 5 {
+        let Some(port) = np_u16(cmd.argv[3]) else {
+            puts(out, "netreq: invalid port\n");
+            return 2;
+        };
+        let ok = np_add(&mut tx, &mut n, b"GET ")
+            && np_add(&mut tx, &mut n, cmd.argv[4])
+            && np_add(&mut tx, &mut n, b" HTTP/1.0\r\nHost: ")
+            && np_add(&mut tx, &mut n, cmd.argv[2])
+            && np_add(&mut tx, &mut n, b"\r\nConnection: close\r\n\r\n");
+        if !ok {
+            puts(out, "netreq: payload too large\n");
+            return 2;
+        }
+        return np_run(sys::NETPROTO_MODE_TCP, cmd.argv[2], port, &tx[..n], out);
+    }
+    if sub == b"whois" && cmd.argc == 3 {
+        let ok = np_add(&mut tx, &mut n, cmd.argv[2]) && np_add(&mut tx, &mut n, b"\r\n");
+        if !ok {
+            puts(out, "netreq: payload too large\n");
+            return 2;
+        }
+        return np_run(sys::NETPROTO_MODE_TCP, b"whois.iana.org", 43, &tx[..n], out);
+    }
+    if sub == b"ftp" && cmd.argc == 5 {
+        let ok = np_add(&mut tx, &mut n, b"USER ")
+            && np_add(&mut tx, &mut n, cmd.argv[3])
+            && np_add(&mut tx, &mut n, b"\r\nPASS ")
+            && np_add(&mut tx, &mut n, cmd.argv[4])
+            && np_add(&mut tx, &mut n, b"\r\nPWD\r\nQUIT\r\n");
+        if !ok {
+            puts(out, "netreq: payload too large\n");
+            return 2;
+        }
+        return np_run(sys::NETPROTO_MODE_TCP, cmd.argv[2], 21, &tx[..n], out);
+    }
+    if sub == b"smtp" && cmd.argc == 7 {
+        let ok = np_add(&mut tx, &mut n, b"EHLO novus\r\nMAIL FROM:<")
+            && np_add(&mut tx, &mut n, cmd.argv[3])
+            && np_add(&mut tx, &mut n, b">\r\nRCPT TO:<")
+            && np_add(&mut tx, &mut n, cmd.argv[4])
+            && np_add(&mut tx, &mut n, b">\r\nDATA\r\nSubject: ")
+            && np_add(&mut tx, &mut n, cmd.argv[5])
+            && np_add(&mut tx, &mut n, b"\r\n\r\n")
+            && np_add(&mut tx, &mut n, cmd.argv[6])
+            && np_add(&mut tx, &mut n, b"\r\n.\r\nQUIT\r\n");
+        if !ok {
+            puts(out, "netreq: payload too large\n");
+            return 2;
+        }
+        return np_run(sys::NETPROTO_MODE_TCP, cmd.argv[2], 25, &tx[..n], out);
+    }
+    if sub == b"pop3" && cmd.argc == 5 {
+        let ok = np_add(&mut tx, &mut n, b"USER ")
+            && np_add(&mut tx, &mut n, cmd.argv[3])
+            && np_add(&mut tx, &mut n, b"\r\nPASS ")
+            && np_add(&mut tx, &mut n, cmd.argv[4])
+            && np_add(&mut tx, &mut n, b"\r\nSTAT\r\nLIST\r\nQUIT\r\n");
+        if !ok {
+            puts(out, "netreq: payload too large\n");
+            return 2;
+        }
+        return np_run(sys::NETPROTO_MODE_TCP, cmd.argv[2], 110, &tx[..n], out);
+    }
+    if sub == b"imap" && cmd.argc == 5 {
+        let ok = np_add(&mut tx, &mut n, b"a1 LOGIN ")
+            && np_add(&mut tx, &mut n, cmd.argv[3])
+            && np_add(&mut tx, &mut n, b" ")
+            && np_add(&mut tx, &mut n, cmd.argv[4])
+            && np_add(&mut tx, &mut n, b"\r\na2 LIST \"\" \"*\"\r\na3 LOGOUT\r\n");
+        if !ok {
+            puts(out, "netreq: payload too large\n");
+            return 2;
+        }
+        return np_run(sys::NETPROTO_MODE_TCP, cmd.argv[2], 143, &tx[..n], out);
+    }
+    if sub == b"mqtt" && cmd.argc == 5 {
+        let topic = cmd.argv[3];
+        let msg = cmd.argv[4];
+        let rem = 2 + topic.len() + msg.len();
+        if topic.is_empty() || topic.len() > 250 || rem > 400 {
+            puts(out, "netreq: mqtt topic/message too large\n");
+            return 2;
+        }
+        let connect: [u8; 14] = [
+            0x10, 0x0c, 0x00, 0x04, b'M', b'Q', b'T', b'T', 0x04, 0x02, 0x00, 0x1e, 0x00, 0x00,
+        ];
+        let ok = np_add(&mut tx, &mut n, &connect)
+            && np_add(&mut tx, &mut n, &[0x30, rem as u8, (topic.len() >> 8) as u8, topic.len() as u8])
+            && np_add(&mut tx, &mut n, topic)
+            && np_add(&mut tx, &mut n, msg)
+            && np_add(&mut tx, &mut n, &[0xe0, 0x00]);
+        if !ok {
+            puts(out, "netreq: mqtt packet too large\n");
+            return 2;
+        }
+        return np_run(sys::NETPROTO_MODE_TCP, cmd.argv[2], 1883, &tx[..n], out);
+    }
+    if sub == b"tftp" && cmd.argc == 4 {
+        let file = cmd.argv[3];
+        let ok = np_add(&mut tx, &mut n, &[0x00, 0x01])
+            && np_add(&mut tx, &mut n, file)
+            && np_add(&mut tx, &mut n, &[0x00])
+            && np_add(&mut tx, &mut n, b"octet")
+            && np_add(&mut tx, &mut n, &[0x00]);
+        if !ok {
+            puts(out, "netreq: tftp filename too long\n");
+            return 2;
+        }
+        return np_run(sys::NETPROTO_MODE_UDP, cmd.argv[2], 69, &tx[..n], out);
+    }
+    puts(out, "usage: netreq tcp|udp HOST PORT TEXT...\n");
+    2
+}
+
+pub fn cmd_ftpd(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc == 2 && (cmd.argv[1] == b"--help" || cmd.argv[1] == b"-h") {
+        super::cmds::help_print_topic(b"ftpd", out);
+        return 0;
+    }
+    let sub: &[u8] = if cmd.argc >= 2 { cmd.argv[1] } else { b"start" };
+    if sub == b"stop" {
+        let rc = sys::ftpd_stop();
+        if rc == 0 {
+            puts(out, "ftpd: stopped\n");
+            return 0;
+        }
+        puts(out, "ftpd: stop failed\n");
+        return 1;
+    }
+    if sub == b"status" {
+        let mut st = sys::FtpdStatus::default();
+        if sys::ftpd_status(&mut st) != 0 {
+            puts(out, "ftpd: status unavailable\n");
+            return 1;
+        }
+        if st.active == 0 {
+            puts(out, "ftpd: inactive\n");
+        } else {
+            puts(out, "ftpd: active port=");
+            put_dec(out, st.port as u64);
+            puts(out, " data=");
+            puts(out, if st.data_connected != 0 { "connected" } else { "idle" });
+            puts(out, " commands=");
+            put_dec(out, st.commands as u64);
+            puts(out, " sent=");
+            put_dec(out, st.files_sent as u64);
+            puts(out, " recv=");
+            put_dec(out, st.files_recv as u64);
+            puts(out, "\n");
+        }
+        return 0;
+    }
+    if sub == b"start" && (cmd.argc == 2 || cmd.argc == 3) {
+        let mut port: u16 = 21;
+        if cmd.argc == 3 {
+            match np_u16(cmd.argv[2]) {
+                Some(p) if p != 0 => port = p,
+                _ => {
+                    puts(out, "ftpd: invalid port\n");
+                    return 2;
+                }
+            }
+        }
+        let rc = sys::ftpd_start(port);
+        if rc == 0 {
+            puts(out, "ftpd: listening on port ");
+            put_dec(out, port as u64);
+            puts(out, " (anonymous, passive mode; kernel root filesystem)\n");
+            return 0;
+        }
+        puts(out, "ftpd: failed to start (check network link)\n");
+        return 1;
+    }
+    puts(out, "usage: ftpd [start [PORT]|stop|status]\n");
+    2
+}
+
+pub fn cmd_smbd(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    if cmd.argc == 2 && (cmd.argv[1] == b"--help" || cmd.argv[1] == b"-h") {
+        super::cmds::help_print_topic(b"smbd", out);
+        return 0;
+    }
+    let sub: &[u8] = if cmd.argc >= 2 { cmd.argv[1] } else { b"start" };
+    if sub == b"stop" {
+        if sys::smbd_stop() == 0 {
+            puts(out, "smbd: stopped\n");
+            return 0;
+        }
+        puts(out, "smbd: stop failed\n");
+        return 1;
+    }
+    if sub == b"status" {
+        let mut st = sys::SmbdStatus::default();
+        if sys::smbd_status(&mut st) != 0 {
+            puts(out, "smbd: status unavailable\n");
+            return 1;
+        }
+        if st.active == 0 {
+            puts(out, "smbd: inactive\n");
+        } else {
+            puts(out, "smbd: active port=");
+            put_dec(out, st.port as u64);
+            puts(out, " conn=");
+            puts(out, if st.connected != 0 { "connected" } else { "idle" });
+            puts(out, " connections=");
+            put_dec(out, st.connections as u64);
+            puts(out, " requests=");
+            put_dec(out, st.requests as u64);
+            puts(out, " reads=");
+            put_dec(out, st.reads as u64);
+            puts(out, " writes=");
+            put_dec(out, st.writes as u64);
+            puts(out, " dialect=0x");
+            put_hex(out, st.dialect as u64, 4);
+            puts(out, "\n");
+        }
+        return 0;
+    }
+    if sub == b"start" && (cmd.argc == 2 || cmd.argc == 3) {
+        let mut port: u16 = 445;
+        if cmd.argc == 3 {
+            match np_u16(cmd.argv[2]) {
+                Some(p) if p != 0 => port = p,
+                _ => {
+                    puts(out, "smbd: invalid port\n");
+                    return 2;
+                }
+            }
+        }
+        if sys::smbd_start(port) == 0 {
+            puts(out, "smbd: listening on port ");
+            put_dec(out, port as u64);
+            puts(out, " (SMB2.0.2/2.1, anonymous/NTLMSSP guest, kernel root share)\n");
+            return 0;
+        }
+        puts(out, "smbd: failed to start (check network link)\n");
+        return 1;
+    }
+    puts(out, "usage: smbd [start [PORT]|stop|status]\n");
+    2
+}
+
 /// Shareable, allow-listed counters only. No logs, paths, task names,
 /// identity, adapter identifiers, addresses or environment variables.
 pub fn cmd_health(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {

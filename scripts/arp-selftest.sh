@@ -22,7 +22,7 @@ cd "$(dirname "$0")/.."
 HOSTCC="${HOSTCC:-cc}"
 mkdir -p build/tests
 "$HOSTCC" -DNOVUS_HOSTED_BUILD=1 -Iarch/x86_64/include -Iinclude -Ikernel -Igraphics \
-    -Iwm/novus-wm -Ifs -O2 -ffreestanding -fno-builtin -Wall -Wextra -Werror \
+    -Iwm/novus-wm -Isecurity/tls -Ifs -O2 -ffreestanding -fno-builtin -Wall -Wextra -Werror \
     -DCONFIG_BIOS_BOOT=0 -DCONFIG_NOVUS_NET=1 \
     scripts/arp-selftest.c -o build/tests/arp-selftest
 build/tests/arp-selftest

@@ -129,6 +129,7 @@ typedef struct task {
   int      wait_err;      /* error to hand back when the task resumes */
   UINT8    abi;           /* TASK_ABI_*: what the task is allowed to call */
   UINT32   uid;           /* identity from the UID table; 0 = the kernel */
+  UINT32   sandbox_flags; /* SANDBOX_DENY_* bits; only ever added by the task */
   UINT32   win32_last_error; /* Win32 GetLastError state */
   UINT32   wow_tls[64];      /* WOW32 TlsAlloc slots (index 0 = allocated) */
   UINT64   win32_image_base; /* PE image base, for GetModuleHandleA */
@@ -372,6 +373,13 @@ UINT32 sched_task_count(void);
 int    sched_task_info(UINT32 idx, sched_info_t *out);
 int    sched_task_info2(UINT32 idx, sched_info2_t *out);
 UINT64 sched_total_ticks(void);
+
+/* Cumulative scheduler tick counters for the task manager's live CPU
+ * monitor. `core_busy` receives up to `max_cores` per-core busy ticks
+ * (only core 0 schedules work on the current BSP-only scheduler; the
+ * remaining slots stay zero). */
+void sched_monitor_cpu(UINT64 *total_ticks, UINT64 *busy_ticks,
+                       UINT64 *core_busy, UINT32 max_cores);
 
 /* Suspend/resume for the task manager. 0 = done, -1 = no such task,
  * -2 = refused (idle/spin/current). */

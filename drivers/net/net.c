@@ -79,6 +79,24 @@ netdev_t *net_dev(int i) {
 
 netdev_t *net_active(void) { return g_active; }
 
+void net_io_stats(UINT64 *rx_bytes, UINT64 *tx_bytes) {
+  UINT32 i;
+  UINT32 n = (g_ndev > 0) ? (UINT32)g_ndev : 0u;
+  UINT64 rx = 0;
+  UINT64 tx = 0;
+
+  for (i = 0; i < n; i++) {
+    rx += g_devs[i].rx_bytes;
+    tx += g_devs[i].tx_bytes;
+  }
+  if (rx_bytes != (UINT64 *)0) {
+    *rx_bytes = rx;
+  }
+  if (tx_bytes != (UINT64 *)0) {
+    *tx_bytes = tx;
+  }
+}
+
 const net_cfg_t *net_cfg(void) { return &g_cfg; }
 
 UINT8 net_dhcp_state(void) { return g_dhcp_state; }
@@ -125,6 +143,7 @@ int net_send_frame(const UINT8 *frame, UINT32 len) {
     return -1;
   }
   g_active->tx_pkts++;
+  g_active->tx_bytes += len;
   return 0;
 }
 
@@ -525,6 +544,8 @@ static void net_dispatch_ip(UINT8 proto, const UINT8 *payload, UINT32 plen,
     break;
   case IP_TCP:
     net_tcp_input(payload, plen, src);
+    net_ftp_input(payload, plen, src);
+    net_smb_input(payload, plen, src);
     break;
   default:
     break;
@@ -878,6 +899,10 @@ void net_udp_input(const UINT8 *p, UINT32 len, UINT32 src) {
     net_h3_input(p + 8, ulen - 8u, src, get16(p));
     return;
   }
+  if (dport == NETPROTO_UDP_LOCAL_PORT) { /* SYS_NETPROTO UDP reply */
+    net_proto_udp_input(p + 8, ulen - 8u, src, get16(p));
+    return;
+  }
   (void)src;
 }
 
@@ -918,6 +943,7 @@ void net_tick(void) {
     }
     if (len > ETH_HDR) {
       g_active->rx_pkts++;
+      g_active->rx_bytes += len;
       net_eth_input(g_rx, len);
     } else {
       g_active->rx_drop++;
@@ -928,6 +954,8 @@ void net_tick(void) {
   net_dhcp_tick();
   net_icmp_tick();
   net_tcp_tick();
+  net_ftp_tick();
+  net_smb_tick();
   net_dns_tick();
   net_ntp_tick();
   net_ncsi_tick();
@@ -1026,6 +1054,8 @@ int net_init(void) {
    * that reports UP becomes the active one. */
   (void)net_virtio_probe();
   (void)net_rtl8139_probe();
+  (void)net_rtl8168_probe();
+  (void)net_ne2k_probe();
   (void)net_e1000_probe();
   (void)net_igb_probe();
   (void)net_wifi_probe();
@@ -1043,6 +1073,10 @@ void net_tick(void) {}
 int net_count(void) { return 0; }
 netdev_t *net_dev(int i) { (void)i; return 0; }
 netdev_t *net_active(void) { return 0; }
+void net_io_stats(UINT64 *r, UINT64 *t) {
+  if (r != (UINT64 *)0) *r = 0u;
+  if (t != (UINT64 *)0) *t = 0u;
+}
 const net_cfg_t *net_cfg(void) { static net_cfg_t c; return &c; }
 UINT8 net_dhcp_state(void) { return 0; }
 UINT32 net_dhcp_leased_ms(void) { return 0; }
@@ -1084,6 +1118,8 @@ int net_udp_send(UINT32 d, UINT16 s, UINT16 p, const UINT8 *b, UINT32 l) { (void
 void net_register(netdev_t *d) { (void)d; }
 int net_e1000_probe(void) { return -1; }
 int net_igb_probe(void) { return -1; }
+int net_rtl8168_probe(void) { return -1; }
+int net_ne2k_probe(void) { return -1; }
 int net_wifi_probe(void) { return -1; }
 
 #endif

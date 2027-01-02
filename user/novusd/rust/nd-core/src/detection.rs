@@ -22,13 +22,26 @@ pub fn combine(
         }
     }
 
-    if verdict == Verdict::Clean {
-        if let Some((id, pct)) = fuzzy {
-            if pct >= 80 {
-                verdict = Verdict::Suspicious;
-                max_conf = max_conf.max(pct);
+    if let Some((id, pct)) = fuzzy {
+        if pct >= 80 {
+            base.fuzzy_match = true;
+            if pct > max_conf && verdict == Verdict::Clean {
+                max_conf = pct;
                 best_rule = id as i32;
-                base.fuzzy_match = true;
+            } else if best_rule == 0 {
+                best_rule = id as i32;
+                max_conf = max_conf.max(pct);
+            }
+            /* A very close variant digest, or a close variant with enough
+             * suspicious API/obfuscation signals, is promoted to Malicious.
+             * This is what catches byte-mutated samples that no exact
+             * signature matches. */
+            if pct >= 90 || (pct >= 80 && heuristic_score >= 40) {
+                if verdict != Verdict::Malicious {
+                    verdict = Verdict::Malicious;
+                }
+            } else if verdict == Verdict::Clean {
+                verdict = Verdict::Suspicious;
             }
         }
     }

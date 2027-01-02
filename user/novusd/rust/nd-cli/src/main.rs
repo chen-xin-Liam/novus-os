@@ -1,41 +1,28 @@
 use nd_core::behavior::{BehaviorState, Decision};
 use nd_core::ffi::{crc32, sha256, Engine};
 use nd_core::fuzzy::VariantDb;
+use nd_core::online;
 use nd_core::quarantine::{Quarantine, QDIR};
-use nd_core::scanner::{scan_buffer, scan_tree, Report};
+use nd_core::scanner::{scan_buffer, scan_file, scan_tree, Report};
 use nd_core::types::Verdict;
 use nd_core::update::{apply as apply_update, DB_PATH};
+use nd_core::util::sha256 as sha256_util;
 use nd_platform_api::{Hal, CAP_FILE_EVENTS, CAP_PROC_TRACE, CAP_SANDBOX, CAP_SYSCALL_TRACE};
 use nd_platform_linux::timer::Timer;
 use nd_platform_linux::LinuxHal;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
-const EICAR: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
-
-fn build_db(patterns: &[(&[u8], u8)]) -> Vec<u8> {
-    let mut db = Vec::new();
-    db.extend_from_slice(b"NDSIGDB1");
-    db.extend_from_slice(&1u32.to_le_bytes());
-    db.extend_from_slice(&(patterns.len() as u32).to_le_bytes());
-    for (i, (pat, conf)) in patterns.iter().enumerate() {
-        db.extend_from_slice(&((i + 1) as u32).to_le_bytes());
-        db.push(0);
-        db.push(*conf);
-        db.extend_from_slice(&(pat.len() as u16).to_le_bytes());
-        db.extend_from_slice(pat);
-    }
-    let crc = crc32(&db, 0);
-    db.extend_from_slice(&crc.to_le_bytes());
-    db
-}
-
 fn builtin_db() -> Vec<u8> {
-    build_db(&[(EICAR, 100)])
+    let mut buf = vec![0u8; nd_core::signature::MAX_DB_BYTES];
+    let n = nd_core::builtin::build_db(&mut buf);
+    buf.truncate(n);
+    buf
 }
 
 fn build_update(payload: &[u8], new_version: u32) -> Vec<u8> {
@@ -82,6 +69,7 @@ fn usage() {
     println!("  quarantine list|restore <name>|delete <name>");
     println!("  update <package>             apply incremental signature update");
     println!("  sandbox <path>               run a program in the sandbox");
+    println!("  online <path> --url URL      online hash lookup + local fallback");
     println!("  status                       show platform capabilities and degradation");
 }
 
@@ -107,7 +95,12 @@ fn main() {
             let db = builtin_db();
             let mut engine = Engine::new().expect("engine pool exhausted");
             engine.load_db(&db).expect("builtin db invalid");
-            let d = scan_buffer(&mut engine, EICAR, &VariantDb::new(), 1);
+            let d = scan_buffer(
+                &mut engine,
+                nd_core::builtin::EICAR,
+                &nd_core::builtin::build_variants(),
+                1,
+            );
             println!(
                 "selftest: {} confidence={} rule={}",
                 verdict_name(d.verdict),
@@ -129,7 +122,7 @@ fn main() {
                 println!("scan: database rejected ({e})");
                 return;
             }
-            let variants = VariantDb::new();
+            let variants = nd_core::builtin::build_variants();
             let mut scratch = vec![0u8; 64 * 1024];
             let mut stack = vec![0u8; 256];
             let mut report = Report::default();
@@ -224,7 +217,7 @@ fn main() {
                         &target,
                         &mut scratch,
                         &mut stack,
-                        &VariantDb::new(),
+                        &nd_core::builtin::build_variants(),
                         &mut report,
                         0,
                     );
@@ -310,6 +303,120 @@ fn main() {
                     println!("sandbox session stopped");
                 }
                 Err(e) => println!("sandbox failed: {e}"),
+            }
+        }
+        b"online" => {
+            let target = arg_bytes(&args, 2);
+            if target.is_empty() {
+                println!("online: missing path");
+                return;
+            }
+            let mut endpoint: Vec<u8> = Vec::new();
+            for i in 3..args.len() {
+                if args[i].as_bytes() == b"--url" {
+                    endpoint = arg_bytes(&args, i + 1);
+                }
+            }
+            if endpoint.is_empty() {
+                endpoint = std::env::var("NOVUSD_ONLINE_URL")
+                    .map(|s| s.into_bytes())
+                    .unwrap_or_default();
+            }
+            if endpoint.is_empty() {
+                println!("online: no endpoint configured (use --url URL)");
+                return;
+            }
+            let quarantine_flag = args.iter().any(|a| a.as_bytes() == b"--quarantine");
+            let db = load_db();
+            let mut engine = Engine::new().expect("engine pool exhausted");
+            engine.load_db(&db).expect("db invalid");
+            let variants = nd_core::builtin::build_variants();
+            let mut scratch = vec![0u8; 64 * 1024];
+            let local = scan_file(&mut hal, &mut engine, &target, &mut scratch, &variants)
+                .unwrap_or_default();
+            let mut file = match fs::File::open(PathBuf::from(OsStr::from_bytes(&target))) {
+                Ok(f) => f,
+                Err(_) => {
+                    println!("online: cannot read sample");
+                    return;
+                }
+            };
+            let mut hasher = sha256_util::Sha256::new();
+            let mut total = 0u64;
+            let mut head: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 512];
+            loop {
+                match file.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        hasher.update(&chunk[..n]);
+                        total += n as u64;
+                        if head.len() < 2048 {
+                            let take = (2048 - head.len()).min(n);
+                            head.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let heuristic = nd_core::ffi::heuristic_score(&head);
+            let digest = hasher.finish();
+            let mut hex = [0u8; 64];
+            sha256_util::hex(&digest, &mut hex);
+            let mut url = vec![0u8; 320];
+            let qlen = match online::build_query(&endpoint, &hex, total, heuristic, 1, &mut url) {
+                Ok(n) => n,
+                Err(e) => {
+                    println!("online: URL too long ({e})");
+                    return;
+                }
+            };
+            let mut buf = vec![0u8; 2048];
+            let parsed = match hal.http_get(&url[..qlen], &mut buf) {
+                Ok(n) => online::parse_response(&buf[..n]),
+                Err(e) => Err(e),
+            };
+            let mut pq = Quarantine::new();
+            match parsed {
+                Ok(cloud) => {
+                    println!(
+                        "online: {} rule={} conf={} local={} sha256={}",
+                        verdict_name(cloud.verdict),
+                        cloud.rule_id,
+                        cloud.confidence,
+                        verdict_name(local.verdict),
+                        String::from_utf8_lossy(&hex)
+                    );
+                    if quarantine_flag
+                        && (cloud.verdict != Verdict::Clean || local.verdict == Verdict::Malicious)
+                    {
+                        if let Ok(data) = fs::read(PathBuf::from(OsStr::from_bytes(&target))) {
+                            let rule = if cloud.verdict != Verdict::Clean {
+                                cloud.rule_id
+                            } else {
+                                local.rule_id as u32
+                            };
+                            if let Ok(index) = pq.stash(&mut hal, &target, &data, rule) {
+                                let rec = pq.record(index).unwrap();
+                                let stored =
+                                    PathBuf::from(OsStr::from_bytes(&rec.stored[..rec.stored_len]));
+                                let mut sidecar = stored.clone();
+                                sidecar.set_extension("orig");
+                                let _ = fs::write(sidecar, &target);
+                                println!("quarantined: index={index}");
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    println!(
+                        "online: endpoint unavailable ({e}), local={} rule={} conf={} sha256={}",
+                        verdict_name(local.verdict),
+                        local.rule_id,
+                        local.confidence,
+                        String::from_utf8_lossy(&hex)
+                    );
+                }
             }
         }
         b"make-update" => {

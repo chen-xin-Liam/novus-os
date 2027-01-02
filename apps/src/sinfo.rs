@@ -35,6 +35,39 @@ pub const REQ_COMPONENT: u16 = 0x0323;
 pub const RSP_COMPONENT: u16 = 0x0324;
 pub const REQ_DOCK: u16 = 0x0327;
 pub const RSP_DOCK: u16 = 0x0328;
+pub const REQ_MONITOR: u16 = 0x0325;
+pub const RSP_MONITOR: u16 = 0x0326;
+
+pub const MONITOR_CPUS: usize = 4;
+
+/// Live device/resource counters from kernel/sysinfo.h. All values are
+/// cumulative since boot except the mostly-static NIC/CPU fields; the task
+/// manager derives percentages and per-second rates from two samples.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Monitor {
+    pub uptime: u64,
+    pub cpu_total_ticks: u64,
+    pub cpu_busy_ticks: u64,
+    pub core_busy: [u64; MONITOR_CPUS],
+    pub mem_total_kb: u64,
+    pub mem_free_kb: u64,
+    pub disk_read_bytes: u64,
+    pub disk_write_bytes: u64,
+    pub net_rx_bytes: u64,
+    pub net_tx_bytes: u64,
+    pub cpu_count: u32,
+    pub net_speed_mbps: u32,
+    pub net_link: u8,
+    pub net_state: u8,
+    pub pad: [u8; 2],
+}
+
+const _: () = assert!(core::mem::size_of::<Monitor>() <= 128);
+
+pub fn monitor(port: u64) -> Option<Monitor> {
+    query(port, REQ_MONITOR, &[], RSP_MONITOR)?.read()
+}
 
 /// One graphics output, as the firmware described it.
 #[repr(C)]

@@ -42,7 +42,7 @@ fi
 OUT_DIR="${TMPDIR:-/tmp}/novus-xhci-composite"
 mkdir -p "$OUT_DIR"
 "$CC" -DNOVUS_HOSTED_BUILD=1 -DCONFIG_NOVUS_PCI=1 -DCONFIG_BIOS_BOOT=0 \
-    -Iarch/x86_64/include -Iinclude -Idrivers/usb/xhci -Idrivers/usb/hid -Idrivers/storage/ahci -Idrivers/storage/nvme -Idrivers/net -Idrivers/gpu/drm -Idrivers/audio -Ikernel -Igraphics -Iwm -Ifs -Ilib -Iuser \
+    -Iarch/x86_64/include -Iinclude -Idrivers/usb/xhci -Idrivers/usb/hid -Idrivers/usb/ehci -Idrivers/storage/ahci -Idrivers/storage/nvme -Idrivers/net -Idrivers/gpu/drm -Idrivers/audio -Ikernel -Igraphics -Iwm -Ifs -Ilib -Iuser \
     -O2 -ffreestanding -fno-builtin -fwhole-program \
     -Wall -Wextra -Wno-unused-function \
     scripts/xhci-composite-selftest.c -o "$OUT_DIR/xhci-composite-selftest"
