@@ -14,7 +14,7 @@
 #[path = "../apps/src/pathbar.rs"]
 mod pathbar;
 
-use pathbar::{drop_last, inside, numbered, resolve, Bar, CAP};
+use pathbar::{crumb_label, crumbs, drop_last, inside, numbered, resolve, Bar, CAP, MAX_CRUMBS};
 
 static mut CHECKS: u32 = 0;
 
@@ -423,6 +423,24 @@ fn main() {
         cjk.push('中');
     }
     res("cjk-too-long", "/", &cjk, None, &mut bad);
+
+    /* 面包屑：根 + 每段前缀长度，重复斜杠/尾斜杠折叠。 */
+    let mut cr = [0usize; MAX_CRUMBS];
+    let n = crumbs("/Users/alice/Docs", &mut cr);
+    eq_usize("crumbs.n", n, 4, &mut bad);
+    eq_usize("crumbs.root", cr[0], 1, &mut bad);
+    eq_usize("crumbs.users", cr[1], 6, &mut bad);
+    eq_usize("crumbs.alice", cr[2], 12, &mut bad);
+    eq_usize("crumbs.docs", cr[3], 17, &mut bad);
+    eq_str("crumb.root", crumb_label("/Users/alice/Docs", 1), "/", &mut bad);
+    eq_str("crumb.users", crumb_label("/Users/alice/Docs", 6), "Users", &mut bad);
+    eq_str("crumb.docs", crumb_label("/Users/alice/Docs", 17), "Docs", &mut bad);
+    let n = crumbs("/disk0//中文/", &mut cr);
+    eq_usize("crumbs.dup.n", n, 3, &mut bad);
+    eq_usize("crumbs.dup.cjk", cr[2], 14, &mut bad);
+    eq_str("crumb.cjk", crumb_label("/disk0//中文/", 14), "中文", &mut bad);
+    eq_usize("crumbs.empty", crumbs("relative/path", &mut cr), 0, &mut bad);
+    eq_usize("crumbs.root-only", crumbs("/", &mut cr), 1, &mut bad);
 
     let checks = unsafe { CHECKS };
     println!("pathbar-selftest: {} checks, {} failures", checks, bad);

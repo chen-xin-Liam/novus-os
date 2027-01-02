@@ -6,6 +6,16 @@
 //! any other registered name.
 
 pub(super) const TOPICS: &[(&str, &str)] = &[
+    ("unzip", "Usage: unzip [-l] [-d DIR] ARCHIVE.zip\n\
+        List or extract a ZIP archive. Also: unrar, un7z, untar, extract.\n\
+        -l, --list         list entries only\n\
+        -d, --directory=DIR  extract into DIR\n\
+        -q, --quiet        suppress summary\n\
+        -v, --verbose      print each path\n"),
+    ("7z", "Usage: 7z l ARCHIVE\n       7z x [-oDIR] ARCHIVE\n\
+        List or extract 7z, ZIP, RAR and tar/tar.gz archives.\n"),
+    ("tar", "Usage: tar -t [-f] ARCHIVE\n       tar -x [-f] ARCHIVE [-C DIR]\n\
+        List or extract tar and tar.gz archives.\n"),
     ("shortcuts", "Desktop shortcuts\n\
         Alt+Space       application launcher\n\
         Alt+Tab         next window (Shift reverses)\n\

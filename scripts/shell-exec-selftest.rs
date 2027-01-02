@@ -16,6 +16,8 @@
 
 #![allow(static_mut_refs)]
 
+#[path = "../apps/src/archive.rs"]
+pub mod archive;
 #[path = "../apps/src/fs.rs"]
 pub mod fs;
 #[path = "../apps/src/ipc.rs"]
@@ -248,6 +250,9 @@ pub mod sys {
     pub fn fork() -> i64 {
         -1
     }
+    pub fn execve(_path: &str) -> i64 {
+        -1
+    }
     pub fn wait(_pid: u64) -> Result<i32, i64> {
         Err(-1)
     }
@@ -362,7 +367,7 @@ pub mod sys {
 
     pub fn netproto(req: &NetprotoReq, out: &mut [u8]) -> i64 {
         call(
-            85,
+            86,
             req as *const NetprotoReq as u64,
             out.as_mut_ptr() as u64,
             out.len().min(NETPROTO_RX_MAX) as u64,
@@ -370,14 +375,14 @@ pub mod sys {
         )
     }
     pub fn ftpd_start(port: u16) -> i64 {
-        call(86, 0, port as u64, 0, 0)
+        call(87, 0, port as u64, 0, 0)
     }
     pub fn ftpd_stop() -> i64 {
-        call(86, 1, 0, 0, 0)
+        call(87, 1, 0, 0, 0)
     }
     pub fn ftpd_status(status: &mut FtpdStatus) -> i64 {
         call(
-            86,
+            87,
             2,
             0,
             status as *mut FtpdStatus as u64,
@@ -385,22 +390,19 @@ pub mod sys {
         )
     }
     pub fn smbd_start(port: u16) -> i64 {
-        call(87, 0, port as u64, 0, 0)
+        call(88, 0, port as u64, 0, 0)
     }
     pub fn smbd_stop() -> i64 {
-        call(87, 1, 0, 0, 0)
+        call(88, 1, 0, 0, 0)
     }
     pub fn smbd_status(status: &mut SmbdStatus) -> i64 {
         call(
-            87,
+            88,
             2,
             0,
             status as *mut SmbdStatus as u64,
             core::mem::size_of::<SmbdStatus>() as u64,
         )
-    }
-    pub fn execve(_path: &str) -> i64 {
-        -1
     }
 
     pub fn write(bytes: &[u8]) -> i64 {

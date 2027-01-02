@@ -260,7 +260,8 @@ OPTIONAL_SHELL = (
     # ext4_map_block() still reports the physical block so directory walks and
     # the rollback collector keep working.
     "ext4-unwritten-selftest.sh",
-    "check-stage3-installer-text.sh", "hid-boot-selftest.sh",
+    "check-stage3-installer-text.sh", "install-script-selftest.sh",
+    "hid-boot-selftest.sh",
     "hid-pushpop-selftest.sh", "usb-defer-selftest.sh",
     "vfs-mount-rename-selftest.sh",
     # A delete can be refused for seven different reasons that need seven
@@ -401,6 +402,7 @@ OPTIONAL_SHELL = (
     "browser-ua-selftest.sh",
     # NCOpenGL: CPU fixed-point OpenGL subset (C core + C++ wrapper).
     "ncgl-selftest.sh",
+    "nvgpu-selftest.sh",
     "ncgl-cxx-selftest.sh",
     "browser-color-selftest.sh",
     "browser-css-color-selftest.sh",
@@ -475,6 +477,7 @@ OPTIONAL_SHELL = (
     "openwith-selftest.sh",
     "pathbar-selftest.sh",
     "listview-selftest.sh",
+    "explorer-selftest.sh",
     "browser-input-fuzz.sh",
     "clip-selftest.sh",
     "fsmsg-selftest.sh",
@@ -499,6 +502,8 @@ OPTIONAL_SHELL = (
     # ARM64 port shared layers (Desktop terminal + Server console command
     # engine, framebuffer drawing and 5x7 text) run natively on the host.
     "arm64-port-selftest.sh",
+    # Built-in archive readers: ZIP, tar/tar.gz, 7z LZMA2, RAR4/RAR5.
+    "archive-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",
