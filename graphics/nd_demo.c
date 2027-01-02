@@ -1553,7 +1553,7 @@ static void notify_draw_panel(nd_surface_t *s, const ng_theme_t *t,
   }
 }
 
-void nd_demo_paint_overlay(nd_rect_t clip) {
+static void notify_overlay_paint(nd_rect_t clip) {
   ng_ctx_t *ctx;
   nd_surface_t *s;
   nd_rect_t c;
@@ -1735,12 +1735,9 @@ static void dock_autohide_tick(void) {
   target = dg.h;
   if ((g_start_menu != 0 && (g_start_menu->flags & NG_WF_VISIBLE) != 0u) ||
       (g_quick != 0 && (g_quick->flags & NG_WF_VISIBLE) != 0u) ||
-<<<<<<< integration
       (g_hotkey_card != 0 &&
        (g_hotkey_card->flags & NG_WF_VISIBLE) != 0u) ||
-=======
       g_notify_open ||
->>>>>>> pr-140
       /* The cursor is clamped to h - cursor_height, so an 8 px band at the
        * very bottom is unreachable; use a finger-friendly edge zone. */
       py >= s->h - ng_ui_px(40) ||
@@ -1816,7 +1813,7 @@ static nd_rect_t media_toast_rect(nd_surface_t *s) {
   if (w < 200) {
     w = 200;
   }
-  return nd_rect(s->w - w - 18, 18, w, 94);
+  return nd_rect(s->w - w - 18, 160, w, 94);
 }
 
 static void media_toast_damage(void) {
@@ -1979,7 +1976,7 @@ static void media_toast_draw(nd_surface_t *s, const ng_theme_t *t,
                 (UINT32)(r.w - 30), t->text_dim, 1u);
 }
 
-void nd_demo_paint_overlay(nd_rect_t clip) {
+static void media_overlay_paint(nd_rect_t clip) {
   ng_ctx_t *ctx;
   nd_surface_t *s;
   nd_rect_t c;
@@ -1999,6 +1996,11 @@ void nd_demo_paint_overlay(nd_rect_t clip) {
   nd_surface_set_clip(s, c);
   media_toast_draw(s, &ctx->theme, c);
   nd_surface_reset_clip(s);
+}
+
+void nd_demo_paint_overlay(nd_rect_t clip) {
+  notify_overlay_paint(clip);
+  media_overlay_paint(clip);
 }
 
 /* Called from the window manager's tick: the shell owns the clock, but the
@@ -2104,14 +2106,11 @@ static void overlays_close(void) {
   if (g_quick != 0) {
     ng_show(g_quick, 0);
   }
-<<<<<<< integration
   g_hotkey_open = 0;
   if (g_hotkey_card != 0) {
     ng_show(g_hotkey_card, 0);
   }
-=======
   notify_set_open(0);
->>>>>>> pr-140
 }
 
 static void on_start(ng_ctx_t *ctx, ng_widget_t *w) {
@@ -2120,14 +2119,11 @@ static void on_start(ng_ctx_t *ctx, ng_widget_t *w) {
   if (g_quick != 0) {
     ng_show(g_quick, 0);
   }
-<<<<<<< integration
   g_hotkey_open = 0;
   if (g_hotkey_card != 0) {
     ng_show(g_hotkey_card, 0);
   }
-=======
   notify_set_open(0);
->>>>>>> pr-140
   if (g_start_menu != 0) {
     ng_show(g_start_menu, (g_start_menu->flags & NG_WF_VISIBLE) == 0u);
   }
@@ -2139,14 +2135,11 @@ static void on_quick(ng_ctx_t *ctx, ng_widget_t *w) {
   if (g_start_menu != 0) {
     ng_show(g_start_menu, 0);
   }
-<<<<<<< integration
   g_hotkey_open = 0;
   if (g_hotkey_card != 0) {
     ng_show(g_hotkey_card, 0);
   }
-=======
   notify_set_open(0);
->>>>>>> pr-140
   if (g_quick != 0) {
     ng_show(g_quick, (g_quick->flags & NG_WF_VISIBLE) == 0u);
   }
@@ -3454,14 +3447,11 @@ void nd_shell_close_overlays(void) {
   if (g_quick != 0) {
     ng_show(g_quick, 0);
   }
-<<<<<<< integration
   g_hotkey_open = 0;
   if (g_hotkey_card != 0) {
     ng_show(g_hotkey_card, 0);
   }
-=======
   notify_set_open(0);
->>>>>>> pr-140
   /* The shutdown owns the screen from here: a context menu left open
    * would be composited above the fade, and a hovered or pressed tray
    * widget (network, volume) would carry its highlight into the first
@@ -3646,11 +3636,8 @@ void nd_demo_init(void) {
   g_theme_seen = nd_theme_version();
   g_lang_seen = nd_lang_version();
   g_dock_seen = nd_dock_version();
-<<<<<<< integration
   g_hotkey_seen = nd_hotkey_version();
-=======
   g_notify_seen = nd_notify_version();
->>>>>>> pr-140
   g_autohide_y = 0;
 
   /* The boot animation's last authored step: the rail reaches 100% and the
@@ -3797,11 +3784,8 @@ void nd_demo_theme_sync(void) {
   g_theme_seen = nd_theme_version();
   g_lang_seen = nd_lang_version();
   g_dock_seen = nd_dock_version();
-<<<<<<< integration
   g_hotkey_seen = nd_hotkey_version();
-=======
   g_notify_seen = nd_notify_version();
->>>>>>> pr-140
   g_autohide_y = 0;
   kputs("[ND] theme applied: ");
   kputs(nd_theme_is_dark() ? "dark\n" : "light\n");
@@ -3864,20 +3848,18 @@ void nd_demo_dispatch(const nd_event_t *ev) {
         !nd_rect_contains(g_quick->abs, ev->x, ev->y)) {
       ng_show(g_quick, 0);
     }
-<<<<<<< integration
     if (g_hotkey_card != 0 &&
         (g_hotkey_card->flags & NG_WF_VISIBLE) != 0u &&
         !nd_rect_contains(g_hotkey_card->abs, ev->x, ev->y)) {
       g_hotkey_open = 0;
       ng_show(g_hotkey_card, 0);
-=======
+    }
     if (g_notify_open) {
       nd_surface_t *s = notify_surface();
 
       if (s != 0 && !nd_rect_contains(notify_panel_rect(s), ev->x, ev->y)) {
         notify_set_open(0);
       }
->>>>>>> pr-140
     }
   }
   if (g_demo_ready) {
@@ -4176,9 +4158,6 @@ void nd_demo_paint(nd_rect_t clip) { (void)clip; }
 
 void nd_demo_paint_overlay(nd_rect_t clip) { (void)clip; }
 
-<<<<<<< integration
 int nd_demo_overlay_hit(INT32 x, INT32 y) { (void)x; (void)y; return 0; }
 
-=======
->>>>>>> pr-141
 #endif /* CONFIG_NOVUS_GUI */

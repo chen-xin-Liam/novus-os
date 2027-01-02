@@ -18,11 +18,8 @@ REQUIRED_SHELL = (
 )
 OPTIONAL_SHELL = (
     "boot-cfg-selftest.sh",
-<<<<<<< integration
     "hotkey-selftest.sh",
-=======
     "notify-selftest.sh",
->>>>>>> pr-140
     "nuc-selftest.sh", "novusfs-super-selftest.sh", "novusfs-wal-recovery-selftest.sh",
     "novusfs-trim-selftest.sh",
     "novusfs-merkle-selftest.sh",
@@ -516,14 +513,11 @@ OPTIONAL_SHELL = (
     "arm64-port-selftest.sh",
     # Built-in archive readers: ZIP, tar/tar.gz, 7z LZMA2, RAR4/RAR5.
     "archive-selftest.sh",
-<<<<<<< integration
     # Self-hosted service manager: start/stop/restart/autostart persistence.
     "service-mgr-selftest.sh",
-=======
     # Multi-monitor topology state: mode lists, clone/extend canvas, relative
     # and free layout, overlap rejection, primary switching.
     "multimon-selftest.sh",
->>>>>>> pr-142
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",

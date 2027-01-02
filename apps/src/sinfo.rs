@@ -38,10 +38,8 @@ pub const RSP_TUNE: u16 = 0x032A;
 
 pub const REQ_DOCK: u16 = 0x0327;
 pub const RSP_DOCK: u16 = 0x0328;
-<<<<<<< integration
 pub const REQ_HOTKEYS: u16 = 0x032B;
 pub const RSP_HOTKEYS: u16 = 0x032C;
-=======
 pub const REQ_DISPLAY_CFG: u16 = 0x032F;
 pub const RSP_DISPLAY_CFG: u16 = 0x0330;
 pub const REQ_DISPLAY_MODES: u16 = 0x0331;
@@ -67,7 +65,6 @@ pub const DFLAG_DIGITAL: u16 = 0x0001;
 pub const DFLAG_PRIMARY: u16 = 0x0002;
 pub const DFLAG_ENABLED: u16 = 0x0004;
 pub const DFLAG_AVAILABLE: u16 = 0x0008;
->>>>>>> pr-142
 pub const REQ_MONITOR: u16 = 0x0325;
 pub const RSP_MONITOR: u16 = 0x0326;
 pub const REQ_NOTIFY: u16 = 0x032D;

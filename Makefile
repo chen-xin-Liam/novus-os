@@ -198,11 +198,8 @@ SRC := arch/x86_64/boot/main.c \
     kernel/sync.c \
     kernel/pci_msi.c \
     kernel/boot_cfg.c \
-<<<<<<< integration
     kernel/hotkey_cfg.c \
-=======
     kernel/notify_cfg.c \
->>>>>>> pr-140
     kernel/boot_menu.c \
     kernel/sched.c \
        kernel/clock.c \

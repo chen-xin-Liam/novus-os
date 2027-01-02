@@ -52,12 +52,9 @@
 #define SYSINFO_RSP_TUNE      0x032Au /* tuning snapshot (40 bytes) */
 #define SYSINFO_REQ_DOCK      0x0327u /* dock shell config, query or set */
 #define SYSINFO_REQ_MONITOR   0x0325u /* live CPU/memory/disk/network counters */
-<<<<<<< integration
 #define SYSINFO_REQ_HOTKEYS   0x032Bu /* global hotkey table, query or modify */
-=======
 #define SYSINFO_REQ_NOTIFY    0x032Du /* notification center: post/history/perms */
 #define SYSINFO_RSP_NOTIFY    0x032Eu /* notification status/history/perms (128 B) */
->>>>>>> pr-140
 
 typedef struct {
   UINT32 lang;    /* 0 zh, 1 en */

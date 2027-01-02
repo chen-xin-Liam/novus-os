@@ -64,11 +64,8 @@
 #include "session.h"
 #include "boot_menu.h"
 #include "boot_cfg.h"
-<<<<<<< integration
 #include "hotkey_cfg.h"
-=======
 #include "notify_cfg.h"
->>>>>>> pr-140
 #include "nksym.h"
 #include "nkm.h"
 #include "novu_verify.h"
@@ -1648,21 +1645,15 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * survive the reboot that follows it: the taskbar clock, the calendar, the
    * browser date stamps and the automatic light/dark switch all read it. */
   rtc_tz_init();
-<<<<<<< integration
   /* Load the boot menu preferences (timeout/default item) and detect whether
    * the previous boot reached a usable session. A panic, hang or power cut
    * leaves the attempt marker set, so the next boot can show a one-line
    * diagnostic instead of guessing. */
   boot_cfg_init();
-<<<<<<< integration
-=======
   service_mgr_init();
->>>>>>> pr-136
-=======
   /* Load persisted global hotkey bindings before the WM and shell start
    * matching keys against them. */
   hotkey_cfg_init();
->>>>>>> pr-139
 
   /* Notification center: reset runtime queues and load per-app permissions
    * from /Novus/kernel/core/notify.cfg before any app or shell can post. */

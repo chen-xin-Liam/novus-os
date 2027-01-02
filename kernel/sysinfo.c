@@ -339,7 +339,6 @@ static void req_dock(const ipc_msg_t *m) {
   answer(m, SYSINFO_RSP_DOCK, &r, sizeof(r));
 }
 
-<<<<<<< integration
 /* Global hotkeys: query, rebind (with conflict detection), reset, and the
  * capture flag that lets the settings page record a chord while the WM
  * forwards keys to it instead of firing the shortcut. */
@@ -400,7 +399,8 @@ static void req_hotkeys(const ipc_msg_t *m) {
     }
   }
   answer(m, SYSINFO_RSP_HOTKEYS, &r, sizeof(r));
-=======
+}
+
 /* Notification center: post a message, page history, or manage per-app
  * permissions. The response is exactly one IPC payload (128 bytes): the
  * header carries counters and `data` holds either one history record
@@ -506,7 +506,6 @@ static void req_notify(const ipc_msg_t *m) {
   }
   notify_rsp_sync(&r);
   answer(m, SYSINFO_RSP_NOTIFY, &r, sizeof(r));
->>>>>>> pr-140
 }
 
 /* Kill: the reply says what happened, the client shows it. */
@@ -1266,13 +1265,11 @@ static void handle(const ipc_msg_t *m) {
   case SYSINFO_REQ_DOCK:
     req_dock(m);
     break;
-<<<<<<< integration
   case SYSINFO_REQ_HOTKEYS:
     req_hotkeys(m);
-=======
+    break;
   case SYSINFO_REQ_NOTIFY:
     req_notify(m);
->>>>>>> pr-140
     break;
   case SYSINFO_REQ_KILL:
     req_kill(m);
