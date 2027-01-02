@@ -150,7 +150,19 @@ typedef struct {
   UINT32 fw_usb[8];                /* 0x13BC: (bdf << 8) | port,
                                     *        bdf = bus << 16 | dev << 8 | fn */
 
-  UINT8  reserved[7248u - 8u - 4096u - 4u - 32u]; /* 0x13DC: pad to 8 KiB */
+  /* ---- Pure-text server console: UEFI GOP framebuffer numbers captured
+   * before ExitBootServices so the kernel can render text directly on the
+   * display without the NovusDisplay graphics stack. ---- */
+  UINT32 gop_pad;                  /* 0x13DC: align the UINT64 below  */
+  UINT64 gop_fb_phys;              /* 0x13E0: linear framebuffer base */
+  UINT64 gop_fb_size;              /* 0x13E8: bytes */
+  UINT32 gop_width;                /* 0x13F0: pixels */
+  UINT32 gop_height;               /* 0x13F4: pixels */
+  UINT32 gop_pitch;                /* 0x13F8: pixels per scanline */
+  UINT32 gop_pixel_fmt;            /* 0x13FC: EFI GOP pixel format  */
+  UINT32 gop_active;               /* 0x1400: 1 when captured       */
+  UINT32 gop_pad2;                 /* 0x1404: pad to 8 bytes        */
+  UINT8  reserved[7248u - 8u - 4096u - 4u - 32u - 44u]; /* 0x1408 */
 } shared_mem_t;
 
 #define SHM_INSTALL_FLAG_PAYLOADS 0x00000001u /* ESP and system images staged */
@@ -195,7 +207,7 @@ _Static_assert(__builtin_offsetof(shared_mem_t, fw_usb_n) == 0x13B8,
                "shared_mem frozen layout drift: fw_usb_n");
 _Static_assert(__builtin_offsetof(shared_mem_t, fw_usb) == 0x13BC,
                "shared_mem frozen layout drift: fw_usb");
-_Static_assert(__builtin_offsetof(shared_mem_t, reserved) == 0x13DC,
+_Static_assert(__builtin_offsetof(shared_mem_t, reserved) == 0x1408,
                "shared_mem frozen layout drift: reserved");
 
 /* Boot stage (pre-ExitBootServices): zero the loader-owned handoff copy

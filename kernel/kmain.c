@@ -1013,18 +1013,6 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   klog_init();
   serial_init();
   vga_init();
-#if CONFIG_NOVUS_SERVER
-  /* Text-only edition: put the display into the VGA text plane (mode 3,
-   * 80x25, pure text - the VGA character ROM, no framebuffer, no font
-   * stack). When the hardware has no VGA text mode the console stays on
-   * the serial line. */
-  if (vga_text_mode() != 0) {
-    klog_emit(KLOG_INFO, "[CON] VGA text mode 3 (80x25, pure text)");
-    vga_boot_status("display", "kernel");
-  } else {
-    klog_emit(KLOG_INFO, "[CON] VGA text mode unavailable; serial console only");
-  }
-#endif
   /* B-19: what the two text sinks cost per character on this machine, and
    * what was done about it. One line, and it is the only line that says why
    * a serial capture or the VGA cursor is missing. */
@@ -1144,12 +1132,33 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
         fb_size = dd->fb_size;
       }
     }
+#elif CONFIG_NOVUS_SERVER
+    {
+      shared_mem_t *shm = shared_mem_get();
+      if (shm != 0 && shm->gop_active != 0u) {
+        fb_phys = shm->gop_fb_phys;
+        fb_size = shm->gop_fb_size;
+      }
+    }
 #endif
     mm_init(pmm_ram_top(), mmap_addr, map_size, desc_size, fb_phys, fb_size);
   }
   mm_selftest();
   kbm(4u, 0x00u, 0xFFu, 0xFFu); /* cyan: kernel CR3 installed */
   novus_timeline("mm init");
+#if CONFIG_NOVUS_SERVER
+  /* Text-only edition: bind the display now that the framebuffer is
+   * mapped (GOP linear framebuffer text or legacy VGA text mode 3).
+   * No NovusDisplay / widget / font stack is initialised. */
+  if (vga_text_mode() != 0) {
+    klog_emit(KLOG_INFO, vga_gop_active() != 0
+              ? "[CON] GOP framebuffer text console ready"
+              : "[CON] VGA text mode 3 console ready");
+    vga_boot_status("display", "kernel");
+  } else {
+    klog_emit(KLOG_INFO, "[CON] display unavailable; serial console only");
+  }
+#endif
 #if CONFIG_NOVUS_SERVER
   vga_boot_status("paging", "MMU");
 #endif
