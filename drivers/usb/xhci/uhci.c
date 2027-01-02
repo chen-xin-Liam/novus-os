@@ -139,6 +139,13 @@ typedef struct {
   UINT8  port;
   UINT8  low;      /* 1 when PORTSC.LSDA was set */
   UINT8  kind;     /* USB_HID_KEYBOARD / USB_HID_MOUSE */
+  UINT8  category;
+  UINT8  dev_class;
+  UINT8  iface_class;
+  UINT8  iface_subclass;
+  UINT8  iface_protocol;
+  UINT16 vendor;
+  UINT16 product;
   UINT8  iface;
   UINT8  ep;
   UINT8  src;
@@ -603,7 +610,8 @@ static void uhci_intr_arm(uhci_dev_t *d) {
 
 static int uhci_attach_interface(uhci_hc_t *hc, UINT8 port, UINT8 low,
                                  UINT8 addr, const UINT8 *cfg, UINT32 cfg_len,
-                                 const usb_hid_iface_t *hif) {
+                                 const usb_hid_iface_t *hif,
+                                 const usb_class_info_t *ci) {
   uhci_dev_t *d = NULL;
   UINTN k;
   /* The pool slot this device already owns (the slot table keeps them across
@@ -645,6 +653,18 @@ static int uhci_attach_interface(uhci_hc_t *hc, UINT8 port, UINT8 low,
    * interrupt transfer was sent to address 0, where no device answers. */
   d->addr = addr;
   d->kind = (hif->protocol == 1u) ? USB_HID_KEYBOARD : USB_HID_MOUSE;
+  if (ci != NULL) {
+    d->category = ci->category;
+    d->dev_class = ci->device_class;
+    d->iface_class = ci->iface_class;
+    d->iface_subclass = ci->iface_subclass;
+    d->iface_protocol = ci->iface_protocol;
+    d->vendor = ci->vendor;
+    d->product = ci->product;
+  } else {
+    d->category = USB_CAT_HID;
+    d->iface_class = USB_CLASS_HID;
+  }
   d->iface = hif->iface;
   d->ep = hif->ep_num;
   d->report_len = (UINT16)((d->kind == USB_HID_KEYBOARD)
@@ -794,6 +814,8 @@ static void uhci_probe_device(uhci_hc_t *hc, UINT8 port, UINT8 low,
   uhci_dev_t probe;
   UINT8 setup[8];
   UINT8 cfg[256];
+  UINT8 devdesc[18];
+  usb_class_info_t ci;
 
   memset(&probe, 0, sizeof(probe));
   probe.hc = hc;
@@ -833,6 +855,13 @@ static void uhci_probe_device(uhci_hc_t *hc, UINT8 port, UINT8 low,
   }
   udelay(20000u);
 
+  /* Full device descriptor for VID/PID and the class triple. The first
+   * eight bytes were already read at address 0 as the fallback. */
+  memcpy(devdesc, probe.buf + UHCI_DATA_OFF, 8u);
+  if (uhci_get_desc(&probe, 0x01u, 18u, probe.buf + UHCI_DATA_OFF) == 0) {
+    memcpy(devdesc, probe.buf + UHCI_DATA_OFF, sizeof(devdesc));
+  }
+
   if (uhci_get_desc(&probe, 0x02u, 9u, cfg) != 0) {
     kputs("[USB] uhci config descriptor failed\n");
     return;
@@ -846,9 +875,12 @@ static void uhci_probe_device(uhci_hc_t *hc, UINT8 port, UINT8 low,
     if (uhci_get_desc(&probe, 0x02u, total, cfg) != 0) {
       return;
     }
+    memset(&ci, 0, sizeof(ci));
+    usb_class_parse_device(devdesc, 18u, &ci);
+    usb_class_parse_config(cfg, total, &ci);
     /* A hub is not a HID function: enumerate what is plugged into it
      * instead of reporting "no HID interface" and giving up. */
-    if (uhci_cfg_has_class(cfg, total, 0x09u)) {
+    if (ci.category == USB_CAT_HUB || uhci_cfg_has_class(cfg, total, 0x09u)) {
       kputs("[USB] uhci hub at addr=");
       kputs_hex(probe.addr);
       kputs("\n");
@@ -862,17 +894,34 @@ static void uhci_probe_device(uhci_hc_t *hc, UINT8 port, UINT8 low,
       usb_hid_iface_t hif;
 
       memset(&hif, 0, sizeof(hif));
-      if (usb_find_hid_iface(cfg, total, 1u, &hif) != 0 &&
-          usb_find_hid_iface(cfg, total, 2u, &hif) != 0 &&
-          usb_find_hid_iface(cfg, total, 0u, &hif) != 0) {
-        kputs("[USB] uhci port ");
-        kputs_dec(port);
-        kputs(" has no boot-protocol HID interface\n");
-        uhci_dump_ifaces(port, cfg, total);
+      if (ci.category == USB_CAT_HID &&
+          (usb_find_hid_iface(cfg, total, 1u, &hif) == 0 ||
+           usb_find_hid_iface(cfg, total, 2u, &hif) == 0 ||
+           usb_find_hid_iface(cfg, total, 0u, &hif) == 0)) {
+        (void)uhci_attach_interface(hc, port, low, probe.addr, cfg, total,
+                                    &hif, &ci);
         return;
       }
-      (void)uhci_attach_interface(hc, port, low, probe.addr, cfg, total,
-                                  &hif);
+      kputs("[USB] uhci ");
+      kputs(usb_class_name(ci.category));
+      kputs(" device addr=");
+      kputs_hex(probe.addr);
+      kputs(" vid=");
+      kputs_hex(ci.vendor);
+      kputs(" pid=");
+      kputs_hex(ci.product);
+      kputs(" class=");
+      kputs_hex(ci.device_class);
+      kputs("/");
+      kputs_hex(ci.iface_class);
+      kputs(" (no boot HID interface)\n");
+      if (ci.category == USB_CAT_SERIAL) {
+        kputs("[USB] uhci serial ");
+        kputs(usb_serial_kind_name(ci.serial_kind));
+        kputs(" recognised; UHCI carries HID only\n");
+      }
+      uhci_dump_ifaces(port, cfg, total);
+      return;
     }
   }
 }
@@ -1220,6 +1269,14 @@ int uhci_device_info(UINTN index, usb_info_t *out) {
   memset(out, 0, sizeof(*out));
   out->kind = (d->kind == USB_HID_KEYBOARD) ? USB_INFO_KEYBOARD
                                              : USB_INFO_MOUSE;
+  out->category = d->category;
+  out->dev_class = d->dev_class;
+  out->iface_class = d->iface_class;
+  out->iface_subclass = d->iface_subclass;
+  out->iface_protocol = d->iface_protocol;
+  out->hid_kind = d->kind;
+  out->vendor = d->vendor;
+  out->product = d->product;
   out->speed = (UINT8)(d->low != 0u ? 1u : 2u);
   out->port = d->port;
   out->controller = (UINT8)(8u + (d->hc != NULL ? (UINT8)(d->hc - g_hc) : 0u));

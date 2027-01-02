@@ -191,7 +191,14 @@ typedef struct {
   UINT8 gone;
   UINT8 addr;
   UINT8 port;
-  UINT8 kind;       /* 0 none, 1 HID keyboard, 2 HID mouse */
+  UINT8 kind;       /* 0 none, 1 HID keyboard, 2 HID mouse, 3 storage */
+  UINT8 category;
+  UINT8 iface_class;
+  UINT8 iface_subclass;
+  UINT8 iface_protocol;
+  UINT8 dev_class;
+  UINT16 vendor;
+  UINT16 product;
   UINT8 iface;
   UINT8 lun;
   UINT8 ep_in;
@@ -785,7 +792,7 @@ static int ehci_read_capacity(ehci_dev_t *d, UINT64 *sectors,
 /* ---- descriptor parsing ------------------------------------------------ */
 
 typedef struct {
-  UINT8 kind;       /* 0 none, 1 HID, 2 storage, 3 hub */
+  UINT8 kind;       /* 0 none, 1 HID boot, 2 storage, 3 hub, 4 serial, 5 other */
   UINT8 iface;
   UINT8 lun;
   UINT8 ep_in;
@@ -796,61 +803,85 @@ typedef struct {
   UINT16 mps_out;
   UINT16 mps_int;
   UINT8 interval;
+  UINT8 category;
+  UINT8 serial_kind;
+  UINT8 dev_class;
+  UINT8 dev_subclass;
+  UINT8 dev_protocol;
+  UINT8 iface_class;
+  UINT8 iface_subclass;
+  UINT8 iface_protocol;
+  UINT16 vendor;
+  UINT16 product;
 } ehci_cfg_t;
 
-static void ehci_parse_config(const UINT8 *cfg, UINT32 len, ehci_cfg_t *out) {
-  UINT32 i = 0u;
-  UINT8 cls = 0u, sub = 0u, proto = 0u, iface = 0u, alt = 0u;
+static void ehci_parse_config(const UINT8 *cfg, UINT32 len,
+                              const UINT8 *devdesc, ehci_cfg_t *out) {
+  usb_class_info_t ci;
 
   memset(out, 0, sizeof(*out));
-  while (i + 2u <= len) {
-    UINT8 dlen = cfg[i];
-    UINT8 dtype = cfg[i + 1u];
-
-    if (dlen < 2u || i + dlen > len) {
-      break;
-    }
-    if (dtype == 4u && dlen >= 9u) {
-      iface = cfg[i + 2u];
-      alt = cfg[i + 3u];
-      cls = cfg[i + 5u];
-      sub = cfg[i + 6u];
-      proto = cfg[i + 7u];
-      if (alt == 0u && cls == 0x09u && out->kind == 0u) {
-        out->kind = 3u;
-        out->iface = iface;
-      }
-    } else if (dtype == 5u && dlen >= 7u && alt == 0u) {
-      UINT8 addr = cfg[i + 2u];
-      UINT8 attr = cfg[i + 3u];
-      UINT16 mps = (UINT16)(cfg[i + 4u] | ((UINT16)cfg[i + 5u] << 8));
-      UINT8 ep = (UINT8)(addr & 0x0Fu);
-
-      mps &= 0x7FFu;
-      if (cls == 0x08u && (attr & 3u) == 2u) {
-        if ((addr & 0x80u) != 0u && out->ep_in == 0u) {
-          out->ep_in = ep; out->mps_in = mps;
-        } else if ((addr & 0x80u) == 0u && out->ep_out == 0u) {
-          out->ep_out = ep; out->mps_out = mps;
-        }
-        if (out->ep_in != 0u && out->ep_out != 0u) {
-          out->kind = 2u;
-          out->iface = iface;
-        }
-      } else if (cls == 0x03u && sub == 1u && (proto == 1u || proto == 2u) &&
-                 (attr & 3u) == 3u && (addr & 0x80u) != 0u) {
-        if (out->kind == 0u || out->kind == 1u) {
-          out->kind = 1u;
-          out->iface = iface;
-          out->ep_int = ep;
-          out->mps_int = mps;
-          out->proto = proto;
-          out->interval = cfg[i + 6u];
-        }
-      }
-    }
-    i += dlen;
+  memset(&ci, 0, sizeof(ci));
+  if (devdesc != NULL) {
+    usb_class_parse_device(devdesc, 18u, &ci);
   }
+  usb_class_parse_config(cfg, len, &ci);
+  out->category = ci.category;
+  out->vendor = ci.vendor;
+  out->product = ci.product;
+  out->dev_class = ci.device_class;
+  out->dev_subclass = ci.device_subclass;
+  out->dev_protocol = ci.device_protocol;
+  out->iface_class = ci.iface_class;
+  out->iface_subclass = ci.iface_subclass;
+  out->iface_protocol = ci.iface_protocol;
+  out->iface = ci.iface_num;
+
+  if (ci.category == USB_CAT_STORAGE && ci.has_storage != 0u &&
+      ci.storage_ep_in != 0u && ci.storage_ep_out != 0u) {
+    out->kind = 2u;
+    out->iface = ci.storage_iface;
+    out->ep_in = ci.storage_ep_in;
+    out->ep_out = ci.storage_ep_out;
+    out->mps_in = ci.storage_mps_in;
+    out->mps_out = ci.storage_mps_out;
+    return;
+  }
+  if (ci.category == USB_CAT_SERIAL && ci.has_serial != 0u) {
+    out->kind = 4u;
+    out->serial_kind = ci.serial_kind;
+    out->iface = (ci.serial_kind == USB_SERIAL_CDC_ACM) ?
+                 ci.serial_iface_comm : ci.iface_num;
+    out->ep_in = ci.serial_ep_in;
+    out->ep_out = ci.serial_ep_out;
+    out->ep_int = ci.serial_ep_int;
+    out->mps_in = ci.serial_mps_in;
+    out->mps_out = ci.serial_mps_out;
+    out->mps_int = ci.serial_mps_int;
+    out->interval = ci.serial_interval;
+    return;
+  }
+  if (ci.category == USB_CAT_HID && ci.hid_count != 0u &&
+      ci.hid_ep_in != 0u) {
+    if (ci.hid_subclass == 1u &&
+        (ci.hid_protocol == 1u || ci.hid_protocol == 2u)) {
+      out->kind = 1u;
+      out->iface = ci.hid_iface;
+      out->ep_int = ci.hid_ep_in;
+      out->mps_int = ci.hid_mps;
+      out->proto = ci.hid_protocol;
+      out->interval = ci.hid_interval;
+    } else {
+      out->kind = 5u;
+      out->iface = ci.hid_iface;
+    }
+    return;
+  }
+  if (ci.category == USB_CAT_HUB && ci.has_hub != 0u) {
+    out->kind = 3u;
+    out->iface = ci.hub_iface;
+    return;
+  }
+  out->kind = 5u;
 }
 
 /* ---- HID / storage attach --------------------------------------------- */
@@ -892,6 +923,13 @@ static int ehci_attach_hid(ehci_hc_t *hc, UINT8 addr, UINT8 proto,
   d->addr = addr;
   d->kind = (proto == 1u) ? 1u : 2u;
   d->iface = c->iface;
+  d->category = c->category;
+  d->iface_class = c->iface_class;
+  d->iface_subclass = c->iface_subclass;
+  d->iface_protocol = c->iface_protocol;
+  d->dev_class = c->dev_class;
+  d->vendor = c->vendor;
+  d->product = c->product;
   d->ep_in = c->ep_int;
   d->mps_int = c->mps_int;
   d->report_len = (proto == 1u) ? 8u : 3u;
@@ -955,6 +993,14 @@ static int ehci_attach_storage(ehci_hc_t *hc, UINT8 addr, const ehci_cfg_t *c) {
   d->ep_out = c->ep_out;
   d->mps_in = c->mps_in;
   d->mps_out = c->mps_out;
+  d->kind = 3u;
+  d->category = c->category;
+  d->iface_class = c->iface_class;
+  d->iface_subclass = c->iface_subclass;
+  d->iface_protocol = c->iface_protocol;
+  d->dev_class = c->dev_class;
+  d->vendor = c->vendor;
+  d->product = c->product;
   if (ehci_set_configuration(hc, addr, 1u) != 0) {
     return -1;
   }
@@ -1159,7 +1205,7 @@ static void ehci_enumerate_port(ehci_hc_t *hc, UINT8 port, UINT32 depth) {
   if (ehci_get_descriptor(hc, addr, USB_DESC_CONFIG, 0u, total, cfg) != 0) {
     return;
   }
-  ehci_parse_config(cfg, total, &c);
+  ehci_parse_config(cfg, total, devdesc, &c);
   dev_class = devdesc[4];
   if (dev_class == 0x09u || c.kind == 3u) {
     ehci_hub_walk(hc, addr, depth);
@@ -1173,11 +1219,29 @@ static void ehci_enumerate_port(ehci_hc_t *hc, UINT8 port, UINT32 depth) {
     (void)ehci_attach_storage(hc, addr, &c);
     return;
   }
-  kputs("[USB] ehci device addr=");
+  if (c.kind == 4u) {
+    kputs("[USB] ehci serial ");
+    kputs(usb_serial_kind_name(c.serial_kind));
+    kputs(" vid=");
+    kputs_hex(c.vendor);
+    kputs(" pid=");
+    kputs_hex(c.product);
+    kputs(" class=serial (enumerated; no tty on ehci)\n");
+    return;
+  }
+  kputs("[USB] ehci ");
+  kputs(usb_class_name(c.category));
+  kputs(" device addr=");
   kputs_hex(addr);
+  kputs(" vid=");
+  kputs_hex(c.vendor);
+  kputs(" pid=");
+  kputs_hex(c.product);
   kputs(" class=");
   kputs_hex(dev_class);
-  kputs(" unclassified\n");
+  kputs("/");
+  kputs_hex(c.iface_class);
+  kputs(" (no ehci driver)\n");
   (void)act;
 }
 
@@ -1451,12 +1515,21 @@ int ehci_device_info(UINTN index, usb_info_t *out) {
       memset(out, 0, sizeof(*out));
       if (d->kind == 1u) {
         out->kind = USB_INFO_KEYBOARD;
+        out->hid_kind = USB_HID_KEYBOARD;
       } else if (d->kind == 2u) {
         out->kind = USB_INFO_MOUSE;
+        out->hid_kind = USB_HID_MOUSE;
       } else {
         out->kind = USB_INFO_STORAGE;
         out->sectors = 0u;
       }
+      out->category = d->category;
+      out->dev_class = d->dev_class;
+      out->iface_class = d->iface_class;
+      out->iface_subclass = d->iface_subclass;
+      out->iface_protocol = d->iface_protocol;
+      out->vendor = d->vendor;
+      out->product = d->product;
       out->speed = 3u;
       out->port = d->port;
       out->controller = 1u;

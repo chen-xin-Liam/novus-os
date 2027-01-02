@@ -273,6 +273,27 @@ typedef struct usb_dev {
   UINT8   msc_iface;
   UINT8   msc_fails;
   UINT8   msc_dead;
+
+  /* Device identity and class recognition (shared with EHCI/UHCI through
+   * novus/usb_class.h). vendor/product come from the 18-byte device
+   * descriptor; category is USB_CAT_*; serial_* holds the CDC ACM or bridge
+   * endpoint pair and notification endpoint. */
+  UINT8   category;
+  UINT8   usb_class;
+  UINT8   usb_subclass;
+  UINT8   usb_protocol;
+  UINT8   iface_class;
+  UINT8   iface_subclass;
+  UINT8   iface_protocol;
+  UINT8   serial_kind;
+  UINT8   serial_iface_comm;
+  UINT8   serial_ep_int_num;
+  UINT16  serial_ep_int_mps;
+  UINT8   serial_ep_int_interval;
+  UINT8   serial_ready;
+  UINT16  vendor;
+  UINT16  product;
+  UINT16  bcd_device;
 } usb_t;
 
 static usb_t *slot_owner(usb_t *u) {
@@ -294,6 +315,8 @@ typedef struct {
 #define USB_KIND_STORAGE 1u
 #define USB_KIND_HID     2u
 #define USB_KIND_HUB     3u
+#define USB_KIND_SERIAL  4u
+#define USB_KIND_OTHER   5u
 
 #define USB_MAX_CONTROLLERS 8u
 #define USB_MAX_DEVICES    24u
@@ -1049,6 +1072,7 @@ void usb_irq_start(void) {
  * declared here so the two wait loops can call it. */
 static UINT32 xhci_hc_reset(xhci_t *hc);
 static void   xhci_dev_release(usb_t *u);
+static void   usb_entry_commit(usb_t *u);
 
 /* Acknowledge non-connection changes without consuming a hotplug event. */
 static void xhci_port_changes(xhci_t *hc) {
@@ -2122,94 +2146,87 @@ static int bulk_send(usb_t *u, int in, UINT64 dma_phys, UINT32 len) {
 /* ------------------------------------------------------------------ */
 
 static int parse_config(usb_t *u, const UINT8 *cfg, UINT32 len) {
-  UINT32 i = 0;
-  int ms_if = 0;
-  int hid_if = 0;
+  usb_class_info_t ci;
 
-  while (i + 2u <= len) {
-    UINT8 dlen = cfg[i];
-    UINT8 dtype = cfg[i + 1u];
+  memset(&ci, 0, sizeof(ci));
+  ci.vendor = u->vendor;
+  ci.product = u->product;
+  ci.bcd_device = u->bcd_device;
+  ci.device_class = u->usb_class;
+  ci.device_subclass = u->usb_subclass;
+  ci.device_protocol = u->usb_protocol;
+  usb_class_parse_config(cfg, len, &ci);
 
-    if (dlen < 2u || i + dlen > len) {
-      break;
-    }
-    if (dtype == 4u && dlen >= 9u) {
-      UINT8 cls = cfg[i + 5u];
+  u->category = ci.category;
+  u->iface_class = ci.iface_class;
+  u->iface_subclass = ci.iface_subclass;
+  u->iface_protocol = ci.iface_protocol;
+  u->kind = USB_KIND_NONE;
 
-      if (cls == 0x08u) {
-        ms_if = 1;
-        /* B-89: wIndex of Bulk-Only Mass Storage Reset is this interface
-         * number, so it has to survive enumeration. */
-        u->msc_iface = cfg[i + 2u];
-      } else if (cls == 0x09u) {
-        /* Hub: recorded so the attach path can say so instead of treating
-         * it as a disk whose LUN inquiry fails. */
-        u->hub_iface = 1u;
-      } else if (cls == 0x03u) {
-        /* HID. The interface descriptor's bytes are: number, alternate,
-         * endpoint count, class, SUBclass, PROtocol. The boot subclass (1)
-         * is what makes Set_Protocol meaningful; the protocol byte is what
-         * says keyboard (1) or mouse (2). Reading the subclass as if it were
-         * the protocol is how every boot mouse used to be filed as a
-         * keyboard, which is why only the keyboard ever worked. */
-        u->iface = cfg[i + 2u];
-        u->hid_subclass = cfg[i + 6u];
-        if (cfg[i + 7u] == 0x01u) {
-          u->hid_kind = USB_HID_KEYBOARD;
-        } else if (cfg[i + 7u] == 0x02u) {
-          u->hid_kind = USB_HID_MOUSE;
-        } else {
-          u->hid_kind = 0u;
-        }
-        hid_if = 1;
-      }
-    } else if (dtype == 5u && dlen >= 7u) {
-      UINT8 addr = cfg[i + 2u];
-      UINT8 attr = cfg[i + 3u];
-      UINT16 mps = (UINT16)(cfg[i + 4u] | (cfg[i + 5u] << 8));
-      UINT8 xfer = (UINT8)(attr & 0x3u);
-
-      if (ms_if && xfer == 0x2u) { /* bulk, storage */
-        if ((addr & 0x80u) != 0u) {
-          u->ep_in_num = (UINT8)(addr & 0x0Fu);
-          u->ep_in_mps = (UINT16)(mps & 0x7FFu);
-        } else {
-          u->ep_out_num = (UINT8)(addr & 0x0Fu);
-          u->ep_out_mps = (UINT16)(mps & 0x7FFu);
-        }
-      } else if (hid_if && xfer == 0x3u && (addr & 0x80u) != 0u) {
-        /* interrupt IN endpoint: the HID report source. */
-        u->hid_in_num = (UINT8)(addr & 0x0Fu);
-        u->hid_in_mps = (UINT16)(mps & 0x7FFu);
-        u->hid_interval = cfg[i + 6u];
-        u->hid_in_dci = (UINT8)(u->hid_in_num * 2u + 1u);
-      }
-    }
-    i += dlen;
-  }
-  if (ms_if && u->ep_in_num != 0u && u->ep_out_num != 0u) {
+  if (ci.category == USB_CAT_STORAGE && ci.has_storage != 0u &&
+      ci.storage_ep_in != 0u && ci.storage_ep_out != 0u) {
     u->kind = USB_KIND_STORAGE;
+    /* B-89: wIndex of Bulk-Only Mass Storage Reset is this interface
+     * number, so it has to survive enumeration. */
+    u->msc_iface = ci.storage_iface;
+    u->ep_in_num = ci.storage_ep_in;
+    u->ep_in_mps = ci.storage_mps_in;
+    u->ep_out_num = ci.storage_ep_out;
+    u->ep_out_mps = ci.storage_mps_out;
     return 0;
   }
-  if (hid_if && u->hid_in_num != 0u) {
-    /* The interface is HID even when its protocol byte is 0 (no boot
-     * protocol). The report descriptor, read in attach_device, is what
-     * decides whether it is a pointer - a device must not be dropped just
-     * because it does not advertise the legacy layout. */
+  if (ci.category == USB_CAT_SERIAL && ci.has_serial != 0u &&
+      ci.serial_ep_in != 0u && ci.serial_ep_out != 0u) {
+    u->kind = USB_KIND_SERIAL;
+    u->serial_kind = ci.serial_kind;
+    u->serial_iface_comm = ci.serial_iface_comm;
+    u->ep_in_num = ci.serial_ep_in;
+    u->ep_in_mps = ci.serial_mps_in;
+    u->ep_out_num = ci.serial_ep_out;
+    u->ep_out_mps = ci.serial_mps_out;
+    u->serial_ep_int_num = ci.serial_ep_int;
+    u->serial_ep_int_mps = ci.serial_mps_int;
+    u->serial_ep_int_interval = ci.serial_interval;
+    u->iface = ci.serial_iface_comm;
+    return 0;
+  }
+  if (ci.category == USB_CAT_HID && ci.hid_count != 0u &&
+      ci.hid_ep_in != 0u) {
+    /* HID. The interface descriptor's bytes are: number, alternate,
+     * endpoint count, class, SUBclass, PROtocol. The boot subclass (1)
+     * is what makes Set_Protocol meaningful; the protocol byte is what
+     * says keyboard (1) or mouse (2). Reading the subclass as if it were
+     * the protocol is how every boot mouse used to be filed as a
+     * keyboard, which is why only the keyboard ever worked. */
     u->kind = USB_KIND_HID;
+    u->iface = ci.hid_iface;
+    u->hid_subclass = ci.hid_subclass;
+    if (ci.hid_protocol == 0x01u) {
+      u->hid_kind = USB_HID_KEYBOARD;
+    } else if (ci.hid_protocol == 0x02u) {
+      u->hid_kind = USB_HID_MOUSE;
+    } else {
+      u->hid_kind = 0u;
+    }
+    u->hid_in_num = ci.hid_ep_in;
+    u->hid_in_mps = ci.hid_mps;
+    u->hid_interval = ci.hid_interval;
+    u->hid_in_dci = (UINT8)(u->hid_in_num * 2u + 1u);
     return 0;
   }
-  /* Hub (class 9). Laptop internals - camera, fingerprint reader, sometimes
-   * the trackpad - hang off an internal hub, and a mouse on a docking
-   * station hangs off an external one. This driver does not walk hub ports
-   * yet, so such a device can never become an input source. It is classified
-   * separately so the boot log and the device manager say "hub, not walked"
-   * instead of pretending it was a broken disk. */
-  if (u->hub_iface != 0u) {
+  if (ci.category == USB_CAT_HUB && ci.has_hub != 0u) {
+    /* Hub: recorded so the attach path can walk its downstream ports. */
     u->kind = USB_KIND_HUB;
+    u->hub_iface = 1u;
+    u->iface = ci.hub_iface;
     return 0;
   }
-  return -1;
+  /* Recognised but no in-kernel driver: audio, video, printer, wireless,
+   * composite, vendor-specific, or a storage/serial/HID descriptor that
+   * lacks usable endpoints. Publish it as OTHER so the device manager can
+   * show its real class instead of treating it as a broken disk. */
+  u->kind = USB_KIND_OTHER;
+  return 0;
 }
 
 /* Classify exactly one interface of a configuration descriptor. parse_config
@@ -2242,6 +2259,10 @@ static int parse_config_iface(usb_t *u, const UINT8 *cfg, UINT32 len,
     if (dtype == 4u && dlen >= 9u) {
       in_iface = (cfg[i + 2u] == want && cfg[i + 3u] == 0u);
       if (in_iface && cfg[i + 5u] == 0x03u) {
+        u->iface_class = USB_CLASS_HID;
+        u->iface_subclass = cfg[i + 6u];
+        u->iface_protocol = cfg[i + 7u];
+        u->category = USB_CAT_HID;
         u->hid_subclass = cfg[i + 6u];
         if (cfg[i + 7u] == 0x01u) {
           u->hid_kind = USB_HID_KEYBOARD;
@@ -3566,12 +3587,29 @@ static int hid_read_descriptor(usb_t *u) {
     kputs("[USB] HID keyboard application\n");
     return 0;
   }
-  kputs("[USB] HID layout not understood: usage page ");
+  /* Other HID applications are still recognised and published instead of
+   * being dropped: a gamepad (Generic Desktop 4/5), consumer-control
+   * (0x0C), digitizer tablet (0x0D) or anything else that parsed cleanly. */
+  if (u->hid_layout.app_page == 0x01u &&
+      (u->hid_layout.app_usage == 0x04u ||
+       u->hid_layout.app_usage == 0x05u)) {
+    u->hid_kind = USB_HID_GAMEPAD;
+  } else if (u->hid_layout.app_page == 0x0Cu) {
+    u->hid_kind = USB_HID_CONSUMER;
+  } else if (u->hid_layout.app_page == 0x0Du) {
+    u->hid_kind = USB_HID_TABLET;
+  } else {
+    u->hid_kind = USB_HID_OTHER;
+  }
+  u->hid_generic = 1;
+  kputs("[USB] HID generic: usage page ");
   kputs_hex(u->hid_layout.app_page);
   kputs(" usage ");
   kputs_hex(u->hid_layout.app_usage);
+  kputs(" kind=");
+  kputs_hex(u->hid_kind);
   kputs("\n");
-  return -1;
+  return 0;
 }
 
 /* Configure the HID interrupt IN endpoint context and reset its ring. */
@@ -3848,7 +3886,9 @@ void usb_hid_poll(void) {
     UINT32 resid = 0;
     int got = 0;
 
-    if (u->kind != USB_KIND_HID || u->slot == 0u || u->gone != 0u) {
+    if (u->kind != USB_KIND_HID || u->slot == 0u || u->gone != 0u ||
+        (u->hid_kind != USB_HID_KEYBOARD &&
+         u->hid_kind != USB_HID_MOUSE)) {
       continue;
     }
     /* hid_in_num is the USB endpoint number; hid_in_dci is the doorbell DCI
@@ -4342,6 +4382,23 @@ static int ep0_update_mps(usb_t *u, UINT32 mps) {
                     (UINT32)(hc->in_ctx_phys >> 32), 0, u->slot, NULL);
 }
 
+/* Keep the identity bytes every later layer reports: device class drives the
+ * fallback classification (audio/video/vendor/composite) and VID/PID lets a
+ * vendor-class USB-UART bridge be recognised as a serial port. */
+static void store_dev_desc(usb_t *u, const UINT8 *d, UINT32 len) {
+  usb_class_info_t ci;
+
+  memset(&ci, 0, sizeof(ci));
+  ci.category = USB_CAT_UNKNOWN;
+  usb_class_parse_device(d, len, &ci);
+  u->usb_class = ci.device_class;
+  u->usb_subclass = ci.device_subclass;
+  u->usb_protocol = ci.device_protocol;
+  u->vendor = ci.vendor;
+  u->product = ci.product;
+  u->bcd_device = ci.bcd_device;
+}
+
 static int attach_base(usb_t *u, UINT32 port, UINT32 speed) {
   UINT8  buf[256];
   UINT8  setup[8];
@@ -4420,6 +4477,27 @@ static int attach_base(usb_t *u, UINT32 port, UINT32 speed) {
     }
   }
 
+  /* Full 18-byte device descriptor for VID/PID, bcdDevice and the class
+   * triple. The first eight bytes are already in `buf`; keep them as the
+   * fallback if a device answers the short request but stalls this one. */
+  {
+    UINT8 hdr[8];
+
+    memcpy(hdr, buf, 8u);
+    memset(setup, 0, sizeof(setup));
+    setup[0] = 0x80; /* device-to-host, standard, device */
+    setup[1] = 0x06; /* GET_DESCRIPTOR */
+    setup[3] = 0x01; /* DEVICE */
+    setup[6] = 18;   /* wLength = full device descriptor */
+    rc = control_xfer(u, setup, buf, 18, 1);
+    if (rc == 0) {
+      store_dev_desc(u, buf, 18u);
+    } else {
+      memcpy(buf, hdr, 8u);
+      store_dev_desc(u, buf, 8u);
+    }
+  }
+
   g_att_step = 4u;
   /* Configuration descriptor: first the 9-byte header for wTotalLength. */
   memset(setup, 0, sizeof(setup));
@@ -4472,11 +4550,27 @@ static int attach_hid_interface(usb_t *u) {
   int rc;
 
   /* hid_read_descriptor must run before set_protocol: it tells us whether this
-   * interface is actually a pointer or a keyboard. */
-  (void)hid_read_descriptor(u);
-  if (u->hid_kind == 0u) {
-    kputs("[USB] HID interface ignored (no pointer or keyboard)\n");
+   * interface is actually a pointer or a keyboard. A descriptor that parses
+   * to another HID application (gamepad/consumer/tablet/other) is still a
+   * recognised device: publish it for the device manager without arming an
+   * input pipe this kernel has no consumer for. */
+  rc = hid_read_descriptor(u);
+  if (rc != 0) {
+    kputs("[USB] HID interface ignored (descriptor read failed)\n");
     return -1;
+  }
+  if (u->hid_kind == 0u) {
+    u->hid_kind = USB_HID_OTHER;
+  }
+  if (u->hid_kind != USB_HID_KEYBOARD && u->hid_kind != USB_HID_MOUSE) {
+    kputs("[USB] xhci HID generic addr=");
+    kputs_hex(u->slot);
+    kputs(" port=");
+    kputs_hex(u->port);
+    kputs(" kind=");
+    kputs_hex(u->hid_kind);
+    kputs("\n");
+    return 0;
   }
   if (u->hid_subclass == 1u && u->hid_generic == 0u) {
     UINT8 setup[8];
@@ -4612,6 +4706,66 @@ static int usb_max_lun(usb_t *u) {
   if (control_xfer(u, setup, buf, 1, 1) == 0) {
     return (int)buf[0];
   }
+  return 0;
+}
+
+/* CDC ACM class requests: SET_LINE_CODING (0x20) with 115200 8N1 and
+ * SET_CONTROL_LINE_STATE (0x22) raising DTR+RTS. Both are best-effort: a
+ * serial device that stalls them is still enumerated and listed. */
+static void cdc_acm_init(usb_t *u) {
+  UINT8 setup[8];
+  UINT8 data[7];
+
+  if (u->serial_kind != USB_SERIAL_CDC_ACM) {
+    return;
+  }
+  memset(setup, 0, sizeof(setup));
+  setup[0] = 0x21; /* host-to-device, class, interface */
+  setup[1] = 0x20; /* SET_LINE_CODING */
+  setup[4] = (UINT8)u->serial_iface_comm;
+  setup[6] = 7;
+  data[0] = 0x00; data[1] = 0xC2; data[2] = 0x01; data[3] = 0x00; /* 115200 */
+  data[4] = 0;    /* 1 stop bit */
+  data[5] = 0;    /* no parity */
+  data[6] = 8;    /* 8 data bits */
+  (void)control_xfer(u, setup, data, 7, 0);
+  memset(setup, 0, sizeof(setup));
+  setup[0] = 0x21;
+  setup[1] = 0x22; /* SET_CONTROL_LINE_STATE */
+  setup[2] = 0x03; /* DTR (bit 0) | RTS (bit 1) */
+  setup[4] = (UINT8)u->serial_iface_comm;
+  (void)control_xfer(u, setup, NULL, 0, 0);
+}
+
+/* Configure the data endpoints and publish a serial device. The endpoint
+ * pair is driven by the shared bulk path; the CDC ACM line state is set
+ * once here. There is no tty layer yet, so the device is listed and ready
+ * rather than attached to a shell. */
+static int xhci_attach_serial(usb_t *u) {
+  ep_ring_reset(u->ep_in, u->ep_in_phys, &u->ep_in_idx, &u->ep_in_cycle);
+  ep_ring_reset(u->ep_out, u->ep_out_phys, &u->ep_out_idx, &u->ep_out_cycle);
+  if (configure_endpoints(u) != 0) {
+    kputs("[USB] serial endpoint config failed\n");
+    xhci_dev_release(u);
+    u->gone = 1u;
+    return -1;
+  }
+  if (u->serial_kind == USB_SERIAL_CDC_ACM) {
+    cdc_acm_init(u);
+  }
+  u->serial_ready = 1u;
+  usb_entry_commit(u);
+  kputs("[USB] serial ");
+  kputs(usb_serial_kind_name(u->serial_kind));
+  kputs(" vid=");
+  kputs_hex(u->vendor);
+  kputs(" pid=");
+  kputs_hex(u->product);
+  kputs(" ep_in=");
+  kputs_hex(u->ep_in_num);
+  kputs(" ep_out=");
+  kputs_hex(u->ep_out_num);
+  kputs("\n");
   return 0;
 }
 
@@ -4821,6 +4975,12 @@ static int xhci_attach_port(xhci_t *hc, UINT32 port, UINT32 speed) {
               v->level = u->level;
               v->tt_slot = u->tt_slot;
               v->tt_port = u->tt_port;
+              v->vendor = u->vendor;
+              v->product = u->product;
+              v->bcd_device = u->bcd_device;
+              v->usb_class = u->usb_class;
+              v->usb_subclass = u->usb_subclass;
+              v->usb_protocol = u->usb_protocol;
               v->hid_in = (trb_t *)dma_contig(XHCI_BULK_RING, &v->hid_in_phys);
               v->hid_buf = (UINT8 *)dma_contig(1, &v->hid_buf_phys);
               if (v->hid_in == NULL || v->hid_buf == NULL) {
@@ -4894,7 +5054,32 @@ static int xhci_attach_port(xhci_t *hc, UINT32 port, UINT32 speed) {
           return 0;
         }
 
-        /* Mass-storage (or non-HID device): register one block device per LUN. */
+        /* CDC ACM and vendor-class USB-UART bridges share the bulk endpoint
+         * path; cdc_acm_init() additionally sets 115200 8N1 and DTR+RTS. */
+        if (u->kind == USB_KIND_SERIAL) {
+          return xhci_attach_serial(u);
+        }
+
+        /* Recognised but unsupported class (audio/video/printer/wireless/
+         * composite/vendor/unknown): publish it with its real category so
+         * the device manager can list it, but never probe it as a disk. */
+        if (u->kind != USB_KIND_STORAGE) {
+          usb_entry_commit(u);
+          kputs("[USB] ");
+          kputs(usb_class_name(u->category));
+          kputs(" device vid=");
+          kputs_hex(u->vendor);
+          kputs(" pid=");
+          kputs_hex(u->product);
+          kputs(" class=");
+          kputs_hex(u->usb_class);
+          kputs("/");
+          kputs_hex(u->iface_class);
+          kputs(" (no kernel driver)\n");
+          return 0;
+        }
+
+        /* Mass-storage: register one block device per LUN. */
         {
           int max_lun = usb_max_lun(u);
           int lun;
@@ -6408,12 +6593,45 @@ int usb_device_info(UINTN index, usb_info_t *out) {
   }
   memset(out, 0, sizeof(*out));
   if (u->kind == USB_KIND_HID) {
-    out->kind = (u->hid_kind == USB_HID_MOUSE) ? USB_INFO_MOUSE
-                                               : USB_INFO_KEYBOARD;
+    if (u->hid_kind == USB_HID_MOUSE) {
+      out->kind = USB_INFO_MOUSE;
+    } else if (u->hid_kind == USB_HID_KEYBOARD) {
+      out->kind = USB_INFO_KEYBOARD;
+    } else {
+      out->kind = USB_INFO_HID;
+    }
+    out->hid_kind = u->hid_kind;
   } else if (u->kind == USB_KIND_STORAGE) {
     out->kind = USB_INFO_STORAGE;
     out->sectors = u->sectors;
+  } else if (u->kind == USB_KIND_SERIAL) {
+    out->kind = USB_INFO_SERIAL;
+    out->serial_kind = u->serial_kind;
+  } else if (u->kind == USB_KIND_HUB) {
+    out->kind = USB_INFO_HUB;
+  } else {
+    switch (u->category) {
+    case USB_CAT_AUDIO:    out->kind = USB_INFO_AUDIO; break;
+    case USB_CAT_VIDEO:    out->kind = USB_INFO_VIDEO; break;
+    case USB_CAT_PRINTER:  out->kind = USB_INFO_PRINTER; break;
+    case USB_CAT_NETWORK:  out->kind = USB_INFO_NETWORK; break;
+    case USB_CAT_WIRELESS: out->kind = USB_INFO_WIRELESS; break;
+    case USB_CAT_IMAGE:    out->kind = USB_INFO_IMAGE; break;
+    case USB_CAT_COMPOSITE: out->kind = USB_INFO_COMPOSITE; break;
+    case USB_CAT_VENDOR:   out->kind = USB_INFO_VENDOR; break;
+    case USB_CAT_HID:      out->kind = USB_INFO_HID; break;
+    default:               out->kind = USB_INFO_OTHER; break;
+    }
   }
+  out->category = u->category;
+  out->dev_class = u->usb_class;
+  out->dev_subclass = u->usb_subclass;
+  out->dev_protocol = u->usb_protocol;
+  out->iface_class = u->iface_class;
+  out->iface_subclass = u->iface_subclass;
+  out->iface_protocol = u->iface_protocol;
+  out->vendor = u->vendor;
+  out->product = u->product;
   out->speed = (UINT8)u->speed;
   out->port = (UINT8)u->port;
   for (i = 0; i < USB_MAX_CONTROLLERS; i++) {
