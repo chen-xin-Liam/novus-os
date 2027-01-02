@@ -1,233 +1,361 @@
 //! Novus OS - 资源监视器。
 //!
-//! 与任务管理器同一数据源（sinfo::tasks2 分页），四个维度各自排序：
-//! CPU tick、内存页、磁盘 KiB、网络收发 KiB。每维一张汇总 + Top 行
-//! 列表（带横向占比条）。行渲染总数受 MAX_TEXTS 约束，Top 12 行。
+//! 四张实时曲线面板：CPU、内存、磁盘读/写、网络收/发。数据全部来自
+//! `sinfo::monitor` 的累计计数，经 `resmon_core::Tracker` 转成百分比和
+//! KiB/s，再由 `resmon_core::History` 保存最近 17 个采样点（约 8 秒，
+//! 500 ms 采样一次），以折线绘制。空格暂停/继续，R 清空曲线重新基线，
+//! Esc 关闭。
+//!
+//! 形状预算：页面 3 + 卡片 8 + 图框/网格 8 + 6 条曲线 * 16 段 = 115，
+//! 低于 WM 的 120 条上限。
 
 #![no_std]
 #![no_main]
 
-use novus_apps::{ipc, sinfo, sys, ui, wm};
+use novus_apps::{ipc, resmon_core, sinfo, sys, ui, wm};
+use resmon_core::{Counters, History, Reading, Tracker, HISTORY};
 
 const CW: i16 = 600;
 const CH: i16 = 430;
 
-const MAX_ROWS: usize = 64;
-const TOP_N: usize = 12;
-const NAME_MAX: usize = 10;
+const SAMPLE_LOOPS: u32 = 50;
 
-const TAB_CPU: u8 = 0;
-const TAB_MEM: u8 = 1;
-const TAB_DISK: u8 = 2;
-const TAB_NET: u8 = 3;
+const CARD_W: i16 = 284;
+const CARD_H: i16 = 168;
+const CARD_X: [i16; 2] = [10, 306];
+const CARD_Y: [i16; 2] = [74, 250];
 
-const TABS: [(&str, u8); 4] = [
-    ("CPU", TAB_CPU), ("内存", TAB_MEM), ("磁盘", TAB_DISK), ("网络", TAB_NET),
-];
-
-const LIST_X: i16 = 10;
-const LIST_Y: i16 = 140;
-const LIST_W: i16 = CW - 20;
-
-const ROW_H: i16 = 22;
-
-#[derive(Clone, Copy)]
-struct Row {
-    pid: u32,
-    ticks: u32,
-    pages: u32,
-    disk_kb: u32,
-    net_kb: u32,
-    name: [u8; NAME_MAX],
-}
-
-impl Row {
-    fn name(&self) -> &str {
-        let mut n = 0;
-        while n < self.name.len() && self.name[n] != 0 {
-            n += 1;
-        }
-        core::str::from_utf8(&self.name[..n]).unwrap_or("")
-    }
-}
+const PLOT_DX: i16 = 12;
+const PLOT_DY: i16 = 64;
+const PLOT_W: i16 = 260;
+const PLOT_H: i16 = 90;
 
 struct State {
-    rows: [Row; MAX_ROWS],
-    n: usize,
-    tab: u8,
-    sel: usize,
+    tracker: Tracker,
+    hist: History,
+    reading: Reading,
+    paused: bool,
 }
 
 impl State {
-    fn metric(&self, r: &Row) -> u32 {
-        match self.tab {
-            TAB_CPU => r.ticks,
-            TAB_MEM => r.pages,
-            TAB_DISK => r.disk_kb,
-            _ => r.net_kb,
+    fn new() -> State {
+        State {
+            tracker: Tracker::new(),
+            hist: History::new(),
+            reading: Tracker::new().last(),
+            paused: false,
         }
     }
 
-    /* 按 metric 降序把前 TOP_N 收进 out（选择式，无 alloc）。 */
-    fn top(&self, out: &mut [usize; TOP_N]) -> usize {
-        let mut got = 0usize;
-        let mut used_min = u32::MAX;
-        for i in 0..self.n {
-            let v = self.metric(&self.rows[i]);
-            if got < TOP_N {
-                out[got] = i;
-                got += 1;
-                if got == TOP_N {
-                    /* 找出当前集合里最小的，作为淘汰线。 */
-                    let mut mi = 0;
-                    for k in 1..TOP_N {
-                        if self.metric(&self.rows[out[k]]) < self.metric(&self.rows[out[mi]]) {
-                            mi = k;
-                        }
-                    }
-                    used_min = self.metric(&self.rows[out[mi]]);
-                }
-            } else if v > used_min {
-                /* 替换最小的那个。 */
-                let mut mi = 0;
-                for k in 1..TOP_N {
-                    if self.metric(&self.rows[out[k]]) < self.metric(&self.rows[out[mi]]) {
-                        mi = k;
-                    }
-                }
-                out[mi] = i;
-                used_min = self.metric(&self.rows[out[mi]]);
-            }
-        }
-        /* 排序：简单选择排序。 */
-        for a in 0..got {
-            let mut best = a;
-            for b in (a + 1)..got {
-                if self.metric(&self.rows[out[b]]) > self.metric(&self.rows[out[best]]) {
-                    best = b;
-                }
-            }
-            out.swap(a, best);
-        }
-        got
+    fn read_sample(&mut self, port: u64) -> bool {
+        let Some(c) = read_counters(port) else {
+            return false;
+        };
+        let r = self.tracker.observe(c);
+        self.reading = r;
+        self.hist.push(r.sample);
+        true
+    }
+
+    fn restart(&mut self, port: u64) {
+        self.hist.clear();
+        self.tracker.reset();
+        self.read_sample(port);
     }
 }
 
-fn load_rows(port: u64, st: &mut State) {
-    st.n = 0;
-    let mut index = 0u16;
-    loop {
-        let Some(page) = sinfo::tasks2(port, index) else { break };
-        if page.n == 0 {
-            break;
-        }
-        for i in 0..page.n as usize {
-            if st.n >= MAX_ROWS {
-                break;
-            }
-            let r = &page.rec[i];
-            let src = r.name();
-            let nl = src.len().min(NAME_MAX);
-            let mut nm = [0u8; NAME_MAX];
-            nm[..nl].copy_from_slice(&src.as_bytes()[..nl]);
-            st.rows[st.n] = Row {
-                pid: r.pid, ticks: r.cpu_ticks, pages: r.mem_pages,
-                disk_kb: r.disk_kb, net_kb: r.net_rx_kb.saturating_add(r.net_tx_kb),
-                name: nm,
-            };
-            st.n += 1;
-        }
-        index += page.n as u16;
-        if st.n >= MAX_ROWS {
-            break;
-        }
+fn read_counters(port: u64) -> Option<Counters> {
+    let m = sinfo::monitor(port)?;
+    Some(Counters {
+        uptime: m.uptime,
+        cpu_busy_ticks: m.cpu_busy_ticks,
+        mem_total_kb: m.mem_total_kb,
+        mem_free_kb: m.mem_free_kb,
+        disk_read_bytes: m.disk_read_bytes,
+        disk_write_bytes: m.disk_write_bytes,
+        net_rx_bytes: m.net_rx_bytes,
+        net_tx_bytes: m.net_tx_bytes,
+        cpu_count: m.cpu_count,
+        net_speed_mbps: m.net_speed_mbps,
+        net_link: m.net_link,
+        net_state: m.net_state,
+    })
+}
+
+fn draw_series(
+    win: &mut wm::Win,
+    vals: &[u32; HISTORY],
+    n: usize,
+    gx: i16,
+    gy: i16,
+    gw: i16,
+    gh: i16,
+    max: u32,
+    color: u32,
+) {
+    let mut pts = [(0i16, 0i16); HISTORY];
+    let k = resmon_core::chart_points(vals, n, gw, gh, max, &mut pts);
+    if k == 0 {
+        return;
+    }
+    if k == 1 {
+        let px = (gx + pts[0].0 - 1).clamp(gx + 1, gx + gw - 2);
+        let py = (gy + pts[0].1 - 1).clamp(gy + 1, gy + gh - 2);
+        win.fill(px, py, 2, 2, color);
+        return;
+    }
+    for i in 1..k {
+        let (px, py) = pts[i - 1];
+        let (nx, ny) = pts[i];
+        win.shape(
+            wm::OP_LINE,
+            gx + px,
+            gy + py,
+            nx - px,
+            ny - py,
+            color,
+        );
     }
 }
 
-fn tab_rect(i: usize) -> (i16, i16, i16, i16) {
-    (LIST_X + (i as i16) * 110, 56, 104, 26)
+fn draw_graph_frame(win: &mut wm::Win, x: i16, y: i16) {
+    let gx = x + PLOT_DX;
+    let gy = y + PLOT_DY;
+    win.frame(gx, gy, PLOT_W, PLOT_H, ui::line());
+    win.fill(gx + 1, gy + PLOT_H / 2, PLOT_W - 2, 1, ui::line());
+}
+
+fn draw_title(win: &mut wm::Win, x: i16, y: i16, title: &str) {
+    win.text(x + 12, y + 10, ui::dim(), title);
 }
 
 fn draw(win: &mut wm::Win, st: &State, accent: u32) {
     win.clear();
-    ui::page(win, ui::cw(), ui::ch(), ui::l("资源监视器", "Resource Monitor"),
-             ui::l("按维度排序的进程资源", "Processes by resource"));
-    for (i, (name, kind)) in TABS.iter().enumerate() {
-        let (x, y, w, h) = tab_rect(i);
-        if st.tab == *kind {
-            ui::button(win, x, y, w, h, name, accent);
-        } else {
-            ui::ghost(win, x, y, w, h, name);
-        }
-    }
-
-    /* 汇总。 */
-    let mut total = 0u64;
-    for i in 0..st.n {
-        total += st.metric(&st.rows[i]) as u64;
-    }
-    let mut tb = [0u8; 16];
-    let ts = ui::fmt_u32(total.min(u32::MAX as u64) as u32, &mut tb);
-    let label = match st.tab {
-        TAB_CPU => ui::l("总 CPU tick", "Total CPU ticks"),
-        TAB_MEM => ui::l("总内存页", "Total pages"),
-        TAB_DISK => ui::l("总磁盘 KiB", "Total disk KiB"),
-        _ => ui::l("总网络 KiB", "Total net KiB"),
+    let subtitle = if st.paused {
+        ui::l(
+            "实时曲线 · 已暂停（空格继续，R 重置）",
+            "Live charts · Paused (Space resume, R reset)",
+        )
+    } else {
+        ui::l(
+            "实时曲线 · 500 ms 采样（空格暂停，R 重置）",
+            "Live charts · 500 ms samples (Space pause, R reset)",
+        )
     };
-    win.text(LIST_X, 96, ui::dim(), label);
-    win.text(LIST_X + 140, 96, ui::text(), ts);
+    ui::page(
+        win,
+        ui::cw(),
+        ui::ch(),
+        ui::l("资源监视器", "Resource Monitor"),
+        subtitle,
+    );
 
-    /* 表头。 */
-    win.text(LIST_X + 8, LIST_Y - 18, ui::dim(), ui::l("进程", "Process"));
-    win.text(LIST_X + 130, LIST_Y - 18, ui::dim(), "PID");
-    let unit = match st.tab {
-        TAB_CPU => "tick",
-        TAB_MEM => ui::l("页", "pages"),
-        TAB_DISK => "KiB",
-        _ => "KiB",
-    };
-    win.text(LIST_X + 190, LIST_Y - 18, ui::dim(), unit);
+    let (ordered, n) = st.hist.ordered();
+    let mut cpu_v = [0u32; HISTORY];
+    let mut mem_v = [0u32; HISTORY];
+    let mut disk_r = [0u32; HISTORY];
+    let mut disk_w = [0u32; HISTORY];
+    let mut net_rx = [0u32; HISTORY];
+    let mut net_tx = [0u32; HISTORY];
+    for i in 0..n {
+        let s = ordered[i];
+        cpu_v[i] = s.cpu_pct as u32;
+        mem_v[i] = s.mem_pct as u32;
+        disk_r[i] = s.disk_r_kib;
+        disk_w[i] = s.disk_w_kib;
+        net_rx[i] = s.net_rx_kib;
+        net_tx[i] = s.net_tx_kib;
+    }
 
-    let mut top = [0usize; TOP_N];
-    let got = st.top(&mut top);
-    let max_v = if got > 0 { st.metric(&st.rows[top[0]]) } else { 0 }.max(1);
-    let mut y = LIST_Y;
-    for k in 0..got {
-        let r = &st.rows[top[k]];
-        let v = st.metric(r);
-        let sel = st.sel == top[k];
-        if sel {
-            win.fill(LIST_X + 2, y - 2, LIST_W - 4, ROW_H - 2, ui::row_sel());
-        }
-        let nm = ui::fit(r.name(), 110);
-        win.text(LIST_X + 8, y + 4, if sel { ui::text() } else { ui::text() }, nm);
-        let mut pb = [0u8; 12];
-        let ps = ui::fmt_u32(r.pid, &mut pb);
-        win.text(LIST_X + 130, y + 4, ui::dim(), ps);
-        let mut vb = [0u8; 12];
-        let vs = ui::fmt_u32(v, &mut vb);
-        win.text(LIST_X + 190, y + 4, ui::dim(), vs);
-        /* 占比条。 */
-        let bw = ((v as i64 * 200) / (max_v as i64)) as i16;
-        win.fill(LIST_X + 250, y + 6, bw.max(1), ROW_H - 10,
-                 if sel { accent } else { ui::subtle() });
-        y += ROW_H;
+    let cur = st.reading.sample;
+    let peak_cpu = st.hist.peak_cpu();
+    let peak_mem = st.hist.peak_mem();
+    let peak_dr = st.hist.peak_disk_r();
+    let peak_dw = st.hist.peak_disk_w();
+    let peak_rx = st.hist.peak_net_rx();
+    let disk_max = resmon_core::axis_scale(peak_dr.max(peak_dw));
+    let net_max = resmon_core::axis_scale(peak_rx.max(st.hist.peak_net_tx()));
+
+    /* ---- CPU ------------------------------------------------------------ */
+    let x = CARD_X[0];
+    let y = CARD_Y[0];
+    ui::card(win, x, y, CARD_W, CARD_H);
+    draw_title(win, x, y, "CPU");
+    let mut b1 = [0u8; 12];
+    let mut b2 = [0u8; 12];
+    let cur_cpu = ui::fmt_u32(cur.cpu_pct as u32, &mut b1);
+    win.text_big(x + 12, y + 27, ui::text(), cur_cpu);
+    win.text_big(x + 12 + ui::width_big(cur_cpu) + 3, y + 27, ui::dim(), "%");
+    let pc = ui::fmt_u32(peak_cpu, &mut b2);
+    win.text(x + 12, y + 48, ui::dim(), ui::l("峰值", "Peak"));
+    win.text(x + 58, y + 48, ui::text(), pc);
+    win.text(x + 58 + ui::width(pc) + 2, y + 48, ui::dim(), "%");
+    let cc = ui::fmt_u32(st.reading.cpu_count, &mut b1);
+    win.text(x + 160, y + 48, ui::dim(), ui::l("核心", "Cores"));
+    win.text(x + 236, y + 48, ui::text(), cc);
+    draw_graph_frame(win, x, y);
+    draw_series(
+        win,
+        &cpu_v,
+        n,
+        x + PLOT_DX,
+        y + PLOT_DY,
+        PLOT_W,
+        PLOT_H,
+        100,
+        accent,
+    );
+
+    /* ---- 内存 ----------------------------------------------------------- */
+    let x = CARD_X[1];
+    let y = CARD_Y[0];
+    ui::card(win, x, y, CARD_W, CARD_H);
+    draw_title(win, x, y, ui::l("内存", "Memory"));
+    let cur_mem = ui::fmt_u32(cur.mem_pct as u32, &mut b1);
+    win.text_big(x + 12, y + 27, ui::text(), cur_mem);
+    win.text_big(x + 12 + ui::width_big(cur_mem) + 3, y + 27, ui::dim(), "%");
+    let pm = ui::fmt_u32(peak_mem, &mut b2);
+    win.text(x + 12, y + 48, ui::dim(), ui::l("峰值", "Peak"));
+    win.text(x + 58, y + 48, ui::text(), pm);
+    win.text(x + 58 + ui::width(pm) + 2, y + 48, ui::dim(), "%");
+    let used_mb = (st.reading.mem_used_kb / 1024).min(u32::MAX as u64) as u32;
+    let total_mb = (st.reading.mem_total_kb / 1024).min(u32::MAX as u64) as u32;
+    let us = ui::fmt_u32(used_mb, &mut b1);
+    win.text(x + 160, y + 48, ui::text(), us);
+    let ux = x + 160 + ui::width(us) + 3;
+    win.text(ux, y + 48, ui::dim(), "/");
+    let ts = ui::fmt_u32(total_mb, &mut b2);
+    win.text(ux + 8, y + 48, ui::text(), ts);
+    win.text(ux + 8 + ui::width(ts) + 3, y + 48, ui::dim(), "MiB");
+    draw_graph_frame(win, x, y);
+    draw_series(
+        win,
+        &mem_v,
+        n,
+        x + PLOT_DX,
+        y + PLOT_DY,
+        PLOT_W,
+        PLOT_H,
+        100,
+        ui::good(),
+    );
+
+    /* ---- 磁盘 ----------------------------------------------------------- */
+    let x = CARD_X[0];
+    let y = CARD_Y[1];
+    ui::card(win, x, y, CARD_W, CARD_H);
+    draw_title(win, x, y, ui::l("磁盘", "Disk"));
+    let rd = ui::fmt_u32(cur.disk_r_kib, &mut b1);
+    win.text_big(x + 12, y + 27, ui::text(), rd);
+    win.text_big(
+        x + 12 + ui::width_big(rd) + 4,
+        y + 27,
+        ui::dim(),
+        ui::l("KiB/s 读", "KiB/s read"),
+    );
+    win.text(x + 12, y + 48, ui::dim(), ui::l("写", "Write"));
+    let wr = ui::fmt_u32(cur.disk_w_kib, &mut b2);
+    win.text(x + 52, y + 48, ui::text(), wr);
+    win.text(x + 52 + ui::width(wr) + 3, y + 48, ui::dim(), "KiB/s");
+    let pdr = ui::fmt_u32(peak_dr, &mut b1);
+    win.text(x + 168, y + 48, ui::dim(), ui::l("峰值", "Peak"));
+    win.text(x + 212, y + 48, ui::text(), pdr);
+    win.text(x + 212 + ui::width(pdr) + 3, y + 48, ui::dim(), "KiB/s");
+    draw_graph_frame(win, x, y);
+    draw_series(
+        win,
+        &disk_r,
+        n,
+        x + PLOT_DX,
+        y + PLOT_DY,
+        PLOT_W,
+        PLOT_H,
+        disk_max,
+        accent,
+    );
+    draw_series(
+        win,
+        &disk_w,
+        n,
+        x + PLOT_DX,
+        y + PLOT_DY,
+        PLOT_W,
+        PLOT_H,
+        disk_max,
+        ui::warn(),
+    );
+
+    /* ---- 网络 ----------------------------------------------------------- */
+    let x = CARD_X[1];
+    let y = CARD_Y[1];
+    ui::card(win, x, y, CARD_W, CARD_H);
+    draw_title(win, x, y, ui::l("网络", "Network"));
+    if st.reading.net_speed_mbps != 0 {
+        let sp = ui::fmt_u32(st.reading.net_speed_mbps, &mut b1);
+        let sx = x + CARD_W - 12 - ui::width(sp) - 28;
+        win.text(sx, y + 10, ui::dim(), sp);
+        win.text(sx + ui::width(sp) + 3, y + 10, ui::dim(), "Mbps");
     }
-    if got == 0 {
-        win.text(LIST_X + 8, y + 4, ui::dim(), ui::l("没有进程", "No processes"));
-    }
+    let rx = ui::fmt_u32(cur.net_rx_kib, &mut b1);
+    win.text_big(x + 12, y + 27, ui::text(), rx);
+    win.text_big(
+        x + 12 + ui::width_big(rx) + 4,
+        y + 27,
+        ui::dim(),
+        ui::l("KiB/s 收", "KiB/s down"),
+    );
+    win.text(x + 12, y + 48, ui::dim(), ui::l("发", "Up"));
+    let tx = ui::fmt_u32(cur.net_tx_kib, &mut b2);
+    win.text(x + 52, y + 48, ui::text(), tx);
+    win.text(x + 52 + ui::width(tx) + 3, y + 48, ui::dim(), "KiB/s");
+    let prx = ui::fmt_u32(peak_rx, &mut b1);
+    win.text(x + 168, y + 48, ui::dim(), ui::l("峰值", "Peak"));
+    win.text(x + 212, y + 48, ui::text(), prx);
+    win.text(x + 212 + ui::width(prx) + 3, y + 48, ui::dim(), "KiB/s");
+    draw_graph_frame(win, x, y);
+    draw_series(
+        win,
+        &net_rx,
+        n,
+        x + PLOT_DX,
+        y + PLOT_DY,
+        PLOT_W,
+        PLOT_H,
+        net_max,
+        ui::good(),
+    );
+    draw_series(
+        win,
+        &net_tx,
+        n,
+        x + PLOT_DX,
+        y + PLOT_DY,
+        PLOT_W,
+        PLOT_H,
+        net_max,
+        ui::warn(),
+    );
+
     win.invalidate();
 }
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     sys::write(b"[APP] resmon up\n");
-    let Some(wm_port) = ipc::lookup(wm::PORT_NAME) else { sys::exit(1) };
-    let Some(sys_port) = ipc::lookup(sinfo::PORT_NAME) else { sys::exit(2) };
+    let Some(wm_port) = ipc::lookup(wm::PORT_NAME) else {
+        sys::exit(1)
+    };
+    let Some(sys_port) = ipc::lookup(sinfo::PORT_NAME) else {
+        sys::exit(2)
+    };
 
     let (wx, wy, cw, ch) = ui::window_size(sys_port, CW, CH);
     let Some(mut win) = wm::Win::create(
-        wm_port, wx as i32, wy as i32, cw as i32 + 2, ch as i32 + wm::FRAME_H,
+        wm_port,
+        wx as i32,
+        wy as i32,
+        cw as i32 + 2,
+        ch as i32 + wm::FRAME_H,
         ui::l("资源监视器", "Resource Monitor"),
     ) else {
         sys::exit(3)
@@ -236,8 +364,8 @@ pub extern "C" fn _start() -> ! {
     ui::init(sys_port);
     let mut accent = ui::accent();
 
-    let mut st = State { rows: [Row { pid: 0, ticks: 0, pages: 0, disk_kb: 0, net_kb: 0, name: [0; NAME_MAX] }; MAX_ROWS], n: 0, tab: TAB_CPU, sel: usize::MAX };
-    load_rows(sys_port, &mut st);
+    let mut st = State::new();
+    st.read_sample(sys_port);
     draw(&mut win, &st, accent);
 
     let mut idle = 0u32;
@@ -250,28 +378,21 @@ pub extern "C" fn _start() -> ! {
                     win.destroy();
                     sys::exit(0);
                 }
-                wm::Ev::Mouse(m)
-                    if m.kind == wm::MOUSE_DOWN && m.button == wm::BUTTON_LEFT =>
-                {
-                    let (mx, my) = (m.x, m.y);
-                    for (i, (_, kind)) in TABS.iter().enumerate() {
-                        if ui::inside(tab_rect(i), mx, my) {
-                            st.tab = *kind;
-                            st.sel = usize::MAX;
-                            redraw = true;
-                        }
-                    }
-                    if ui::inside((LIST_X, LIST_Y, LIST_W, ROW_H * TOP_N as i16), mx, my) {
-                        let row = (((my as i16 - LIST_Y) / ROW_H).max(0)) as usize;
-                        let mut top = [0usize; TOP_N];
-                        let got = st.top(&mut top);
-                        if row < got {
-                            st.sel = top[row];
-                            redraw = true;
-                        }
-                    }
-                }
                 wm::Ev::Key(k, _) if k == wm::KEY_ESC => quit = true,
+                wm::Ev::Key(k, _) if k == b' ' as u32 || k == b'p' as u32 || k == b'P' as u32 => {
+                    st.paused = !st.paused;
+                    if !st.paused {
+                        st.tracker.reset();
+                        if let Some(c) = read_counters(sys_port) {
+                            st.reading = st.tracker.observe(c);
+                        }
+                    }
+                    redraw = true;
+                }
+                wm::Ev::Key(k, _) if k == b'r' as u32 || k == b'R' as u32 => {
+                    st.restart(sys_port);
+                    redraw = true;
+                }
                 _ => {}
             }
         }
@@ -280,9 +401,11 @@ pub extern "C" fn _start() -> ! {
             sys::exit(0);
         }
         idle += 1;
-        if idle >= 40 {
+        if idle >= SAMPLE_LOOPS {
             idle = 0;
-            load_rows(sys_port, &mut st);
+            if !st.paused {
+                st.read_sample(sys_port);
+            }
             redraw = true;
         }
         if ui::poll(sys_port) {

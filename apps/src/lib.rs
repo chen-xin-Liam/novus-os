@@ -42,6 +42,7 @@ pub mod tzfmt;
 pub mod svc;
 pub mod fs;
 pub mod sinfo;
+pub mod resmon_core;
 pub mod sys;
 pub mod theme;
 pub mod lang;
