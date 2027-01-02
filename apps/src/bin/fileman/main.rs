@@ -626,6 +626,26 @@ impl State {
         }
     }
 
+    /// Hand the current disk folder to the built-in batch-rename tool. The
+    /// target app drains `/temp/launch/renamer` on startup or its next idle
+    /// poll, so choosing the menu item again switches an open window.
+    fn batch_rename_here(&mut self, port: u64) {
+        if !self.disk || self.path_len == 0 {
+            self.status = "仅磁盘目录支持批量重命名";
+            return;
+        }
+        let dir = core::str::from_utf8(&self.path[..self.path_len]).unwrap_or("/");
+        if !launch::put("renamer", dir.as_bytes()) {
+            self.status = "无法把目录交给批量重命名";
+            return;
+        }
+        self.status = match sinfo::spawn_name(port, "renamer") {
+            Some(0) => "已打开批量重命名",
+            Some(-100) => "批量重命名已在运行，正在切换目录",
+            _ => "无法启动批量重命名",
+        };
+    }
+
     fn item_path(&self, pos: usize, out: &mut [u8; PATH_CAP]) -> Option<usize> {
         let row = self.row_at(pos)?;
         if !self.disk {
@@ -1160,6 +1180,7 @@ impl State {
                 self.status = sort_status(self.sort, self.sort_asc);
             }
             15 => self.toggle_view(),
+            16 => self.batch_rename_here(port),
             _ => {}
         }
     }
@@ -2358,6 +2379,7 @@ fn fileman_menu(st: &mut State, x: i32, y: i32) {
                     ui::MenuItem::new(ui::l("删除", "Delete"), 6, ui::MENU_DANGER),
                     ui::MenuItem::new(ui::l("新建文件夹", "New folder"), 7, 0),
                     ui::MenuItem::new(ui::l("属性", "Properties"), 8, 0),
+                    ui::MenuItem::new(ui::l("批量重命名…", "Batch rename…"), 16, 0),
                 ]);
             } else {
                 let Some(row) = st.row_at(i) else { return };
@@ -2375,16 +2397,30 @@ fn fileman_menu(st: &mut State, x: i32, y: i32) {
             }
         }
         _ => {
-            st.menu.set(&[
-                ui::MenuItem::new(ui::l("新建文件夹", "New folder"), 7, 0),
-                ui::MenuItem::new(ui::l("新建文件", "New file"), 9, 0),
-                ui::MenuItem::new(ui::l("粘贴", "Paste"), 4, 0),
-                ui::MenuItem::new(ui::l("刷新", "Refresh"), 10, 0),
-                ui::MenuItem::new(ui::l("按名称排序", "Sort by name"), 11, 0),
-                ui::MenuItem::new(ui::l("按大小排序", "Sort by size"), 12, 0),
-                ui::MenuItem::new(ui::l("切换视图", "Switch view"), 15, 0),
-                ui::MenuItem::new(ui::l("属性", "Properties"), 8, 0),
-            ]);
+            if st.disk {
+                st.menu.set(&[
+                    ui::MenuItem::new(ui::l("新建文件夹", "New folder"), 7, 0),
+                    ui::MenuItem::new(ui::l("新建文件", "New file"), 9, 0),
+                    ui::MenuItem::new(ui::l("粘贴", "Paste"), 4, 0),
+                    ui::MenuItem::new(ui::l("刷新", "Refresh"), 10, 0),
+                    ui::MenuItem::new(ui::l("按名称排序", "Sort by name"), 11, 0),
+                    ui::MenuItem::new(ui::l("按大小排序", "Sort by size"), 12, 0),
+                    ui::MenuItem::new(ui::l("切换视图", "Switch view"), 15, 0),
+                    ui::MenuItem::new(ui::l("属性", "Properties"), 8, 0),
+                    ui::MenuItem::new(ui::l("批量重命名…", "Batch rename…"), 16, 0),
+                ]);
+            } else {
+                st.menu.set(&[
+                    ui::MenuItem::new(ui::l("新建文件夹", "New folder"), 7, 0),
+                    ui::MenuItem::new(ui::l("新建文件", "New file"), 9, 0),
+                    ui::MenuItem::new(ui::l("粘贴", "Paste"), 4, 0),
+                    ui::MenuItem::new(ui::l("刷新", "Refresh"), 10, 0),
+                    ui::MenuItem::new(ui::l("按名称排序", "Sort by name"), 11, 0),
+                    ui::MenuItem::new(ui::l("按大小排序", "Sort by size"), 12, 0),
+                    ui::MenuItem::new(ui::l("切换视图", "Switch view"), 15, 0),
+                    ui::MenuItem::new(ui::l("属性", "Properties"), 8, 0),
+                ]);
+            }
         }
     }
     st.menu.open(x, y, ui::cw(), ui::ch());
