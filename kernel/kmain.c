@@ -63,6 +63,7 @@
 #include "power.h"
 #include "session.h"
 #include "boot_menu.h"
+#include "boot_cfg.h"
 #include "nksym.h"
 #include "nkm.h"
 #include "novu_verify.h"
@@ -1621,6 +1622,11 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
    * survive the reboot that follows it: the taskbar clock, the calendar, the
    * browser date stamps and the automatic light/dark switch all read it. */
   rtc_tz_init();
+  /* Load the boot menu preferences (timeout/default item) and detect whether
+   * the previous boot reached a usable session. A panic, hang or power cut
+   * leaves the attempt marker set, so the next boot can show a one-line
+   * diagnostic instead of guessing. */
+  boot_cfg_init();
 
   /* M10: adopt the installer payloads staged by the boot stage before the
    * shell asks whether an install is possible. */
@@ -1783,8 +1789,10 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
 
 
         if (install_mode) {
+          boot_cfg_set_stage(BOOT_STAGE_INSTALL);
           nd_boot_stage(99, "绘制桌面");
           nd_demo_init();
+          boot_cfg_mark_ok(BOOT_STAGE_INSTALL);
           novus_timeline("first frame");
           boot_deferred();
           klog_emit(KLOG_INFO, "[BOOT] install mode: starting the graphical installer");
@@ -1813,20 +1821,25 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
             boot_menu_select();
           }
           if (no_desktop || g_boot_no_desktop) {
+            boot_cfg_set_stage(BOOT_STAGE_SHELL);
             if (g_console_session) {
               /* The shell build already handed the screen to the framebuffer
                * console above; clearing it here would black it out again. */
               klog_emit(KLOG_INFO, "[BOOT] shell build: text console already up");
+              boot_cfg_mark_ok(BOOT_STAGE_SHELL);
             } else {
               /* No desktop: end the splash, clear the screen and launch the
                * shell directly. The window manager stays up to host it. */
               boot_menu_finish();
               klog_emit(KLOG_INFO, "[BOOT] no-desktop mode: launching the shell");
               (void)apps_launch_name("nsh");
+              boot_cfg_mark_ok(BOOT_STAGE_SHELL);
             }
           } else {
+            boot_cfg_set_stage(BOOT_STAGE_DISPLAY);
             nd_boot_stage(99, "绘制桌面");
             nd_demo_init();
+            boot_cfg_mark_ok(BOOT_STAGE_FIRST_FRAME);
             /* First frame is on the glass: the whole deferred phase (checks
              * that cannot change the outcome) runs from here, so the boot
              * time a person perceives stops being the sum of every test. */
