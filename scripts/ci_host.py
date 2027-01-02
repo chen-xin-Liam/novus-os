@@ -456,6 +456,7 @@ OPTIONAL_SHELL = (
     "openwith-selftest.sh",
     "pathbar-selftest.sh",
     "listview-selftest.sh",
+    "explorer-selftest.sh",
     "browser-input-fuzz.sh",
     "clip-selftest.sh",
     "fsmsg-selftest.sh",
