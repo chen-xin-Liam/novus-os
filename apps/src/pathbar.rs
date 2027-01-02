@@ -316,6 +316,53 @@ pub fn numbered(name: &str, n: u32, out: &mut [u8]) -> Option<usize> {
     Some(cut + sn + keep_ext)
 }
 
+/// Breadcrumb prefix lengths for an absolute path. The first entry is the
+/// root (`1`, i.e. `/`), followed by the end offset of every path segment.
+/// Example: `/Users/alice/Docs` -> `[1, 6, 12, 17]`. Returns the entry count.
+pub const MAX_CRUMBS: usize = 16;
+
+pub fn crumbs(path: &str, out: &mut [usize; MAX_CRUMBS]) -> usize {
+    let b = path.as_bytes();
+    if b.is_empty() || b[0] != b'/' {
+        return 0;
+    }
+    let mut n = 0usize;
+    out[n] = 1;
+    n += 1;
+    let mut i = 1usize;
+    while i < b.len() && n < MAX_CRUMBS {
+        while i < b.len() && b[i] == b'/' {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let start = i;
+        while i < b.len() && b[i] != b'/' {
+            i += 1;
+        }
+        if i > start {
+            out[n] = i;
+            n += 1;
+        }
+    }
+    n
+}
+
+/// The visible label of a breadcrumb ending at `prefix_len`.
+pub fn crumb_label(path: &str, prefix_len: usize) -> &str {
+    let mut end = prefix_len.min(path.len());
+    while end > 1 && !path.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end <= 1 {
+        return "/";
+    }
+    let head = &path[..end];
+    let start = head.rfind('/').map(|i| i + 1).unwrap_or(0);
+    &path[start..end]
+}
+
 /// `child` 是否落在 `parent` 目录的里面（严格包含，不含它自己）。
 ///
 /// 复制/移动文件夹到它自己的子孙路径时，目标路径就长这样。以前没有这道

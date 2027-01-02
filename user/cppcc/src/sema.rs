@@ -134,6 +134,18 @@ impl Analyzer {
                 Type::new(BaseType::Long),
             ],
         ));
+        // NVGPU (RTX 5070 compatibility runtime) call gateway: op, a, b, c, d -> long.
+        let _ = symbols.define(builtin_function(
+            "nvgpu_call",
+            Type::new(BaseType::Long),
+            vec![
+                Type::int(),
+                Type::new(BaseType::Long),
+                Type::new(BaseType::Long),
+                Type::new(BaseType::Long),
+                Type::new(BaseType::Long),
+            ],
+        ));
         Self {
             symbols,
             structs: HashMap::new(),
