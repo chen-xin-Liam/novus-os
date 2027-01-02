@@ -59,6 +59,7 @@ pub mod novusd_proto;
 pub mod dwm;
 pub mod py;
 pub mod openwith;
+pub mod player;
 pub mod launch;
 pub mod pathbar;
 pub mod listview;

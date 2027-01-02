@@ -15,6 +15,8 @@
 
 /// The image viewer (apps/src/bin/imgview.rs).
 pub const VIEWER: &str = "imgview";
+/// The native media player (apps/src/bin/player.rs).
+pub const PLAYER: &str = "player";
 /// The native PDF viewer (apps/src/bin/pdfview.rs).
 pub const PDFVIEWER: &str = "pdfview";
 /// Slots live here; the directory is created on first use.
@@ -45,13 +47,22 @@ pub fn app_for(name: &str) -> Option<&'static str> {
     if ext_is(name, "pdf") {
         return Some(PDFVIEWER);
     }
-    const MEDIA_EXTS: [&str; 16] = [
+    const MEDIA_EXTS: [&str; 13] = [
         "jpg", "jpeg", "gif", "png", "bmp", "ppm", "pgm", "pbm", "pnm",
-        "tga", "qoi", "ico", "avi", "mjpeg", "mjpg", "jpe",
+        "tga", "qoi", "ico", "jpe",
     ];
     for ext in MEDIA_EXTS {
         if ext_is(name, ext) {
             return Some(VIEWER);
+        }
+    }
+    const PLAYER_EXTS: [&str; 9] = [
+        "avi", "mjpeg", "mjpg",
+        "wav", "mp3", "flac", "aiff", "aif", "au",
+    ];
+    for ext in PLAYER_EXTS {
+        if ext_is(name, ext) {
+            return Some(PLAYER);
         }
     }
     None

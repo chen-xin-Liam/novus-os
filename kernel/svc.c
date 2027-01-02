@@ -142,6 +142,7 @@ const svc_op_desc_t g_svc_ops[SVC_OP_MAX + 1u] = {
     [SYS_FTPD] = {SYS_FTPD, "ftpd", UID_CAP_NET, 1u, SVC_A_OPAQUE, 0u},
     [SYS_SMBD] = {SYS_SMBD, "smbd", UID_CAP_NET, 1u, SVC_A_OPAQUE, 0u},
     [SYS_SVCMGR] = {SYS_SVCMGR, "svcmgr", UID_CAP_DIAG, 1u, SVC_A_OPAQUE, 0u},
+    [SYS_AUDIO] = {SYS_AUDIO, "audio", 0u, 0u, SVC_A_OPAQUE, 0u},
 };
 
 UINT32 svc_call_count(void) { return g_svc_calls; }

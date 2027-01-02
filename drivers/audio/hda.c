@@ -571,3 +571,191 @@ int hda_selftest(void) {
   return 0;
 }
 
+/* ---- application playback ring (SYS_AUDIO) ---- */
+/* 8 pages of 4 KiB = 32 KiB cyclic BDL (about 170 ms of 48 kHz stereo
+ * 16-bit PCM). One page is kept as a safety margin behind the writer so a
+ * write never lands on the page the controller is currently fetching. */
+#define HDA_STREAM_PAGES 8u
+#define HDA_STREAM_BYTES (HDA_STREAM_PAGES * HDA_ENTRY_MAX)
+#define HDA_STREAM_LEAD  HDA_ENTRY_MAX
+
+static void   *g_sp_bdl;
+static void   *g_sp_pages[HDA_STREAM_PAGES];
+static UINT32  g_sp_w;
+static UINT32  g_sp_bytes;
+static UINT32  g_sp_underruns;
+static UINT8   g_sp_open;
+static UINT8   g_sp_paused;
+
+static int hda_stream_alloc(void) {
+  UINT32 i;
+
+  if (g_sp_bdl == NULL) {
+    g_sp_bdl = pmm_alloc_page();
+    if (g_sp_bdl == NULL) {
+      return -1;
+    }
+  }
+  for (i = 0; i < HDA_STREAM_PAGES; i++) {
+    if (g_sp_pages[i] == NULL) {
+      g_sp_pages[i] = pmm_alloc_page();
+      if (g_sp_pages[i] == NULL) {
+        return -1;
+      }
+    }
+  }
+  return 0;
+}
+
+int hda_stream_open(void) {
+  UINT32 ctl = HDA_SD_BASE;
+  UINT64 bdl_phys;
+  UINT32 i;
+
+  if (g_mmio == NULL || g_ready == 0u) {
+    return -1;
+  }
+  if (g_sp_open) {
+    hda_stream_close();
+  }
+  if (hda_stream_alloc() != 0) {
+    return -1;
+  }
+  bdl_phys = (UINT64)(UINTN)g_sp_bdl;
+  memset(g_sp_bdl, 0, MM_PAGE_SIZE);
+  for (i = 0; i < HDA_STREAM_PAGES; i++) {
+    UINT8 *e = (UINT8 *)g_sp_bdl + i * 16u;
+    UINT64 a;
+
+    memset(g_sp_pages[i], 0, MM_PAGE_SIZE);
+    a = (UINT64)(UINTN)g_sp_pages[i];
+    *(UINT64 *)(e) = a;
+    *(UINT32 *)(e + 8u) = HDA_ENTRY_MAX;
+    *(UINT32 *)(e + 12u) = 0u;
+  }
+  /* Stream reset resets LPIB and clears stale status bits. */
+  hda_wr32(ctl + HDA_SD_CTL, 0x1u);
+  cpu_delay_us(10);
+  hda_wr32(ctl + HDA_SD_CTL, 0u);
+  hda_wr8(ctl + HDA_SD_STS, 0x1Cu);
+  hda_wr32(ctl + HDA_SD_CBL, HDA_STREAM_BYTES);
+  hda_wr16(ctl + HDA_SD_LVI, (UINT16)(HDA_STREAM_PAGES - 1u));
+  hda_wr16(ctl + HDA_SD_FMT, HDA_FMT_48K_16_2);
+  hda_wr32(ctl + HDA_SD_BDPL, (UINT32)(bdl_phys & 0xFFFFFFFFu));
+  hda_wr32(ctl + HDA_SD_BDPU, (UINT32)(bdl_phys >> 32));
+  g_sp_w = HDA_STREAM_LEAD;
+  g_sp_bytes = 0u;
+  g_sp_underruns = 0u;
+  g_sp_open = 1u;
+  g_sp_paused = 0u;
+  hda_wr32(ctl + HDA_SD_CTL, (HDA_STREAM_TAG << 20) | HDA_SD_CTL_RUN);
+  return 0;
+}
+
+void hda_stream_close(void) {
+  UINT32 ctl = HDA_SD_BASE;
+
+  if (g_mmio != NULL) {
+    hda_wr32(ctl + HDA_SD_CTL, 0u);
+    hda_wr8(ctl + HDA_SD_STS, 0x1Cu);
+  }
+  g_sp_open = 0u;
+  g_sp_paused = 0u;
+}
+
+unsigned int hda_stream_write(const void *buf, unsigned int bytes) {
+  const UINT8 *src = (const UINT8 *)buf;
+  UINT32 ctl = HDA_SD_BASE;
+  UINT32 pos;
+  UINT32 queued;
+  UINT32 limit;
+  UINT32 accepted = 0u;
+  UINT32 remaining;
+
+  if (!g_sp_open || g_sp_paused || g_mmio == NULL || buf == NULL || bytes == 0u) {
+    return 0u;
+  }
+  pos = hda_rd32(ctl + HDA_SD_LPIB);
+  if (pos >= HDA_STREAM_BYTES) {
+    pos %= HDA_STREAM_BYTES;
+  }
+  queued = (g_sp_w + HDA_STREAM_BYTES - pos) % HDA_STREAM_BYTES;
+  if (queued == 0u) {
+    g_sp_underruns++;
+  }
+  limit = HDA_STREAM_BYTES - HDA_ENTRY_MAX;
+  if (queued >= limit) {
+    return 0u;
+  }
+  remaining = bytes;
+  if (remaining > limit - queued) {
+    remaining = limit - queued;
+  }
+  while (remaining > 0u) {
+    UINT32 page_idx = g_sp_w / HDA_ENTRY_MAX;
+    UINT32 off = g_sp_w % HDA_ENTRY_MAX;
+    UINT32 chunk = HDA_ENTRY_MAX - off;
+
+    if (chunk > remaining) {
+      chunk = remaining;
+    }
+    memcpy((UINT8 *)g_sp_pages[page_idx] + off, src, chunk);
+    src += chunk;
+    remaining -= chunk;
+    accepted += chunk;
+    g_sp_w = (g_sp_w + chunk) % HDA_STREAM_BYTES;
+  }
+  g_sp_bytes += accepted;
+  return (unsigned int)accepted;
+}
+
+unsigned int hda_stream_buffered(void) {
+  UINT32 pos;
+  if (!g_sp_open || g_mmio == NULL) {
+    return 0u;
+  }
+  pos = hda_rd32(HDA_SD_BASE + HDA_SD_LPIB);
+  if (pos >= HDA_STREAM_BYTES) {
+    pos %= HDA_STREAM_BYTES;
+  }
+  return (unsigned int)((g_sp_w + HDA_STREAM_BYTES - pos) % HDA_STREAM_BYTES);
+}
+
+unsigned int hda_stream_capacity(void) {
+  return (unsigned int)(HDA_STREAM_BYTES - HDA_ENTRY_MAX);
+}
+
+unsigned int hda_stream_underruns(void) {
+  return (unsigned int)g_sp_underruns;
+}
+
+unsigned long long hda_stream_bytes(void) {
+  return (unsigned long long)g_sp_bytes;
+}
+
+int hda_stream_active(void) {
+  return g_sp_open ? 1 : 0;
+}
+
+int hda_stream_paused(void) {
+  return g_sp_paused ? 1 : 0;
+}
+
+void hda_stream_pause(int paused) {
+  UINT32 ctl = HDA_SD_BASE;
+  UINT32 v;
+
+  if (!g_sp_open || g_mmio == NULL) {
+    return;
+  }
+  v = hda_rd32(ctl + HDA_SD_CTL);
+  if (paused) {
+    v &= ~HDA_SD_CTL_RUN;
+    g_sp_paused = 1u;
+  } else {
+    v |= HDA_SD_CTL_RUN;
+    g_sp_paused = 0u;
+  }
+  hda_wr32(ctl + HDA_SD_CTL, v);
+}
+

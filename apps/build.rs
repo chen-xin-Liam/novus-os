@@ -58,6 +58,11 @@ fn main() {
         "imgview_qoi.c",
         "imgview_ico.c",
         "imgview_avi.c",
+        "player_codecs.c",
+        "third_party/minimp3.h",
+        "third_party/dr_flac.h",
+        "third_party/compat/stdlib.h",
+        "third_party/compat/string.h",
         "../graphics/nd_jpeg.c",
         "../graphics/nd_jpeg.h",
         "../graphics/nd.h",
@@ -111,6 +116,7 @@ fn main() {
     match clang_res {
         Ok(s) if s.success() => {
             println!("cargo:rustc-link-arg-bin=imgview={}", imgview_object.display());
+            println!("cargo:rustc-link-arg-bin=player={}", imgview_object.display());
         }
         // Failing here is the only honest answer: imgview.rs calls
         // imgview_decode() unconditionally, so skipping the object only moves
@@ -119,6 +125,23 @@ fn main() {
         other => fail(&format!(
             "imgview JPEG decoder did not compile: {:?} (clang = {}); \
              install clang and retry",
+            other, clang.to_string_lossy()
+        )),
+    }
+
+    // Native media player audio codecs: minimp3 (MP3) + dr_flac (FLAC).
+    let player_object = out_dir.join("player_codecs.o");
+    let player_res = Command::new(&clang)
+        .args(cc_flags)
+        .args(["-Ithird_party/compat", "-c", "player_codecs.c", "-o",
+               player_object.to_str().unwrap()])
+        .status();
+    match player_res {
+        Ok(s) if s.success() => {
+            println!("cargo:rustc-link-arg-bin=player={}", player_object.display());
+        }
+        other => fail(&format!(
+            "player audio decoders did not compile: {:?} (clang = {})",
             other, clang.to_string_lossy()
         )),
     }

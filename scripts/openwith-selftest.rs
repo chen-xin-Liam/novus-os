@@ -13,7 +13,7 @@
 #[path = "../apps/src/openwith.rs"]
 mod openwith;
 
-use openwith::{app_for, ext_is, is_exe, slot_path, APP_NAME_MAX, SLOT_DIR, SLOT_PATH_MAX, PDFVIEWER, VIEWER};
+use openwith::{app_for, ext_is, is_exe, slot_path, APP_NAME_MAX, PDFVIEWER, PLAYER, SLOT_DIR, SLOT_PATH_MAX, VIEWER};
 
 fn main() {
     let mut checks = 0u32;
@@ -48,18 +48,30 @@ fn main() {
         expect(&format!("app_for({})", name), app_for(name), want, &mut bad);
         checks += 1;
     }
-    /* The viewer grew PNG/BMP/PNM/TGA/QOI/ICO plus MJPEG/AVI playback;
-     * these extensions must route there in any case. */
-    const MEDIA: [&str; 21] = [
+    /* The viewer grew PNG/BMP/PNM/TGA/QOI/ICO; video and audio go to the
+     * native media player (AVI/MJPEG plus WAV/AIFF/AU/MP3/FLAC). */
+    const MEDIA: [&str; 18] = [
         "shot.png", "SHOT.PNG", "pic.bmp", "PIC.BMP", "scan.ppm", "scan.pgm",
         "scan.pbm", "scan.pnm", "icon.tga", "ICON.TGA", "tiny.qoi",
-        "favicon.ico", "FAVICON.ICO", "clip.avi", "CLIP.AVI", "cam.mjpeg",
-        "cam.mjpg", "cam.MJPG", "a.b.PnG", "x.jpg", "x.gif",
+        "favicon.ico", "FAVICON.ICO", "a.b.PnG", "x.jpg", "x.gif",
+        "clip.jpg", "clip.JPEG",
     ];
     for name in MEDIA {
         expect(&format!("app_for({})", name), app_for(name), Some(VIEWER), &mut bad);
         checks += 1;
     }
+    const PLAYER_FILES: [&str; 20] = [
+        "clip.avi", "CLIP.AVI", "cam.mjpeg", "cam.mjpg", "cam.MJPG",
+        "song.wav", "SONG.WAV", "track.mp3", "TRACK.MP3", "lossless.flac",
+        "LOSSLESS.FLAC", "aiff.aiff", "AIFF.AIFF", "aif.aif", "AIF.AIF",
+        "old.au", "OLD.AU", "a.b.AvI", "x.avi", "x.mp3",
+    ];
+    for name in PLAYER_FILES {
+        expect(&format!("app_for({})", name), app_for(name), Some(PLAYER), &mut bad);
+        checks += 1;
+    }
+    expect("app_for(x.tar.mp3.2024)", app_for("x.tar.mp3.2024"), None, &mut bad);
+    checks += 1;
     expect("app_for(x.tar.png.2024)", app_for("x.tar.png.2024"), None, &mut bad);
     checks += 1;
     const NOT_IMAGES: [&str; 9] = [
@@ -102,8 +114,8 @@ fn main() {
     /* A slot path name and an app name are not the same thing: the viewer is
      * the only app in the table, and its name is what a slot carries. */
     checks += 1;
-    if VIEWER != "imgview" {
-        println!("FAIL VIEWER = {:?}", VIEWER);
+    if VIEWER != "imgview" || PLAYER != "player" {
+        println!("FAIL VIEWER = {:?} PLAYER = {:?}", VIEWER, PLAYER);
         bad += 1;
     }
 
