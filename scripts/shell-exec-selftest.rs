@@ -16,6 +16,8 @@
 
 #![allow(static_mut_refs)]
 
+#[path = "../apps/src/archive.rs"]
+pub mod archive;
 #[path = "../apps/src/fs.rs"]
 pub mod fs;
 #[path = "../apps/src/ipc.rs"]
@@ -248,8 +250,14 @@ pub mod sys {
     pub fn fork() -> i64 {
         -1
     }
+    pub fn execve(_path: &str) -> i64 {
+        -1
+    }
     pub fn wait(_pid: u64) -> Result<i32, i64> {
         Err(-1)
+    }
+    pub fn execve(_path: &str) -> i64 {
+        -1
     }
     pub fn getpid() -> u64 {
         1
@@ -22828,14 +22836,14 @@ fn test_shell_posix_667_sha2sums_gnu_parity(h: &mut Harness) {
 fn test_shell_posix_668_help_man_sysident_gnu_parity(h: &mut Harness) {
     h.sh = Shell::new(0);
     h.expect("sysident668.help.noargs.head", "help | head -n 1", 0, "nsh built-ins:\n");
-    h.expect("sysident668.help.noargs.lines", "help | wc -l", 0, "4\n");
-    h.expect("sysident668.help.noargs.last", "help | tail -n 1", 0, "and $VAR expansion are supported. Run `help <name>` or `man <name>` for detailed usage.\n");
+    h.expect("sysident668.help.noargs.lines", "help | wc -l", 0, "6\n");
+    h.expect("sysident668.help.noargs.last", "help | tail -n 1", 0, "Search with 'help -k WORD'.\n");
     h.expect("sysident668.help.noargs.man_topic", "help man | head -n 1", 0, "Usage: man [OPTION]... TOPIC...\n");
     h.expect("sysident668.help.ls.head", "help ls | head -n 1", 0, "Usage: ls [OPTION]... [FILE]...\n");
     h.expect("sysident668.help.ls.md5", "help ls | md5sum", 0, "29b3084cc8bb4b2c14e4ab6b569d8a19  -\n");
     h.expect("sysident668.help.ls.byte_count", "help ls | wc -c", 0, "462\n");
     h.expect("sysident668.help.ls.option_line", "help ls | grep -c -- \"--recursive\"", 0, "1\n");
-    h.expect("sysident668.help.help.md5", "help --help | md5sum", 0, "5120d8bbaac28720f930737b3aeba06b  -\n");
+    h.expect("sysident668.help.help.md5", "help --help | md5sum", 0, "f4834342dd9e3143cb47f87343cb022a  -\n");
     h.expect("sysident668.help.man.md5", "help man | md5sum", 0, "2d5c3c1e48ef60e861f23839177c6ca3  -\n");
     h.expect("sysident668.help.grep.md5", "help grep | md5sum", 0, "9c421b0436461981c340305362c5b702  -\n");
     h.expect("sysident668.help.uname.md5", "help uname | md5sum", 0, "2a73a4312e244f4610091a08fb2dfe7e  -\n");
@@ -22850,7 +22858,7 @@ fn test_shell_posix_668_help_man_sysident_gnu_parity(h: &mut Harness) {
     h.expect("sysident668.help.unknown.mixed", "help ls nope | tail -n 2; echo rc=$?", 0, "help: no help topics match 'nope'\nTry 'help' to list built-in commands.\nrc=0\n");
     h.expect("sysident668.help.dashdash.topic", "help -- ls | head -n 1", 0, "Usage: ls [OPTION]... [FILE]...\n");
     h.expect("sysident668.help.dashdash.unknown", "help -- -x; echo rc=$?", 0, "help: no help topics match '-x'\nTry 'help' to list built-in commands.\nrc=1\n");
-    h.expect("sysident668.help.help", "help --help", 0, "Usage: help [TOPIC]...\nDisplay the list of nsh built-in commands, or detailed help for each TOPIC.\n\n  -h, --help     display this help and exit\n      --version  output version information and exit\n");
+    h.expect("sysident668.help.help", "help --help", 0, "Usage: help [TOPIC]...\n       help -k WORD\nSearch topic names, descriptions and built-in command names with -k.\nDisplay the list of nsh built-in commands, or detailed help for each TOPIC.\n\n  -h, --help     display this help and exit\n      --version  output version information and exit\n\nMultiple topics are printed in order, separated by a blank line.  Unknown topics\nreturn status 1.\n");
     h.expect("sysident668.help.short_help", "help -h | head -n 1", 0, "Usage: help [TOPIC]...\n");
     h.expect("sysident668.help.version", "help --version", 0, "help (Novus OS nsh) 1.0\n");
     h.expect("sysident668.help.short_version", "help -V", 0, "help (Novus OS nsh) 1.0\n");

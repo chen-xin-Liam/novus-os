@@ -194,10 +194,10 @@ pub extern "C" fn _start() -> ! {
                 }
                 wm::Ev::Mouse(m) if m.kind == wm::MOUSE_WHEEL => {
                     let max_scroll = view.n.saturating_sub(1);
-                    if m.wheel > 0 && scroll < max_scroll {
-                        scroll += 1;
-                    } else if m.wheel < 0 && scroll > 0 {
+                    if m.wheel > 0 && scroll > 0 {
                         scroll -= 1;
+                    } else if m.wheel < 0 && scroll < max_scroll {
+                        scroll += 1;
                     }
                     redraw = true;
                 }

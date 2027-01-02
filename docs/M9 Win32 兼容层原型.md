@@ -1075,3 +1075,88 @@ Windows 程序把自己的字符串、图标、对话框模板、菜单模板都
     内置 DLL 序号导入仍不支持。延迟导入对老式 VA 描述符假定高 32 位与首选基址
     低 32 位一致（常见链接器产物可用，大基址理论边界见源码注释）。
 
+## 25. 第二十五块：注册表 v2、Unicode 文件系统、同步/环境 API 与实机自测
+
+这一块继续补齐未修改 MinGW 程序启动和安装器常用的 Win32 API，把 API 面从
+300 扩到 **381**（`WIN32_API_COUNT 381u`，新增 81 个导出），并补上一份能在
+QEMU 桌面上直接运行的 GUI/控制台自测样例 `compatdemo.exe`。
+
+### 25.1 新增 API 面
+
+* **注册表 v2：** 新增 `RegOpenKeyExW`、`RegCreateKeyExA/W`、`RegQueryValueExW`、
+  `RegSetValueExW`、`RegDeleteKeyA/W`、`RegDeleteValueA/W`、`RegEnumKeyExA/W`、
+  `RegEnumValueA/W`、`RegQueryInfoKeyA/W`、`RegFlushKey`，支持键创建/打开、
+  值查询/设置/删除、子键与值枚举、键信息查询；空子键新建时写占位项
+  （type=0，len=0），`reg_is_placeholder()` 让值枚举和计数跳过占位项。
+* **Unicode 文件系统：** 新增 `FindNextFileW`、`FindFirstFileExA/W`、`DeleteFileW`、
+  `CreateDirectoryW`、`RemoveDirectoryW`、`MoveFileW`、`CopyFileW`、
+  `MoveFileExA/W`、`CopyFileExW`、`GetCurrentDirectoryW`、`SetCurrentDirectoryW`、
+  `GetFullPathNameW`、`GetFileAttributesExA/W`、`SetFileAttributesA/W`、
+  `GetTempFileNameA/W`、`GetDiskFreeSpaceExW` 等 W 入口；并升级已有
+  `FindFirstFileW` 真正填充 592 字节 `WIN32_FIND_DATAW`（含 8.3 别名、
+  时间、大小、属性），在目录遍历中返回中文文件名。`CopyFileW`/`MoveFileW`
+  逐块 4 KiB 复制，使用 `vfs_resolve_parent` 与大小写不敏感查找定位目录项。
+* **同步基元：** 新增 `CreateEventA/W`、`SetEvent`、`ResetEvent`、
+  `WaitForSingleObject`、`WaitForSingleObjectEx`、`CreateMutexA/W`、
+  `ReleaseMutex`、`CreateSemaphoreA/W`、`ReleaseSemaphore`、
+  `WaitForMultipleObjects`；修正 W/A 入口参数映射（`CreateEventW` 的
+  manual_reset/signaled 分别取 `rdx/r8`，`CreateMutexW` owner 取 `rdx==0`，
+  `CreateSemaphoreW` count/max 取 `rdx/r8`），支持自动/手动复位、互斥
+  持有与递归计数、信号量计数与超时等待。
+* **环境变量与系统/进程信息：** 新增 `GetEnvironmentStringsA/W`、
+  `FreeEnvironmentStringsA/W`、`ExpandEnvironmentStringsA/W`（修正为
+  `dst=rdx`、`cap=r8`）、`GetVersionExW`、`GetNativeSystemInfo`、
+  `IsProcessorFeaturePresent`、`GetSystemTimePreciseAsFileTime`、
+  `GetStartupInfoA/W`、`GetCPInfo`、`GetUserNameW`、`GetComputerNameW`、
+  `GetExitCodeProcess`，返回版本、CPU 架构/特性、启动信息、用户和机器名。
+* **路径 / Shell 字符串：** 新增 `CommandLineToArgvW`、`ShellExecuteW`、
+  `PathFileExistsW`、`PathIsDirectoryW`、`PathRemoveFileSpecW`、
+  `PathFindFileNameW`、`PathCombineW`、`PathStripPathW`、`PathAppendW`、
+  `PathAddExtensionW`、`lstrcmpW`、`lstrcmpiW`、`lstrcatW`、`lstrcpynA/W`。
+  `CommandLineToArgvW` 按 Windows 引号/反斜杠规则拆分命令行，并修复 arena
+  重复映射导致返回 NULL 的问题——加入 32 项 per-pid arena 高水位表
+  （`g_arena_pid/g_arena_hi`、`arena_note/arena_high/arena_forget`），
+  `arena_next` 从高水位起步，`win32_mem_owner_exit` 调用 `arena_forget`。
+* **错误映射与半成品清理：** `CopyFileW` 写入失败时把 NovusFS 的
+  `-8 (SVC_ENOSPC)` 映射为 Windows `ERROR_DISK_FULL (112)`、`-16`→`223`、
+  `-29`→`29`、其余→`5`；若目标文件是本次新建的，失败后用 `dfs->unlink`
+  清理半成品，避免在系统盘已满时留下 0 字节/截断文件。
+
+### 25.2 新样例 `compatdemo.exe` 与 FAT16 修复
+
+* `user/win32compat/samples/compatdemo.c`：注册到 `kernel/apps.c` 的 `g_win32`
+  应用表，经 Makefile 专属链接规则与 blob 嵌入构建为 `out/win32/compatdemo.exe`。
+  程序创建 680×500 Win32 窗口，在桌面逐项执行并显示八行 `[PASS]`/`[FAIL]`：
+  1. Registry v2 create / set / query W（`InstallDir` 为 `REG_EXPAND_SZ`，
+     `Version` 为 `REG_DWORD`）；
+  2. Registry v2 enum / info / delete；
+  3. Unicode 文件写入 + `FindFirstFileW` 找到 `中文测试.txt`；
+  4. Unicode copy / move / attrs / delete（复制为 `副本.txt`、移动为 `完成.txt`，
+     修改属性后删除清理）；
+  5. Path / full path / temp file W（组合出 `C:\Novus\demo.txt` 并创建临时文件）；
+  6. Events / mutex / semaphore / wait（信号、复位、owner、计数与超时）；
+  7. Environment / system info W（展开 `%SYSTEMROOT%`、环境块、版本、用户、CPU 架构）；
+  8. `CommandLineToArgvW` / `lstrcmpiW`（解析 `argv[0]=compatdemo.exe` 与大小写折叠比较）。
+* `tools/mkfat/mkfat.c`：修复 32 MiB FAT16 卷的 BPB 字段计算（保留上方
+  boot 模板后按实际容量重写几何），使 ESP 模板可以扩容到 64 MiB；该修复只在
+  构建更大验证盘时使用，未改动 `tools/tools.mk` 的默认 8 MiB / 32 MiB / 64 MiB 尺寸。
+
+### 25.3 实机 QEMU 验证与边界
+
+* 构建：Windows msys2 交叉工具链 `make all -j4` **exit 0**；`out/NOVUS.EFI`
+  生成成功（无新增编译 error；仅既有 warning 样式）。
+* 实机验证环境：云主机 QEMU q35 + OVMF + `usb-tablet`/`xhci`，用
+  `SYS_SIZE_MB=32 ESP_TPL_SIZE_MB=64 DISK_SIZE_MB=128` 临时生成 128 MiB 验证盘，
+  跑完 OOBE（账户 `smoke/passw0rd`）登录桌面，经任务管理器“运行新任务”启动
+  `compatdemo.exe`。**此前 8 MiB NVSFS 系统分区在首启安装系统应用后被完全写满
+  （free=0），导致 `CopyFileW` 新建目标文件时真实返回 `SVC_ENOSPC (-8)`；扩容到
+  32 MiB NVSFS 后同一二进制 8 项全部 PASS。** 这也验证了上面的 `ERROR_DISK_FULL`
+  映射与失败清理逻辑。
+* 真实 QEMU 截图为 `compat_gui.png`：标题“Novus Win32 兼容性验证面板”，八行全部
+  显示 `[PASS]`（包含 Unicode copy/move/attrs/delete 成功行）；窗口底部明确标注
+  “原生 Win32 自测程序（非微信 / QQ / 钉钉）；Electron / 多线程 / SEH / COM 尚待后续里程碑。”
+* **诚实边界：** 真实微信、QQ、钉钉安装包**未能**在当前环境中安装或运行，也没有
+  它们的运行截图；这些 Electron/Qt 大型程序仍依赖 WOW64、多线程/纤程、SEH、
+  COM/OLE、DllMain、TLS 回调、完整 CRT/Chromium GPU 与网络栈等后续里程碑。
+  本轮交付的是可复现的原生 Win32 API 自测程序与真实 QEMU 运行证据，不把
+  自测面板冒充为微信/QQ/钉钉。

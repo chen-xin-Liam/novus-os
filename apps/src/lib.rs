@@ -18,6 +18,7 @@
 #![no_std]
 
 pub mod ipc;
+pub mod archive;
 pub mod http_head;
 pub mod http_chunk;
 pub mod cookie;
@@ -61,6 +62,7 @@ pub mod openwith;
 pub mod launch;
 pub mod pathbar;
 pub mod listview;
+pub mod explorer;
 pub mod clip;
 pub mod fsmsg;
 

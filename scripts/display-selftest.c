@@ -904,6 +904,48 @@ static void check_state_animation(nd_surface_t *s) {
   ng_shutdown();
 }
 
+static void check_wheel_direction(nd_surface_t *s) {
+  static const char *items[10] = {"0", "1", "2", "3", "4",
+                                  "5", "6", "7", "8", "9"};
+  nd_event_t    ev;
+  ng_ctx_t     *ctx;
+  ng_widget_t  *list;
+
+  ctx = ng_init(s);
+  REQUIRE(ctx != NULL);
+  list = ng_list(ng_create(ctx->root, NG_LIST, 20, 20, 200, 110),
+                 items, 10u, 0);
+  ng_layout();
+  list->u.list.top = 5;
+
+  memset(&ev, 0, sizeof(ev));
+  ev.type = ND_EV_WHEEL;
+  ev.x    = list->abs.x + list->abs.w / 2;
+  ev.y    = list->abs.y + list->abs.h / 2;
+
+  /* Positive delta is away from the user (up): earlier rows, smaller top. */
+  ev.dy = 1;
+  ng_dispatch(&ev);
+  REQUIRE(list->u.list.top == 2);
+
+  /* Negative delta is towards the user (down): later rows, larger top. */
+  ev.dy = -1;
+  ng_dispatch(&ev);
+  REQUIRE(list->u.list.top == 5);
+
+  /* A zero delta must not move the list at all. */
+  ev.dy = 0;
+  ng_dispatch(&ev);
+  REQUIRE(list->u.list.top == 5);
+
+  /* Downward scrolling clamps at the last full page. */
+  list->u.list.top = 6;
+  ev.dy = -1;
+  ng_dispatch(&ev);
+  REQUIRE(list->u.list.top == 6);
+  ng_shutdown();
+}
+
 int main(int argc, char **argv) {
   nd_surface_t surface;
   nd_selftest();
@@ -922,6 +964,7 @@ int main(int argc, char **argv) {
   check_middle_button_inert(&surface);
   check_tile_disabled_ink(&surface);
   check_repaints(&surface);
+  check_wheel_direction(&surface);
   check_state_animation(&surface);
   check_wallpaper();
   nd_surface_destroy(&surface);

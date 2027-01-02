@@ -184,9 +184,10 @@ pub extern "C" fn _start() -> ! {
                 wm::Ev::Mouse(m) if m.kind == wm::MOUSE_WHEEL => {
                     let total = ring.count + 1;
                     if m.wheel > 0 {
+                        /* Positive is away from the user: scroll back. */
+                        scroll = scroll.saturating_sub(1);
+                    } else if m.wheel < 0 {
                         scroll = (scroll + 1).min(total.saturating_sub(VISIBLE));
-                    } else if scroll > 0 {
-                        scroll -= 1;
                     }
                     redraw = true;
                 }

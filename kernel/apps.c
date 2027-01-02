@@ -517,6 +517,13 @@ static const app_t g_win32[] = {
      * switched to Windows 7 and XP through the registry, both calls checked
      * against each other in every mode. */
     {"verdemo.exe", k_app_verdemo_exe, &k_app_verdemo_exe_len},
+    /* Win32 compatibility verification panel: registry v2 (wide keys/values,
+     * enumerate/delete/query info), Unicode file system (FindFirstFileW,
+     * Chinese filenames, copy/move/delete, attributes, temp file, full path),
+     * events/mutex/semaphore, wide environment/system calls, shlwapi/shell
+     * path helpers and CommandLineToArgvW. Prints PASS/FAIL to the console
+     * and draws the same rows in a window for the QEMU screenshot. */
+    {"compatdemo.exe", k_app_compatdemo_exe, &k_app_compatdemo_exe_len},
     /* Not runnable, and here to say so out loud: a real 32-bit PE image and a
      * 16-bit .COM. Opening either has to produce the loader's one honest
      * rejection line rather than a silent nothing. */
