@@ -58,6 +58,19 @@ pub(super) const TOPICS: &[(&str, &str)] = &[
     ("top", "Usage: top [-n 1..60]\nShow 3 task snapshots by default. CPU% needs two samples of the same PID.\n"),
     ("ifconfig", "Usage: ifconfig\nDisplay the active adapter, IPv4 settings and packet counters.\n"),
     ("ping", "Usage: ping gateway\nCheck the configured IPv4 gateway. Only an ICMP reply counts as success.\n"),
+    ("netspeed", "Usage: netspeed COMMAND [OPTIONS]\n\
+        Network speed test: public latency/packet loss and LAN bandwidth.\n\
+        netspeed ping [HOST] [--port P] [--count N] [--timeout MS] [--tcp]\n\
+          UDP DNS probe by default (223.5.5.5:53); --tcp sends HTTP HEAD.\n\
+        netspeed lan --host HOST [--port P] [--path PATH] [--seconds N]\n\
+                     [--timeout MS] [--upload]\n\
+          LAN/NAS HTTP throughput test (GET download; --upload POST blocks).\n\
+          Runs for --seconds (1-30, default 3) or 512 requests; reports payload\n\
+          bytes, KiB/s and Mbps from request/reply blocks.\n\
+        netspeed history [LIMIT]    show saved records, newest first (1-32)\n\
+        netspeed clear              remove saved records\n\
+        netspeed --help | --version\n\
+        History: /Novus/var/netspeed/history.tsv (latest 32 records kept).\n"),
     ("netreq", "Usage: netreq tcp|udp HOST PORT TEXT...\n       netreq http HOST PORT PATH\n       netreq whois DOMAIN\n       netreq ftp HOST USER PASS\n       netreq smtp HOST FROM TO SUBJECT BODY\n       netreq pop3 HOST USER PASS\n       netreq imap HOST USER PASS\n       netreq mqtt HOST TOPIC MESSAGE\n       netreq tftp HOST FILE\nGeneric TCP/UDP request tool with plaintext/binary protocol presets.\n"),
     ("ftpd", "Usage: ftpd [start [PORT]|stop|status]\nBuilt-in FTP server serving the kernel root filesystem in passive mode.\nAnonymous login (user anonymous or ftp, any password). Supports PWD, CWD/CDUP,\nLIST/NLST, RETR/STOR, DELE, MKD/RMD, RNFR/RNTO, SIZE, PASV/EPSV and QUIT.\nRuns in the background on port 21 by default; set another port with start PORT.\nActive mode (PORT/EPRT) and TLS (AUTH TLS) are not supported.\n"),
     ("smbd", "Usage: smbd [start [PORT]|stop|status]\nBuilt-in SMB2/SMB 2.1 file server on TCP port 445 (default) sharing the kernel root.\nNegotiates dialect 2.0.2 or 2.1; supports anonymous sessions and NTLMSSP guest\nchallenge/accept, tree connect, create/open, read/write, close, flush, query\ndirectory/info, echo, tree disconnect and logoff. Signing, encryption, SMB3,\nTLS and named pipes are not implemented; runs in the background.\n"),

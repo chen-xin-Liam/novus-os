@@ -84,6 +84,7 @@ use super::xargs::cmd_xargs;
 use super::archive_cli::{
     cmd_7z, cmd_extract, cmd_tar, cmd_un7z, cmd_unrar, cmd_untar, cmd_unzip,
 };
+use super::netspeed_cli::cmd_netspeed;
 use super::update::cmd_update;
 use super::wcwidth::width as wcwidth;
 use super::search::{cmd_find, cmd_grep};
@@ -9077,7 +9078,7 @@ pub fn help_list_builtins(out: &mut dyn Sink) {
         out,
         "Pipes (|), redirection (> >> < <<heredoc), command substitution $(...),\nand $VAR expansion are supported. Run `help <name>` or `man <name>` for detailed usage.\n",
     );
-    puts(out, "Topics: about licenses shortcuts software backup bsod feedback\n");
+    puts(out, "Topics: about licenses shortcuts software backup bsod feedback netspeed\n");
     puts(out, "Search with 'help -k WORD'.\n");
 }
 
@@ -18509,6 +18510,7 @@ const BUILTINS: &[(&str, Bfn)] = &[
     ("top", super::applets::cmd_top),
     ("ifconfig", super::applets::cmd_ifconfig),
     ("ping", super::applets::cmd_ping),
+    ("netspeed", cmd_netspeed),
     ("netreq", super::applets::cmd_netreq),
     ("ftpd", super::applets::cmd_ftpd),
     ("smbd", super::applets::cmd_smbd),

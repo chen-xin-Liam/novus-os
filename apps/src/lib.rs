@@ -41,6 +41,8 @@ pub mod url;
 pub mod tzfmt;
 pub mod svc;
 pub mod fs;
+pub mod netspeed;
+pub mod netspeed_fs;
 pub mod sinfo;
 pub mod sys;
 pub mod theme;
