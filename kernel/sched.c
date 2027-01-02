@@ -44,6 +44,7 @@
 /* Local test aid: the boot USB log (usblog.c). */
 #include "usblog.h"
 #include "mountcfg.h"
+#include "temp_clean.h"
 #include "novus/usb.h"
 #if CONFIG_NOVUS_DWM
 #include "vidmem.h"
@@ -1593,6 +1594,12 @@ static void work_tick(void *arg) {
 #endif
   apps_service_deferred();
   power_shutdown_tick();
+#ifndef NOVUS_HOSTED_BUILD
+  /* Temp/cache cleanup: one cheap due check per work-queue drain; the
+   * bounded scan runs in this task context only when the configured
+   * interval elapses. */
+  temp_clean_tick();
+#endif
   if (period_due(last, now, CLOCK_TICKS_PER_SEC)) {
     sched_log_checkpoint(0);
 #if CONFIG_NOVUS_KLOG_SELFTEST

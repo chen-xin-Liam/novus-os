@@ -518,6 +518,10 @@ OPTIONAL_SHELL = (
     # Multi-monitor topology state: mode lists, clone/extend canvas, relative
     # and free layout, overlap rejection, primary switching.
     "multimon-selftest.sh",
+    # Temp/cache cleanup policy engine: defaults, cleanup.cfg persistence,
+    # category protection, recursion/prune, max_files/max_bytes caps,
+    # read-only/failure handling and boot/periodic scheduling.
+    "temp-clean-selftest.sh",
 )
 REQUIRED_PYTHON = (
     "ci_smoke_test.py", "qemu_smoke_test.py", "novusimg_test.py",

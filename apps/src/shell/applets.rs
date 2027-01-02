@@ -2110,6 +2110,234 @@ pub fn cmd_svcmgr(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut d
     2
 }
 
+fn clean_print_cfg(out: &mut dyn Sink, r: &sinfo::CleanRsp) {
+    puts(out, "cleanup: auto=");
+    puts(out, if r.auto_enabled != 0 { "on" } else { "off" });
+    puts(out, " boot=");
+    puts(out, if r.run_on_boot != 0 { "on" } else { "off" });
+    puts(out, " interval=");
+    put_dec(out, r.interval_min as u64);
+    puts(out, " max-files=");
+    put_dec(out, r.max_files as u64);
+    puts(out, " max-bytes=");
+    put_dec(out, r.max_bytes as u64);
+    puts(out, "\ncleanup: tmp=");
+    puts(out, if r.clean_tmp != 0 { "on" } else { "off" });
+    puts(out, " temp=");
+    puts(out, if r.clean_temp != 0 { "on" } else { "off" });
+    puts(out, " cache=");
+    puts(out, if r.clean_cache != 0 { "on" } else { "off" });
+    puts(out, " recurse=");
+    puts(out, if r.recurse != 0 { "on" } else { "off" });
+    puts(out, " keep-slots=");
+    puts(out, if r.keep_slots != 0 { "on" } else { "off" });
+    puts(out, " empty-dirs=");
+    puts(out, if r.remove_empty_dirs != 0 { "on" } else { "off" });
+    puts(out, " version=");
+    put_dec(out, r.version as u64);
+    puts(out, "\n");
+}
+
+fn clean_print_run(out: &mut dyn Sink, r: &sinfo::CleanRsp) {
+    puts(out, "cleanup: last trigger=");
+    puts(out, match r.last_trigger {
+        1 => "boot",
+        2 => "periodic",
+        3 => "manual",
+        _ => "none",
+    });
+    puts(out, " scanned=");
+    put_dec(out, r.last_scanned as u64);
+    puts(out, " files=");
+    put_dec(out, r.last_deleted_files as u64);
+    puts(out, " dirs=");
+    put_dec(out, r.last_deleted_dirs as u64);
+    puts(out, " freed=");
+    put_dec(out, r.last_freed_bytes);
+    puts(out, " skipped=");
+    put_dec(out, r.last_skipped as u64);
+    puts(out, " errors=");
+    put_dec(out, r.last_errors as u64);
+    puts(out, " cap=");
+    puts(out, if r.last_limit_hit != 0 { "yes" } else { "no" });
+    puts(out, " duration=");
+    put_dec(out, r.last_duration_ms as u64);
+    puts(out, "ms runs=");
+    put_dec(out, r.runs as u64);
+    puts(out, " total-freed=");
+    put_dec(out, r.total_freed_bytes);
+    puts(out, " uptime=");
+    put_dec(out, r.last_run_uptime_sec as u64);
+    puts(out, "s\n");
+}
+
+fn clean_parse_u32(s: &[u8]) -> Option<u32> {
+    if s.is_empty() || s.len() > 10 {
+        return None;
+    }
+    let mut v: u64 = 0;
+    for &c in s {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + (c - b'0') as u64;
+        if v > u32::MAX as u64 {
+            return None;
+        }
+    }
+    Some(v as u32)
+}
+
+fn clean_parse_bool(s: &[u8]) -> Option<u32> {
+    if s == b"on" || s == b"1" || s == b"true" || s == b"yes" {
+        Some(1)
+    } else if s == b"off" || s == b"0" || s == b"false" || s == b"no" {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+pub fn cmd_cleanup(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
+    const USAGE: &str = "usage: cleanup [status|run|reset|auto|boot|tmp|temp|cache|recurse|keep-slots|empty-dirs on|off|interval MIN|max-files N|max-bytes BYTES]\n";
+
+    if cmd.argc == 2 && (cmd.argv[1] == b"--help" || cmd.argv[1] == b"-h") {
+        super::cmds::help_print_topic(b"cleanup", out);
+        return 0;
+    }
+    let port = sysinfo_port(shell);
+    let sub: &[u8] = if cmd.argc >= 2 { cmd.argv[1] } else { b"status" };
+
+    if sub == b"status" && cmd.argc <= 2 {
+        match sinfo::clean_query(port) {
+            Some(r) => {
+                clean_print_cfg(out, &r);
+                clean_print_run(out, &r);
+                0
+            }
+            None => {
+                puts(out, "cleanup: sysinfo unavailable\n");
+                1
+            }
+        }
+    } else if sub == b"run" && cmd.argc == 2 {
+        match sinfo::clean_run(port) {
+            Some(r) => {
+                clean_print_run(out, &r);
+                if r.status == sinfo::CLEAN_STATUS_OK {
+                    0
+                } else if r.status == sinfo::CLEAN_STATUS_BUSY {
+                    puts(out, "cleanup: another cleanup is running\n");
+                    1
+                } else {
+                    puts(out, "cleanup: run failed\n");
+                    1
+                }
+            }
+            None => {
+                puts(out, "cleanup: sysinfo unavailable\n");
+                1
+            }
+        }
+    } else if sub == b"reset" && cmd.argc == 2 {
+        match sinfo::clean_reset(port) {
+            Some(r) => {
+                puts(out, "cleanup: defaults restored\n");
+                clean_print_cfg(out, &r);
+                0
+            }
+            None => {
+                puts(out, "cleanup: sysinfo unavailable\n");
+                1
+            }
+        }
+    } else {
+        if cmd.argc != 3 {
+            puts(out, USAGE);
+            return 2;
+        }
+        let Some(r0) = sinfo::clean_query(port) else {
+            puts(out, "cleanup: sysinfo unavailable\n");
+            return 1;
+        };
+        let mut req = r0.policy();
+        let val = cmd.argv[2];
+        if sub == b"auto" || sub == b"boot" || sub == b"tmp" || sub == b"temp"
+            || sub == b"cache" || sub == b"recurse" || sub == b"keep-slots"
+            || sub == b"empty-dirs"
+        {
+            let Some(v) = clean_parse_bool(val) else {
+                puts(out, "cleanup: expected on or off\n");
+                return 2;
+            };
+            if sub == b"auto" {
+                req.auto_enabled = v;
+            } else if sub == b"boot" {
+                req.run_on_boot = v;
+            } else if sub == b"tmp" {
+                req.clean_tmp = v;
+            } else if sub == b"temp" {
+                req.clean_temp = v;
+            } else if sub == b"cache" {
+                req.clean_cache = v;
+            } else if sub == b"recurse" {
+                req.recurse = v;
+            } else if sub == b"keep-slots" {
+                req.keep_slots = v;
+            } else {
+                req.remove_empty_dirs = v;
+            }
+        } else if sub == b"interval" {
+            let Some(v) = clean_parse_u32(val) else {
+                puts(out, "cleanup: invalid interval\n");
+                return 2;
+            };
+            if v > 1440 {
+                puts(out, "cleanup: interval must be 0..1440 minutes\n");
+                return 2;
+            }
+            req.interval_min = v;
+        } else if sub == b"max-files" {
+            let Some(v) = clean_parse_u32(val) else {
+                puts(out, "cleanup: invalid max-files\n");
+                return 2;
+            };
+            if v < 1 || v > 512 {
+                puts(out, "cleanup: max-files must be 1..512\n");
+                return 2;
+            }
+            req.max_files = v;
+        } else if sub == b"max-bytes" {
+            let Some(v) = clean_parse_u32(val) else {
+                puts(out, "cleanup: invalid max-bytes\n");
+                return 2;
+            };
+            req.max_bytes = v;
+        } else {
+            puts(out, USAGE);
+            return 2;
+        }
+        match sinfo::clean_apply(port, &req) {
+            Some(r) => {
+                if r.status == sinfo::CLEAN_STATUS_OK {
+                    puts(out, "cleanup: ");
+                    putb(out, sub);
+                    puts(out, " updated\n");
+                    clean_print_cfg(out, &r);
+                    0
+                } else {
+                    puts(out, "cleanup: policy rejected\n");
+                    1
+                }
+            }
+            None => {
+                puts(out, "cleanup: sysinfo unavailable\n");
+                1
+            }
+        }
+    }
+}
+
 /// Shareable, allow-listed counters only. No logs, paths, task names,
 /// identity, adapter identifiers, addresses or environment variables.
 pub fn cmd_health(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {

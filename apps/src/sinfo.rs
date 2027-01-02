@@ -69,6 +69,18 @@ pub const REQ_MONITOR: u16 = 0x0325;
 pub const RSP_MONITOR: u16 = 0x0326;
 pub const REQ_NOTIFY: u16 = 0x032D;
 pub const RSP_NOTIFY: u16 = 0x032E;
+pub const REQ_CLEAN: u16 = 0x0333;
+pub const RSP_CLEAN: u16 = 0x0334;
+
+pub const CLEAN_OP_QUERY: u32 = 0;
+pub const CLEAN_OP_SET: u32 = 1;
+pub const CLEAN_OP_RUN: u32 = 2;
+pub const CLEAN_OP_RESET: u32 = 3;
+
+pub const CLEAN_STATUS_OK: u32 = 0;
+pub const CLEAN_STATUS_INVALID: u32 = 1;
+pub const CLEAN_STATUS_BUSY: u32 = 2;
+pub const CLEAN_STATUS_BADOP: u32 = 3;
 
 pub const MONITOR_CPUS: usize = 4;
 
@@ -1473,4 +1485,99 @@ pub fn notify_status(port: u64) -> Option<NotifyRsp> {
     let req = notify_empty_req(NOTIFY_OP_STATUS);
 
     notify_req(port, &req)
+}
+
+/* ---- temporary/cache cleanup policy (kernel/temp_clean.h) ------------- */
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CleanReq {
+    pub op: u32,
+    pub auto_enabled: u32,
+    pub run_on_boot: u32,
+    pub clean_tmp: u32,
+    pub clean_temp: u32,
+    pub clean_cache: u32,
+    pub recurse: u32,
+    pub keep_slots: u32,
+    pub remove_empty_dirs: u32,
+    pub interval_min: u32,
+    pub max_files: u32,
+    pub max_bytes: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CleanRsp {
+    pub status: u32,
+    pub version: u32,
+    pub auto_enabled: u32,
+    pub run_on_boot: u32,
+    pub clean_tmp: u32,
+    pub clean_temp: u32,
+    pub clean_cache: u32,
+    pub recurse: u32,
+    pub keep_slots: u32,
+    pub remove_empty_dirs: u32,
+    pub interval_min: u32,
+    pub max_files: u32,
+    pub max_bytes: u32,
+    pub last_trigger: u32,
+    pub last_scanned: u32,
+    pub last_deleted_files: u32,
+    pub last_deleted_dirs: u32,
+    pub last_skipped: u32,
+    pub last_errors: u32,
+    pub last_limit_hit: u32,
+    pub last_freed_bytes: u64,
+    pub total_freed_bytes: u64,
+    pub runs: u32,
+    pub last_run_uptime_sec: u32,
+    pub last_duration_ms: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<CleanReq>() == 48);
+const _: () = assert!(core::mem::size_of::<CleanRsp>() == 112);
+
+impl CleanRsp {
+    /// Policy part of a response, ready to be edited and sent back with
+    /// `clean_apply` (the helper fills in the SET op).
+    pub fn policy(&self) -> CleanReq {
+        CleanReq {
+            op: 0,
+            auto_enabled: self.auto_enabled,
+            run_on_boot: self.run_on_boot,
+            clean_tmp: self.clean_tmp,
+            clean_temp: self.clean_temp,
+            clean_cache: self.clean_cache,
+            recurse: self.recurse,
+            keep_slots: self.keep_slots,
+            remove_empty_dirs: self.remove_empty_dirs,
+            interval_min: self.interval_min,
+            max_files: self.max_files,
+            max_bytes: self.max_bytes,
+        }
+    }
+}
+
+fn clean_call(port: u64, req: &CleanReq) -> Option<CleanRsp> {
+    query(port, REQ_CLEAN, ipc::bytes_of(req), RSP_CLEAN)?.read::<CleanRsp>()
+}
+
+pub fn clean_query(port: u64) -> Option<CleanRsp> {
+    clean_call(port, &CleanReq { op: CLEAN_OP_QUERY, ..Default::default() })
+}
+
+pub fn clean_apply(port: u64, cfg: &CleanReq) -> Option<CleanRsp> {
+    let mut req = *cfg;
+    req.op = CLEAN_OP_SET;
+    clean_call(port, &req)
+}
+
+pub fn clean_run(port: u64) -> Option<CleanRsp> {
+    clean_call(port, &CleanReq { op: CLEAN_OP_RUN, ..Default::default() })
+}
+
+pub fn clean_reset(port: u64) -> Option<CleanRsp> {
+    clean_call(port, &CleanReq { op: CLEAN_OP_RESET, ..Default::default() })
 }

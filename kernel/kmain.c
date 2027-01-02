@@ -66,6 +66,7 @@
 #include "boot_cfg.h"
 #include "hotkey_cfg.h"
 #include "notify_cfg.h"
+#include "temp_clean.h"
 #include "nksym.h"
 #include "nkm.h"
 #include "novu_verify.h"
@@ -1662,6 +1663,16 @@ void kmain(UINT64 mmap_addr, UINT64 map_size, UINT64 desc_size) {
   /* M10: adopt the installer payloads staged by the boot stage before the
    * shell asks whether an install is possible. */
   install_init();
+
+  /* Temp/cache cleanup: load cleanup.cfg (or defaults) after the VFS root
+   * has settled, then queue the boot cleanup for the worker task so the
+   * scan never delays the first frame. */
+  temp_clean_init();
+  if (temp_clean_boot_wanted()) {
+    if (workqueue_push(temp_clean_boot_work, NULL, "cleanup") != 0) {
+      klog_emit(KLOG_WARN, "[CLEAN] WARN: boot cleanup queue full");
+    }
+  }
 
   /* M9: the registry needs the VFS root, which install_init has settled;
    * the PE selftest runs its malformed images before any task slot is in

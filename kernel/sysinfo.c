@@ -31,6 +31,7 @@
 #include "install.h"
 #include "hotkey_cfg.h"
 #include "nd_hotkey.h"
+#include "temp_clean.h"
 
 #if CONFIG_NOVUS_IPC && CONFIG_NOVUS_WM
 
@@ -506,6 +507,106 @@ static void req_notify(const ipc_msg_t *m) {
   }
   notify_rsp_sync(&r);
   answer(m, SYSINFO_RSP_NOTIFY, &r, sizeof(r));
+}
+
+/* Temporary/cache cleanup: query the policy and counters, replace the whole
+ * policy, run a bounded cleanup now, or restore defaults. Every reply is a
+ * full 112-byte snapshot so a UI always has the current version even when a
+ * SET was rejected. */
+static int clean_flag_ok(UINT32 v) {
+  return v <= 1u;
+}
+
+static void req_clean(const ipc_msg_t *m) {
+  sysinfo_clean_req_t q;
+  sysinfo_clean_rsp_t r;
+  temp_clean_cfg_t cfg;
+  temp_clean_status_t st;
+  UINT32 status = SYSINFO_CLEAN_STATUS_OK;
+
+  if (m->hdr.len < sizeof(q)) {
+    rsp_err(m);
+    return;
+  }
+  memcpy(&q, m->payload, sizeof(q));
+  temp_clean_get_cfg(&cfg);
+
+  switch (q.op) {
+  case SYSINFO_CLEAN_OP_QUERY:
+    break;
+  case SYSINFO_CLEAN_OP_SET:
+    if (!clean_flag_ok(q.auto_enabled) || !clean_flag_ok(q.run_on_boot) ||
+        !clean_flag_ok(q.clean_tmp) || !clean_flag_ok(q.clean_temp) ||
+        !clean_flag_ok(q.clean_cache) || !clean_flag_ok(q.recurse) ||
+        !clean_flag_ok(q.keep_slots) || !clean_flag_ok(q.remove_empty_dirs) ||
+        q.interval_min > TEMP_CLEAN_MAX_INTERVAL_MIN ||
+        q.max_files < TEMP_CLEAN_MIN_MAX_FILES ||
+        q.max_files > TEMP_CLEAN_MAX_MAX_FILES) {
+      status = SYSINFO_CLEAN_STATUS_INVALID;
+      break;
+    }
+    cfg.auto_enabled = (UINT8)q.auto_enabled;
+    cfg.run_on_boot = (UINT8)q.run_on_boot;
+    cfg.clean_tmp = (UINT8)q.clean_tmp;
+    cfg.clean_temp = (UINT8)q.clean_temp;
+    cfg.clean_cache = (UINT8)q.clean_cache;
+    cfg.recurse = (UINT8)q.recurse;
+    cfg.keep_slots = (UINT8)q.keep_slots;
+    cfg.remove_empty_dirs = (UINT8)q.remove_empty_dirs;
+    cfg.interval_min = (UINT16)q.interval_min;
+    cfg.max_files = (UINT16)q.max_files;
+    cfg.max_bytes = q.max_bytes;
+    if (temp_clean_apply_cfg(&cfg) != TEMP_CLEAN_OK) {
+      status = SYSINFO_CLEAN_STATUS_INVALID;
+    }
+    break;
+  case SYSINFO_CLEAN_OP_RUN: {
+    int rc = temp_clean_run(TEMP_CLEAN_TRIGGER_MANUAL);
+
+    if (rc == TEMP_CLEAN_EBUSY) {
+      status = SYSINFO_CLEAN_STATUS_BUSY;
+    } else if (rc != TEMP_CLEAN_OK) {
+      status = SYSINFO_CLEAN_STATUS_INVALID;
+    }
+    break;
+  }
+  case SYSINFO_CLEAN_OP_RESET:
+    temp_clean_reset_defaults();
+    break;
+  default:
+    status = SYSINFO_CLEAN_STATUS_BADOP;
+    break;
+  }
+
+  memset(&r, 0, sizeof(r));
+  temp_clean_get_cfg(&cfg);
+  temp_clean_status(&st);
+  r.status = status;
+  r.version = st.version;
+  r.auto_enabled = cfg.auto_enabled;
+  r.run_on_boot = cfg.run_on_boot;
+  r.clean_tmp = cfg.clean_tmp;
+  r.clean_temp = cfg.clean_temp;
+  r.clean_cache = cfg.clean_cache;
+  r.recurse = cfg.recurse;
+  r.keep_slots = cfg.keep_slots;
+  r.remove_empty_dirs = cfg.remove_empty_dirs;
+  r.interval_min = cfg.interval_min;
+  r.max_files = cfg.max_files;
+  r.max_bytes = cfg.max_bytes;
+  r.last_trigger = st.last_trigger;
+  r.last_scanned = st.last_scanned;
+  r.last_deleted_files = st.last_deleted_files;
+  r.last_deleted_dirs = st.last_deleted_dirs;
+  r.last_skipped = st.last_skipped;
+  r.last_errors = st.last_errors;
+  r.last_limit_hit = st.last_limit_hit;
+  r.last_freed_bytes = st.last_freed_bytes;
+  r.total_freed_bytes = st.total_freed_bytes;
+  r.runs = st.runs;
+  r.last_run_uptime_sec = st.last_run_uptime_sec;
+  r.last_duration_ms = st.last_duration_ms;
+  answer(m, SYSINFO_RSP_CLEAN, &r, sizeof(r));
 }
 
 /* Kill: the reply says what happened, the client shows it. */
@@ -1270,6 +1371,9 @@ static void handle(const ipc_msg_t *m) {
     break;
   case SYSINFO_REQ_NOTIFY:
     req_notify(m);
+    break;
+  case SYSINFO_REQ_CLEAN:
+    req_clean(m);
     break;
   case SYSINFO_REQ_KILL:
     req_kill(m);

@@ -55,6 +55,8 @@
 #define SYSINFO_REQ_HOTKEYS   0x032Bu /* global hotkey table, query or modify */
 #define SYSINFO_REQ_NOTIFY    0x032Du /* notification center: post/history/perms */
 #define SYSINFO_RSP_NOTIFY    0x032Eu /* notification status/history/perms (128 B) */
+#define SYSINFO_REQ_CLEAN     0x0333u /* temp/cache cleanup policy, status, run */
+#define SYSINFO_RSP_CLEAN     0x0334u /* cleanup policy snapshot + last run (112 B) */
 
 typedef struct {
   UINT32 lang;    /* 0 zh, 1 en */
@@ -582,6 +584,64 @@ _Static_assert(sizeof(sysinfo_notify_rec_t) == SYSINFO_NOTIFY_REC_BYTES,
                "notify record layout");
 _Static_assert(sizeof(sysinfo_notify_perm_t) == 56u, "notify perm layout");
 _Static_assert(sizeof(sysinfo_notify_rsp_t) == 128u, "notify reply layout");
+
+/* ---- temporary/cache cleanup policy ---------------------------------- */
+
+#define SYSINFO_CLEAN_OP_QUERY 0u
+#define SYSINFO_CLEAN_OP_SET   1u /* replace the whole policy */
+#define SYSINFO_CLEAN_OP_RUN   2u /* clean now */
+#define SYSINFO_CLEAN_OP_RESET 3u /* restore defaults */
+
+#define SYSINFO_CLEAN_STATUS_OK      0u
+#define SYSINFO_CLEAN_STATUS_INVALID 1u
+#define SYSINFO_CLEAN_STATUS_BUSY    2u
+#define SYSINFO_CLEAN_STATUS_BADOP   3u
+
+typedef struct {
+  UINT32 op;
+  UINT32 auto_enabled;
+  UINT32 run_on_boot;
+  UINT32 clean_tmp;
+  UINT32 clean_temp;
+  UINT32 clean_cache;
+  UINT32 recurse;
+  UINT32 keep_slots;
+  UINT32 remove_empty_dirs;
+  UINT32 interval_min;
+  UINT32 max_files;
+  UINT32 max_bytes;
+} sysinfo_clean_req_t;
+
+typedef struct {
+  UINT32 status; /* SYSINFO_CLEAN_STATUS_* */
+  UINT32 version;
+  UINT32 auto_enabled;
+  UINT32 run_on_boot;
+  UINT32 clean_tmp;
+  UINT32 clean_temp;
+  UINT32 clean_cache;
+  UINT32 recurse;
+  UINT32 keep_slots;
+  UINT32 remove_empty_dirs;
+  UINT32 interval_min;
+  UINT32 max_files;
+  UINT32 max_bytes;
+  UINT32 last_trigger;
+  UINT32 last_scanned;
+  UINT32 last_deleted_files;
+  UINT32 last_deleted_dirs;
+  UINT32 last_skipped;
+  UINT32 last_errors;
+  UINT32 last_limit_hit;
+  UINT64 last_freed_bytes;
+  UINT64 total_freed_bytes;
+  UINT32 runs;
+  UINT32 last_run_uptime_sec;
+  UINT32 last_duration_ms;
+} sysinfo_clean_rsp_t;
+
+_Static_assert(sizeof(sysinfo_clean_req_t) == 48u, "cleanup request layout");
+_Static_assert(sizeof(sysinfo_clean_rsp_t) == 112u, "cleanup reply layout");
 
 /* Create the port. Call once, after the scheduler owns a task table. */
 void sysinfo_init(void);
