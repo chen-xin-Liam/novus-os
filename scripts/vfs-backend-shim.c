@@ -62,6 +62,17 @@ int novusfs_link(novusfs_fs_t *fs, UINT32 ino, UINT32 dir, const char *name) {
   return -1;
 }
 
+int novusfs_symlink(novusfs_fs_t *fs, UINT32 dir_ino, const char *name,
+                    const char *target) {
+  (void)fs; (void)dir_ino; (void)name; (void)target;
+  return -1;
+}
+
+int novusfs_readlink(novusfs_fs_t *fs, UINT32 ino, char *buf, UINT32 cap) {
+  (void)fs; (void)ino; (void)buf; (void)cap;
+  return -1;
+}
+
 int novusfs_rename(novusfs_fs_t *fs, UINT32 old_dir, const char *old_name,
                    UINT32 new_dir, const char *new_name) {
   (void)fs;

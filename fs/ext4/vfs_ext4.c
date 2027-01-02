@@ -34,6 +34,15 @@ static int v_link(vfs_fs_t *fs, UINT32 ino, UINT32 dir, const char *name) {
   return ext4_link((ext4_fs_t *)fs->ctx, ino, dir, name);
 }
 
+static int v_symlink(vfs_fs_t *fs, UINT32 dir, const char *name,
+                     const char *target) {
+  return ext4_symlink((ext4_fs_t *)fs->ctx, dir, name, target);
+}
+
+static int v_readlink(vfs_fs_t *fs, UINT32 ino, char *buf, UINT32 cap) {
+  return ext4_readlink((ext4_fs_t *)fs->ctx, ino, buf, cap);
+}
+
 static int v_rename(vfs_fs_t *fs, UINT32 olddir, const char *oldname,
                     UINT32 newdir, const char *newname) {
   return ext4_rename((ext4_fs_t *)fs->ctx, olddir, oldname, newdir, newname);
@@ -62,7 +71,11 @@ static int v_stat(vfs_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
   }
   if (mode != NULL) {
     /* Map the POSIX mode's type bits onto the vfs file-type constants. */
-    *mode = ((m & 0xF000u) == 0x4000u) ? VFS_MODE_DIR : VFS_MODE_FILE;
+    switch (m & 0xF000u) {
+    case 0x4000u: *mode = VFS_MODE_DIR; break;
+    case 0xA000u: *mode = VFS_MODE_LINK; break;
+    default:      *mode = VFS_MODE_FILE; break;
+    }
   }
   return 0;
 }
@@ -122,6 +135,8 @@ void ext4_vfs_init(struct vfs_fs *view, ext4_fs_t *fs) {
   v->mkdir = v_mkdir;
   v->unlink = v_unlink;
   v->link = v_link;
+  v->symlink = v_symlink;
+  v->readlink = v_readlink;
   v->rename = v_rename;
   v->read = v_read;
   v->write = v_write;

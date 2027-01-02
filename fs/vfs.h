@@ -44,6 +44,12 @@ typedef enum {
  * own file types onto them. */
 #define VFS_MODE_FILE 1u
 #define VFS_MODE_DIR  2u
+#define VFS_MODE_LINK 3u
+
+/* Longest symbolic-link target the VFS accepts and returns. */
+#define VFS_SYMLINK_MAX 255u
+/* Path-resolution flag: do not follow a symlink in the final component. */
+#define VFS_RESOLVE_NOFOLLOW_FINAL 1u
 
 /* Longest path component the dispatch layer copies. Matches NovusFS so a
  * name is never silently truncated on the way down. */
@@ -111,6 +117,13 @@ struct vfs_fs {
    * Outputs are written only on success. */
   int    (*statfs)(vfs_fs_t *fs, UINT64 *total_bytes, UINT64 *free_bytes,
                    const char **fstype);
+  /* Optional symbolic-link operations. `symlink` creates `name` in `dir`
+   * holding `target` verbatim and returns 0 or -1; `readlink` copies up to
+   * `cap` target bytes into `buf` and returns the copied count, or -1 when
+   * the inode is not a symbolic link. NULL on back ends without support. */
+  int    (*symlink)(vfs_fs_t *fs, UINT32 dir, const char *name,
+                    const char *target);
+  int    (*readlink)(vfs_fs_t *fs, UINT32 ino, char *buf, UINT32 cap);
 };
 
 /* ---- the root the syscalls talk to ------------------------------------ */

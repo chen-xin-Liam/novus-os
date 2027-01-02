@@ -486,6 +486,11 @@ pub mod sys {
              * another name for the same inode, so writing through one name
              * has to be visible through the other. */
             pub data: Rc<RefCell<Vec<u8>>>,
+            /* A symbolic link is its own inode: is_link with the stored
+             * target text and empty data. Following is resolved on lookup,
+             * lstat (SYS_STAT bit0) stops at the link itself. */
+            pub is_link: bool,
+            pub link_target: String,
         }
 
         fn new_data(v: Vec<u8>) -> Rc<RefCell<Vec<u8>>> {
@@ -526,6 +531,8 @@ pub mod sys {
                         parent: 0,
                         is_dir: true,
                         data: new_data(Vec::new()),
+                        is_link: false,
+                        link_target: String::new(),
                     }],
                     fds: vec![None, None, None],
                 };
@@ -535,30 +542,106 @@ pub mod sys {
             }
 
             pub fn resolve(&self, path: &str) -> Option<usize> {
+                self.resolve_inner(path, true, 0u8)
+            }
+
+            fn resolve_inner(&self, path: &str, follow_final: bool, depth: u8) -> Option<usize> {
+                if depth > 8u8 || !path.starts_with('/') {
+                    return None;
+                }
+                let comps: Vec<&str> = path
+                    .split('/')
+                    .filter(|c| !c.is_empty() && *c != ".")
+                    .collect();
+                if comps.is_empty() {
+                    return Some(0);
+                }
+                let mut cur = 0usize;
+                let mut i = 0usize;
+                while i < comps.len() {
+                    let comp = comps[i];
+                    let next = if comp == ".." {
+                        self.nodes[cur].parent
+                    } else {
+                        if !self.nodes[cur].is_dir {
+                            return None;
+                        }
+                        self.nodes
+                            .iter()
+                            .enumerate()
+                            .find(|(_, n)| n.parent == cur && n.name == comp)
+                            .map(|(idx, _)| idx)?
+                    };
+                    let is_last = i + 1 == comps.len();
+                    if self.nodes[next].is_link && (!is_last || follow_final) {
+                        let target = self.nodes[next].link_target.clone();
+                        let base = if target.starts_with('/') {
+                            target
+                        } else {
+                            let mut parent = String::new();
+                            let mut p = self.nodes[next].parent;
+                            let mut parts: Vec<String> = Vec::new();
+                            while p != 0 {
+                                parts.push(self.nodes[p].name.clone());
+                                p = self.nodes[p].parent;
+                            }
+                            parts.reverse();
+                            for part in parts {
+                                parent.push('/');
+                                parent.push_str(&part);
+                            }
+                            if parent.is_empty() {
+                                parent.push('/');
+                            }
+                            if parent.ends_with('/') {
+                                format!("{}{}", parent, target)
+                            } else {
+                                format!("{}/{}", parent, target)
+                            }
+                        };
+                        let mut suffix = String::new();
+                        for c in &comps[i + 1..] {
+                            suffix.push('/');
+                            suffix.push_str(c);
+                        }
+                        let full = format!("{}{}", base, suffix);
+                        return self.resolve_inner(&full, true, depth + 1);
+                    }
+                    cur = next;
+                    i += 1;
+                }
+                Some(cur)
+            }
+
+            /// Resolve every component except the last without following the
+            /// final component: lstat/readlink/unlink/rename target the entry
+            /// itself, even when it is a symbolic link (dangling or not).
+            fn resolve_no_follow_final(&self, path: &str) -> Option<usize> {
                 if !path.starts_with('/') {
                     return None;
                 }
-                let mut cur = 0usize;
-                for comp in path.split('/') {
-                    if comp.is_empty() || comp == "." {
-                        continue;
-                    }
-                    if comp == ".." {
-                        cur = self.nodes[cur].parent;
-                        continue;
-                    }
-                    if !self.nodes[cur].is_dir {
-                        return None;
-                    }
-                    let found = self
-                        .nodes
-                        .iter()
-                        .enumerate()
-                        .find(|(_, n)| n.parent == cur && n.name == comp)
-                        .map(|(i, _)| i);
-                    cur = found?;
+                let mut trimmed = path;
+                while trimmed.len() > 1 && trimmed.ends_with('/') {
+                    trimmed = &trimmed[..trimmed.len() - 1];
                 }
-                Some(cur)
+                if trimmed == "/" {
+                    return Some(0);
+                }
+                let idx = trimmed.rfind('/')?;
+                let name = &trimmed[idx + 1..];
+                if name.is_empty() || name == "." || name == ".." {
+                    return self.resolve_inner(path, true, 0u8);
+                }
+                let parent_path = if idx == 0 { "/" } else { &trimmed[..idx] };
+                let p = self.resolve_inner(parent_path, true, 0u8)?;
+                if !self.nodes[p].is_dir {
+                    return None;
+                }
+                self.nodes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, n)| n.parent == p && n.name == name)
+                    .map(|(i, _)| i)
             }
 
             fn split_parent(path: &str) -> Option<(String, String)> {
@@ -604,6 +687,8 @@ pub mod sys {
                                 parent: cur,
                                 is_dir: true,
                                 data: new_data(Vec::new()),
+                                is_link: false,
+                                link_target: String::new(),
                             });
                             self.nodes.len() - 1
                         }
@@ -677,18 +762,34 @@ pub mod sys {
                     }
                     12 => {
                         let path = unsafe { cstr(a) };
-                        match fs.resolve(&path) {
+                        /* rdx bit0 is the lstat flag: inspect the final link
+                         * itself (mode 3, size = target length) instead of
+                         * following it. Other bits are reserved. */
+                        if (c & !1u64) != 0u64 {
+                            return -2;
+                        }
+                        let found = if (c & 1u64) != 0u64 {
+                            fs.resolve_no_follow_final(&path)
+                        } else {
+                            fs.resolve(&path)
+                        };
+                        match found {
                             Some(idx) => {
                                 let n = &fs.nodes[idx];
-                                let size = if n.is_dir { 0 } else { n.data.borrow().len() as u64 };
-                                let mode: u16 = if n.is_dir { 2 } else { 1 };
+                                let (size, mode): (u64, u16) = if n.is_link {
+                                    (n.link_target.len() as u64, 3)
+                                } else if n.is_dir {
+                                    (0, 2)
+                                } else {
+                                    (n.data.borrow().len() as u64, 1)
+                                };
                                 let mut raw = [0u8; 16];
                                 raw[0..8].copy_from_slice(&size.to_le_bytes());
                                 raw[8..10].copy_from_slice(&mode.to_le_bytes());
                                 unsafe { copy_out(b, &raw) };
                                 0
                             }
-                            None => -1,
+                            None => -13,
                         }
                     }
                     13 => {
@@ -725,7 +826,13 @@ pub mod sys {
                             match kids.get(idx - 2) {
                                 Some(&k) => (
                                     k as u32 + 1,
-                                    if fs.nodes[k].is_dir { 2 } else { 1 },
+                                    if fs.nodes[k].is_link {
+                                        3
+                                    } else if fs.nodes[k].is_dir {
+                                        2
+                                    } else {
+                                        1
+                                    },
                                     fs.nodes[k].name.clone(),
                                 ),
                                 None => return 0,
@@ -762,6 +869,8 @@ pub mod sys {
                             parent,
                             is_dir: true,
                             data: new_data(Vec::new()),
+                            is_link: false,
+                            link_target: String::new(),
                         });
                         0
                     }
@@ -773,11 +882,28 @@ pub mod sys {
                          * call. The harness has to agree with the kernel, not
                          * with POSIX unlink(2). */
                         let path = unsafe { cstr(a) };
-                        let Some(idx) = fs.resolve(&path) else {
+                        /* Unlink targets the directory entry itself: removing
+                         * a symlink removes the link, never its target. */
+                        let Some(idx) = fs.resolve_no_follow_final(&path) else {
                             return -13;
                         };
                         if idx == 0 {
                             return -1;
+                        }
+                        if fs.nodes[idx].is_link {
+                            fs.nodes.remove(idx);
+                            for n in fs.nodes.iter_mut() {
+                                if n.parent > idx {
+                                    n.parent -= 1;
+                                }
+                            }
+                            for f in fs.fds.iter_mut().flatten() {
+                                if f.node > idx {
+                                    f.node -= 1;
+                                }
+                            }
+                            fs.nodes[0].parent = 0;
+                            return 0;
                         }
                         if fs.nodes[idx].is_dir && !fs.children(idx).is_empty() {
                             return -27;
@@ -799,7 +925,9 @@ pub mod sys {
                     21 => {
                         let from = unsafe { cstr(a) };
                         let to = unsafe { cstr(b) };
-                        let Some(src) = fs.resolve(&from) else {
+                        /* Rename moves the entry itself; a symlink is renamed
+                         * as a link and never resolves to its target. */
+                        let Some(src) = fs.resolve_no_follow_final(&from) else {
                             return -13;
                         };
                         if src == 0 {
@@ -814,7 +942,7 @@ pub mod sys {
                         if !fs.nodes[parent].is_dir {
                             return -24;
                         }
-                        if let Some(dst) = fs.resolve(&to) {
+                        if let Some(dst) = fs.resolve_no_follow_final(&to) {
                             if dst == src {
                                 return 0;
                             }
@@ -850,7 +978,7 @@ pub mod sys {
                                 }
                             }
                         }
-                        let src = fs.resolve(&from).unwrap_or(src);
+                        let src = fs.resolve_no_follow_final(&from).unwrap_or(src);
                         fs.nodes[src].name = name;
                         fs.nodes[src].parent = parent;
                         0
@@ -890,7 +1018,14 @@ pub mod sys {
                             return -12;
                         }
                         let data = fs.nodes[src].data.clone();
-                        fs.nodes.push(Node { name, parent, is_dir: false, data });
+                        fs.nodes.push(Node {
+                            name,
+                            parent,
+                            is_dir: false,
+                            data,
+                            is_link: false,
+                            link_target: String::new(),
+                        });
                         0
                     }
                     55 => {
@@ -938,6 +1073,8 @@ pub mod sys {
                                     parent,
                                     is_dir: false,
                                     data: new_data(Vec::new()),
+                                    is_link: false,
+                                    link_target: String::new(),
                                 });
                                 let idx = fs.nodes.len() - 1;
                                 match fs.alloc_fd(Fd {
@@ -1154,6 +1291,56 @@ pub mod sys {
                             _ => -18,
                         }
                     }
+                    91 => {
+                        /* SYS_SYMLINK: target string as given (may be relative,
+                         * may dangle) + link path whose parent must exist. */
+                        let target = unsafe { cstr(a) };
+                        let linkpath = unsafe { cstr(b) };
+                        if target.is_empty() {
+                            return -2;
+                        }
+                        if target.len() > 255 {
+                            return -23;
+                        }
+                        let Some((dir, name)) = Fs::split_parent(&linkpath) else {
+                            return -2;
+                        };
+                        let Some(&parent) = fs.resolve(&dir).as_ref() else {
+                            return -13;
+                        };
+                        if !fs.nodes[parent].is_dir {
+                            return -24;
+                        }
+                        if fs.nodes.iter().any(|n| n.parent == parent && n.name == name) {
+                            return -12;
+                        }
+                        fs.nodes.push(Node {
+                            name,
+                            parent,
+                            is_dir: false,
+                            data: new_data(Vec::new()),
+                            is_link: true,
+                            link_target: target,
+                        });
+                        0
+                    }
+                    92 => {
+                        /* SYS_READLINK: never follows the final link. */
+                        if b == 0 || c == 0 || c > 255 {
+                            return -2;
+                        }
+                        let path = unsafe { cstr(a) };
+                        let Some(idx) = fs.resolve_no_follow_final(&path) else {
+                            return -13;
+                        };
+                        if !fs.nodes[idx].is_link {
+                            return -2;
+                        }
+                        let bytes = fs.nodes[idx].link_target.as_bytes();
+                        let n = bytes.len().min(c as usize);
+                        unsafe { copy_out(b, &bytes[..n]) };
+                        n as i64
+                    }
                     6 => -1,
                     _ => -10,
                 }
@@ -1229,6 +1416,8 @@ pub mod sys {
                                 parent,
                                 is_dir: false,
                                 data: new_data(data.to_vec()),
+                                is_link: false,
+                                link_target: String::new(),
                             });
                         }
                     }
@@ -24565,10 +24754,21 @@ fn test_shell_posix_676_tty_gnu_parity(h: &mut Harness) {
         "ln: failed to create hard link './f': File exists\nrc=1\n");
     h.expect_out("n680.ln.multi_non_dir", "mkdir -p /tmp/n680_ln3; touch /tmp/n680_ln3/a /tmp/n680_ln3/b; cd /tmp/n680_ln3; ln a b c; echo rc=$?",
         "ln: target 'c': No such file or directory\nrc=1\n");
-    h.expect_out("n680.ln.symbolic_unsupported", "ln -s f x; echo rc=$?",
-        "ln: option '-s' is not supported in nsh\nrc=1\n");
-    h.expect_out("n680.ln.symbolic_long_unsupported", "ln --sym f x; echo rc=$?",
-        "ln: option '--symbolic' is not supported in nsh\nrc=1\n");
+    h.expect_out("n680.ln.symbolic_supported",
+        "mkdir -p /tmp/n680_ln7; cd /tmp/n680_ln7; ln -s target.txt link; echo rc=$?; readlink link",
+        "rc=0\ntarget.txt\n");
+    h.expect_out("n680.ln.symbolic_long_supported",
+        "mkdir -p /tmp/n680_ln8; cd /tmp/n680_ln8; ln --symbolic dir/target alias; readlink alias; echo rc=$?",
+        "dir/target\nrc=0\n");
+    h.expect_out("n680.ln.symbolic_dangling_allowed",
+        "mkdir -p /tmp/n680_ln9; cd /tmp/n680_ln9; ln -s nowhere broken; echo rc=$?; readlink broken",
+        "rc=0\nnowhere\n");
+    h.expect_out("n680.ln.symbolic_follow_delete_only_link",
+        "mkdir -p /tmp/n680_ln10; cd /tmp/n680_ln10; echo hi > f; ln -s f l; cat l; rm l; test -e f; echo rc=$?; readlink l; echo rl=$?",
+        "hi\nrc=0\nrl=1\n");
+    h.expect_out("n680.ln.symbolic_verbose",
+        "mkdir -p /tmp/n680_ln11; cd /tmp/n680_ln11; ln -sv target.txt alias",
+        "'alias' -> 'target.txt'\n");
     h.expect_out("n680.ln.no_target_dir", "mkdir -p /tmp/n680_ln4/d; touch /tmp/n680_ln4/a; cd /tmp/n680_ln4; ln -T a d; echo rc=$?",
         "ln: failed to create hard link 'd': File exists\nrc=1\n");
     h.expect_out("n680.ln.target_dir", "mkdir -p /tmp/n680_ln5/d; touch /tmp/n680_ln5/a /tmp/n680_ln5/b; cd /tmp/n680_ln5; ln -t d a b; echo rc=$?; test -e d/a; test -e d/b; echo $?",

@@ -5686,11 +5686,11 @@ or available locally via: info '(coreutils) ln invocation'
 "##;
 
 fn cmd_ln(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
-    /* GNU coreutils 8.32 ln option table.  NovusFS1 has hard links but no
-     * symbolic links, so -s/-r/--symbolic/--relative refuse explicitly;
-     * metadata/backup switches likewise.  Implemented: -f, -v, -n (no
-     * symlinks to dereference), -d/-F/-L/-P (compat no-ops), -T, -t and
-     * multiple TARGET... DIRECTORY forms. */
+    /* GNU coreutils 8.32 ln option table. NovusFS supports both hard links
+     * and symbolic links (-s/--symbolic); -r/--relative still refuses
+     * explicitly, as do the metadata/backup switches. Implemented: -s, -f,
+     * -v, -n (no symlinks to dereference), -d/-F/-L/-P (compat no-ops), -T,
+     * -t and multiple TARGET... DIRECTORY forms. */
     const LONG: &[(&[u8], u8)] = &[
         (b"backup", 0), (b"directory", 1), (b"no-dereference", 2),
         (b"no-target-directory", 3), (b"force", 4), (b"interactive", 5),
@@ -5701,6 +5701,7 @@ fn cmd_ln(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
     let mut force = false;
     let mut verbose = false;
     let mut no_target_dir = false;
+    let mut symbolic = false;
     let mut target_dir: Option<&[u8]> = None;
     let mut args: [&[u8]; MAX_ARGS] = [&[]; MAX_ARGS];
     let mut ac = 0usize;
@@ -5739,6 +5740,7 @@ fn cmd_ln(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                     target_dir = Some(td);
                 }
                 12 => verbose = true,
+                11 => symbolic = true,
                 13 => { out.write(LN_HELP.as_bytes()); return 0; }
                 14 => { puts(out, "ln (Novus OS nsh) 1.0\n"); return 0; }
                 _ => return unsupported_opt("ln", true, name, out),
@@ -5754,6 +5756,7 @@ fn cmd_ln(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                 match f {
                     b'f' => force = true,
                     b'v' => verbose = true,
+                    b's' => symbolic = true,
                     b'n' | b'd' | b'F' | b'L' | b'P' => {}
                     b'T' => no_target_dir = true,
                     b't' => {
@@ -5770,7 +5773,7 @@ fn cmd_ln(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
                         }
                         target_dir = Some(val);
                     }
-                    b's' | b'r' | b'i' | b'b' | b'S' => {
+                    b'r' | b'i' | b'b' | b'S' => {
                         return unsupported_opt("ln", false, &a[ci - 1..ci], out);
                     }
                     _ => {
@@ -5931,7 +5934,7 @@ fn cmd_ln(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
         let mut from = [0u8; PATH_MAX];
         let f = shell.abs_path(src, &mut from);
         let src_ap = to_str(&from[..f]);
-        if fs::stat(src_ap).is_none() {
+        if !symbolic && fs::lstat(src_ap).is_none() {
             puts(out, "ln: failed to access '");
             putb(out, src);
             puts(out, "': No such file or directory\n");
@@ -5940,9 +5943,10 @@ fn cmd_ln(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             continue;
         }
         let dst_ap = to_str(&to[..tn]);
-        if fs::stat(dst_ap).is_some() {
+        if fs::lstat(dst_ap).is_some() {
             if !force {
-                puts(out, "ln: failed to create hard link '");
+                puts(out, "ln: failed to create ");
+                puts(out, if symbolic { "symbolic link '" } else { "hard link '" });
                 putb(out, &tdisp[..tdlen]);
                 puts(out, "': File exists\n");
                 status = 1;
@@ -5961,17 +5965,22 @@ fn cmd_ln(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) 
             }
             let _ = fs::unlink(dst_ap);
         }
-        let rc = fs::link(src_ap, dst_ap);
+        let rc = if symbolic {
+            fs::symlink(to_str(src), dst_ap)
+        } else {
+            fs::link(src_ap, dst_ap)
+        };
         if rc == 0 {
             if verbose {
                 putc(out, b'\'');
                 putb(out, &tdisp[..tdlen]);
-                puts(out, "' => '");
+                puts(out, if symbolic { "' -> '" } else { "' => '" });
                 putb(out, src);
                 puts(out, "'\n");
             }
         } else {
-            puts(out, "ln: failed to create hard link '");
+            puts(out, "ln: failed to create ");
+            puts(out, if symbolic { "symbolic link '" } else { "hard link '" });
             putb(out, &tdisp[..tdlen]);
             puts(out, "': ");
             puts(out, sys::svc_error_name(rc));
@@ -11543,10 +11552,10 @@ const RL_LONG_OPTS: &[(&str, bool, u8)] = &[
     ("version", false, 10),
 ];
 
-/// `readlink [-f|-e|-m] [-n] [-q|-s|-v] [-z] FILE...`.  NovusFS has no
-/// symbolic links, so only the canonicalising modes produce output; plain
-/// readlink reports 1 silently (or `Invalid argument` / the lookup error
-/// with -v) just like GNU on a non-symlink.
+/// `readlink [-f|-e|-m] [-n] [-q|-s|-v] [-z] FILE...`.  Plain readlink reads
+/// the target of a real symbolic link through SYS_READLINK; a non-symlink is
+/// EINVAL and a missing path ENOENT, matching GNU. Canonicalising modes still
+/// use the path canonicaliser below.
 fn cmd_readlink(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn Sink) -> i32 {
     let args: &[&[u8]] = &cmd.argv[..cmd.argc];
     let mut canon: Option<u8> = None;
@@ -11627,21 +11636,31 @@ fn cmd_readlink(shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn 
         let mut abs = [0u8; PATH_MAX];
         match canon {
             None => {
-                /* Plain readlink: a non-symlink that exists is EINVAL, a
-                 * missing path reports why it is missing. */
-                match rp_canon(shell, arg, 1, &mut abs) {
-                    Ok(_) => {
-                        status = 1;
-                        if verbose && !quiet {
-                            puts(out, "readlink: ");
-                            putb(out, arg);
-                            puts(out, ": Invalid argument\n");
-                        }
+                /* Plain readlink: read the link's stored target directly. A
+                 * non-symlink that exists is EINVAL, a missing path is ENOENT. */
+                let mut abs2 = [0u8; PATH_MAX];
+                let an = shell.abs_path(arg, &mut abs2);
+                let rc = fs::readlink(to_str(&abs2[..an]), &mut abs);
+                if rc >= 0 {
+                    putb(out, &abs[..rc as usize]);
+                    if !no_nl {
+                        putc(out, if zero { 0 } else { b'\n' });
                     }
-                    Err(kind) => {
-                        status = 1;
-                        if verbose && !quiet {
-                            rp_error(out, "readlink", arg, kind, false);
+                } else {
+                    status = 1;
+                    if verbose && !quiet {
+                        puts(out, "readlink: ");
+                        putb(out, arg);
+                        puts(out, ": ");
+                        if rc == sys::SVC_EINVAL {
+                            puts(out, "Invalid argument\n");
+                        } else if rc == sys::SVC_ENOENT {
+                            puts(out, "No such file or directory\n");
+                        } else if rc == sys::SVC_ENOTSUP {
+                            puts(out, "Operation not supported\n");
+                        } else {
+                            puts(out, sys::svc_error_name(rc));
+                            putc(out, b'\n');
                         }
                     }
                 }

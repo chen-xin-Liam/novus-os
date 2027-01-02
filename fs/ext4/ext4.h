@@ -229,6 +229,15 @@ int    ext4_rename(ext4_fs_t *fs, UINT32 olddir, const char *oldname,
  * when the format forbids it (a directory, a saturated link count), the name
  * is already taken, or the entry cannot be written. */
 int    ext4_link(ext4_fs_t *fs, UINT32 ino, UINT32 dir_ino, const char *name);
+/* Create a symbolic link `name` in `dir_ino`. Targets up to 60 bytes use the
+ * native ext4 fast-symlink layout (inline in i_block, zero blocks); longer
+ * targets are stored in data blocks. Returns 0 or -1. */
+int    ext4_symlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
+                    const char *target);
+/* Copy up to `cap` bytes of an ext4 symlink target into `buf`; returns the
+ * copied length, or -1 when the inode is missing/not a symlink. Handles both
+ * fast inline symlinks and block-backed targets. */
+int    ext4_readlink(ext4_fs_t *fs, UINT32 ino, char *buf, UINT32 cap);
 
 /* Metadata of one inode: size and the file type in the POSIX mode bits. */
 int    ext4_stat(ext4_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode);

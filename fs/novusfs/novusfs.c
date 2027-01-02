@@ -310,6 +310,101 @@ static void novusfs_free_inode_blocks(novusfs_fs_t *fs,
   kfree(l1);
 }
 
+#define NOVUSFS_SYMLINK_MAX 255u
+static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
+                        const void *data, UINT64 len, int replace_tail);
+
+/* Drop an inode that was allocated for a create that never got its directory
+ * entry committed: return its data blocks and then the inode itself. */
+static void novusfs_release_unlinked(novusfs_fs_t *fs, UINT32 ino) {
+  novusfs_inode_t in;
+
+  if (novusfs_inode_read(fs, ino, &in) == 0) {
+    novusfs_free_inode_blocks(fs, &in);
+  }
+  novusfs_inode_free(fs, ino);
+}
+
+int novusfs_symlink(novusfs_fs_t *fs, UINT32 dir_ino, const char *name,
+                    const char *target) {
+  novusfs_inode_t pdin;
+  UINT32 ino;
+  UINTN tlen = 0u;
+  UINT64 txid;
+  INT64 wr;
+
+  if (fs == NULL || !fs->mounted || name == NULL || name[0] == '\0' ||
+      target == NULL || target[0] == '\0' ||
+      (name[0] == 46 && (name[1] == 0 ||
+                         (name[1] == 46 && name[2] == 0)))) {
+    return -1;
+  }
+  while (target[tlen] != '\0') {
+    if (tlen >= NOVUSFS_SYMLINK_MAX) {
+      return -1;
+    }
+    tlen++;
+  }
+  if (novusfs_inode_read(fs, dir_ino, &pdin) != 0 ||
+      pdin.mode != NOVUSFS_IDIR) {
+    return -1;
+  }
+  fs->lookup_err = 0u;
+  if (novusfs_dir_lookup(fs, dir_ino, name) != 0u || fs->lookup_err != 0u) {
+    return -1;
+  }
+  ino = novusfs_inode_alloc(fs, NOVUSFS_ILNK);
+  if (ino == 0u) {
+    return -1;
+  }
+  wr = write_data(fs, ino, 0, target, (UINT64)tlen, 1);
+  if (wr != (INT64)tlen) {
+    novusfs_release_unlinked(fs, ino);
+    return -1;
+  }
+  if (novusfs_inode_read(fs, dir_ino, &pdin) != 0 ||
+      pdin.mode != NOVUSFS_IDIR) {
+    novusfs_release_unlinked(fs, ino);
+    return -1;
+  }
+  txid = novusfs_wal_begin(fs);
+  if (txid == 0u) {
+    novusfs_release_unlinked(fs, ino);
+    return -1;
+  }
+  if (novusfs_dir_add(fs, &pdin, name, ino, txid) != 0 ||
+      novusfs_inode_write_tx(fs, &pdin, txid) != 0 ||
+      novusfs_wal_commit(fs, txid) != 0) {
+    novusfs_wal_abort(fs, txid);
+    novusfs_release_unlinked(fs, ino);
+    return -1;
+  }
+  return 0;
+}
+
+int novusfs_readlink(novusfs_fs_t *fs, UINT32 ino, char *buf, UINT32 cap) {
+  novusfs_inode_t in;
+  INT64 n;
+
+  if (fs == NULL || !fs->mounted || buf == NULL || cap == 0u) {
+    return -1;
+  }
+  if (novusfs_inode_read(fs, ino, &in) != 0 || in.mode != NOVUSFS_ILNK) {
+    return -1;
+  }
+  if ((UINT64)cap > (UINT64)in.size) {
+    cap = in.size;
+  }
+  if (cap == 0u) {
+    return 0;
+  }
+  n = novusfs_read(fs, ino, 0, buf, cap);
+  if (n < 0 || n > (INT64)cap) {
+    return -1;
+  }
+  return (int)n;
+}
+
 /* Remove one name from a directory. The change goes through the write
  * ahead log like every other metadata change, so a power cut leaves the
  * directory as it was. */
@@ -928,7 +1023,7 @@ static INT64 write_data(novusfs_fs_t *fs, UINT32 ino, UINT64 off,
 
     return -1;
   }
-  if (in.mode != NOVUSFS_IFILE) {
+  if (in.mode != NOVUSFS_IFILE && in.mode != NOVUSFS_ILNK) {
 
     return -1;
   }
@@ -1183,7 +1278,7 @@ INT64 novusfs_read(novusfs_fs_t *fs, UINT32 ino, UINT64 off, void *dst,
   if (novusfs_inode_read(fs, ino, &in) != 0) {
     return -1;
   }
-  if (in.mode != NOVUSFS_IFILE) {
+  if (in.mode != NOVUSFS_IFILE && in.mode != NOVUSFS_ILNK) {
     return -1;
   }
   if (off >= (UINT64)in.size) {

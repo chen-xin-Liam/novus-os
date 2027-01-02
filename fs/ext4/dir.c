@@ -926,8 +926,114 @@ UINT32 ext4_creat(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
   return ino;
 }
 
-UINT32 ext4_mkdir(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {
+int ext4_symlink(ext4_fs_t *fs, UINT32 dir_ino, const char *name,
+                 const char *target) {
   UINT32       ino = 0;
+  UINT64       blk = 0;
+  UINTN        tlen = 0;
+  ext4_inode_t in;
+  UINT8        eb[60];
+
+  if (fs == NULL || name == NULL || target == NULL || target[0] == '\0') {
+    return -1;
+  }
+  if (fs->read_only != 0u) {
+    return -1;
+  }
+  if (dir_name_len_exact(name) == 0u ||
+      dir_name_len_exact(name) > EXT4_NAME_MAX) {
+    return -1;
+  }
+  /* One live record per name: refusing before allocating an inode keeps a
+   * duplicate symlink from leaving an orphan record or a second name. */
+  if (ext4_lookup(fs, dir_ino, name) != 0u) {
+    return -1;
+  }
+  while (target[tlen] != '\0') {
+    if (tlen >= 255u) {
+      return -1;
+    }
+    tlen++;
+  }
+  if (ext4_alloc_inode(fs, &ino) != 0) {
+    return -1;
+  }
+  memset(&in, 0, sizeof(in));
+  in.mode = 0xA1FFu; /* S_IFLNK | 0777 */
+  in.links = 1;
+  in.size = 0;
+  in.extra_isize = 32;
+  in.atime = ext4_now();
+  in.ctime = in.atime;
+  in.mtime = in.atime;
+  in.crtime = in.atime;
+  in.dtime = 0;
+
+  if (tlen <= 60u) {
+    /* ext4 fast symlink: the target is stored inline in i_block and the
+     * inode uses zero data blocks. */
+    in.size = tlen;
+    in.blocks = 0;
+    memcpy(in.i_block, target, tlen);
+    if (ext4_inode_write(fs, ino, &in) != 0) {
+      (void)ext4_free_inode(fs, ino);
+      return -1;
+    }
+  } else {
+    /* Slow symlink: the target lives in one allocated data block. Build the
+     * mapping inline (one extent, or the classic first direct pointer) and
+     * write it through the block layer, so dir.c does not depend on
+     * ext4_write() and the small standalone directory test harnesses still
+     * link against this file alone. */
+    if (ext4_alloc_block(fs, &blk) != 0) {
+      (void)ext4_free_inode(fs, ino);
+      return -1;
+    }
+    if ((blk >> 32) != 0u && ext4_extents_on(fs) == 0) {
+      (void)ext4_free_block(fs, blk);
+      (void)ext4_free_inode(fs, ino);
+      return -1;
+    }
+    memset(g_dirblk, 0, fs->block_size);
+    memcpy(g_dirblk, target, tlen);
+    if (ext4_blk_write(fs, blk, g_dirblk) != 0) {
+      (void)ext4_free_block(fs, blk);
+      (void)ext4_free_inode(fs, ino);
+      return -1;
+    }
+    in.size = (UINT64)tlen;
+    in.blocks = fs->block_size / 512u;
+    if (ext4_extents_on(fs) != 0) {
+      in.flags = EXT4_INODE_FLAG_EXTENTS;
+      memset(eb, 0, sizeof(eb));
+      ext4_wr16(eb + 0, EXT4_EXTENT_MAGIC);
+      ext4_wr16(eb + 2, 1);   /* one extent */
+      ext4_wr16(eb + 4, 4);   /* room for four */
+      ext4_wr16(eb + 6, 0);   /* depth: a leaf */
+      ext4_wr32(eb + 12, 0);  /* first logical block */
+      ext4_wr16(eb + 16, 1);  /* length 1 */
+      ext4_wr16(eb + 18, (UINT16)(blk >> 32));
+      ext4_wr32(eb + 20, (UINT32)(blk & 0xFFFFFFFFu));
+      memcpy(in.i_block, eb, sizeof(in.i_block));
+    } else {
+      in.flags = 0u;
+      ext4_wr32(in.i_block, (UINT32)blk);
+    }
+    if (ext4_inode_write(fs, ino, &in) != 0) {
+      (void)ext4_free_block(fs, blk);
+      (void)ext4_free_inode(fs, ino);
+      return -1;
+    }
+  }
+  if (dir_add_entry(fs, dir_ino, name, ino, EXT4_FT_SYMLINK) != 0) {
+    (void)ext4_inode_truncate(fs, ino);
+    (void)ext4_free_inode(fs, ino);
+    return -1;
+  }
+  return 0;
+}
+
+UINT32 ext4_mkdir(ext4_fs_t *fs, UINT32 dir_ino, const char *name) {  UINT32       ino = 0;
   UINT64       blk = 0;
   ext4_inode_t in;
   UINT8        eb[60];

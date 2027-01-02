@@ -74,7 +74,32 @@ static INT64 nv_write(vfs_fs_t *fs, UINT32 ino, UINT64 off, const void *buf,
 }
 
 static int nv_stat(vfs_fs_t *fs, UINT32 ino, UINT64 *size, UINT16 *mode) {
-  return novusfs_stat((novusfs_fs_t *)fs->ctx, ino, size, mode);
+  UINT16 raw = 0u;
+  int    rc;
+
+  rc = novusfs_stat((novusfs_fs_t *)fs->ctx, ino, size, mode != NULL ? &raw : NULL);
+  if (rc != 0) {
+    return rc;
+  }
+  if (mode != NULL) {
+    /* Free (or otherwise unknown) mode bytes must not masquerade as a
+     * regular file: vfs_truncate and friends use mode != VFS_MODE_FILE to
+     * refuse stale inode numbers. */
+    *mode = raw == NOVUSFS_IDIR ? VFS_MODE_DIR :
+            raw == NOVUSFS_ILNK ? VFS_MODE_LINK :
+            raw == NOVUSFS_IFILE ? VFS_MODE_FILE : 0u;
+  }
+  return 0;
+}
+
+static int nv_symlink(vfs_fs_t *fs, UINT32 dir, const char *name,
+                      const char *target) {
+  if (nv_boot_archive(fs, dir, name)) return -1;
+  return novusfs_symlink((novusfs_fs_t *)fs->ctx, dir, name, target);
+}
+
+static int nv_readlink(vfs_fs_t *fs, UINT32 ino, char *buf, UINT32 cap) {
+  return novusfs_readlink((novusfs_fs_t *)fs->ctx, ino, buf, cap);
 }
 
 static int nv_readdir(vfs_fs_t *fs, UINT32 dir, vfs_readdir_cb cb, void *arg) {
@@ -143,6 +168,8 @@ void vfs_novusfs_init(vfs_fs_t *v, novusfs_fs_t *n) {
   v->rename = nv_rename;
   v->trunc = nv_trunc;
   v->statfs = nv_statfs;
+  v->symlink = nv_symlink;
+  v->readlink = nv_readlink;
   v->persistent = (UINT8)(novusfs_root_persistent() ? 1u : 0u);
 }
 
@@ -221,65 +248,160 @@ UINT32 vfs_lookup_path(vfs_fs_t *fs, const char *path) {
    * out of one. VFS_MAX_DEPTH covers every path that fits VFS_PATH_MAX: a
    * component costs at least one character plus its separator. */
   UINT32       stack[VFS_MAX_DEPTH];
-  UINT32       depth = 1u;
+  UINT32       depth;
   UINT32       cur;
   const char  *p;
+  char         work[VFS_PATH_MAX];
+  char         target[VFS_SYMLINK_MAX + 1u];
+  UINT32       hops = 0u;
+  UINTN        wlen = 0u;
 
   if (fs == NULL || path == NULL) {
     return 0;
   }
-  cur = fs->root;
-  stack[0] = cur;
-  p = path;
-  if (*p == '/') {
-    cur = fs->root;
-    p++;
-  }
-  while (*p != '\0') {
-    char  comp[VFS_NAME_MAX + 1u];
-    UINTN n = 0;
-
-    while (*p != '\0' && *p != '/') {
-      if (n >= VFS_NAME_MAX) {
-        return 0; /* over-long component: not a name this VFS can hold */
-      }
-      comp[n++] = *p;
-      p++;
+  while (path[wlen] != '\0') {
+    if (wlen + 1u >= sizeof(work)) {
+      return 0;
     }
-    comp[n] = '\0';
+    work[wlen] = path[wlen];
+    wlen++;
+  }
+  work[wlen] = '\0';
+
+  for (;;) {
+    char   acc[VFS_PATH_MAX];
+    UINTN  alen = 1u;
+
+    acc[0] = '/';
+    acc[1] = '\0';
+    cur = fs->root;
+    stack[0] = cur;
+    depth = 1u;
+    p = work;
     if (*p == '/') {
       p++;
     }
-    if (n == 0) {
-      continue;
-    }
-    /* "." and ".." are the shape of the tree, not entries a back end owes us.
-     * Looking them up meant the answer depended on whether the medium carries
-     * those records: NovusFS, ext4 and NTFS write them, a FAT/exFAT root has
-     * no ".." at all (and ISO9660 spells it 0x2A), so "/disk/.." walked up on
-     * one volume and answered "no such directory" on the next. Resolve them
-     * here, from the walk itself; ".." at the root stays at the root, the way
-     * a mount point hides the directory it was mounted over. */
-    if (n == 1u && comp[0] == '.') {
-      continue;
-    }
-    if (n == 2u && comp[0] == '.' && comp[1] == '.') {
-      if (depth > 1u) {
-        depth--;
+    while (*p != '\0') {
+      char  comp[VFS_NAME_MAX + 1u];
+      UINTN n = 0;
+      UINTN parent_len;
+
+      while (*p == '/') {
+        p++;
       }
-      cur = stack[depth - 1u];
-      continue;
+      if (*p == '\0') {
+        break;
+      }
+      while (*p != '\0' && *p != '/') {
+        if (n >= VFS_NAME_MAX) {
+          return 0; /* over-long component: not a name this VFS can hold */
+        }
+        comp[n++] = *p;
+        p++;
+      }
+      comp[n] = '\0';
+      if (n == 1u && comp[0] == '.') {
+        continue;
+      }
+      if (n == 2u && comp[0] == '.' && comp[1] == '.') {
+        if (depth > 1u) {
+          depth--;
+        }
+        cur = stack[depth - 1u];
+        if (alen > 1u) {
+          while (alen > 1u && acc[alen - 1u] != '/') {
+            alen--;
+          }
+          if (alen > 1u) {
+            alen--;
+          }
+        }
+        acc[alen] = '\0';
+        continue;
+      }
+      parent_len = alen;
+      if (alen > 1u) {
+        if (alen + 1u >= sizeof(acc)) {
+          return 0;
+        }
+        acc[alen++] = '/';
+      }
+      if (alen + n >= sizeof(acc)) {
+        return 0;
+      }
+      memcpy(acc + alen, comp, n);
+      alen += n;
+      acc[alen] = '\0';
+
+      cur = fs->lookup(fs, cur, comp);
+      if (cur == 0) {
+        return 0;
+      }
+      if (fs->stat != NULL && fs->readlink != NULL) {
+        UINT64 size = 0;
+        UINT16 mode = 0;
+
+        if (fs->stat(fs, cur, &size, &mode) == 0 && mode == VFS_MODE_LINK) {
+          char   next[VFS_PATH_MAX];
+          UINTN  nl = 0u;
+          int    rc;
+
+          (void)size;
+          if (hops >= 8u) {
+            return 0; /* symlink loop or an unreasonable chain */
+          }
+          hops++;
+          rc = fs->readlink(fs, cur, target, VFS_SYMLINK_MAX);
+          if (rc <= 0 || rc > (int)VFS_SYMLINK_MAX) {
+            return 0;
+          }
+          target[rc] = '\0';
+          while (*p == '/') {
+            p++;
+          }
+          if (target[0] == '/') {
+            for (UINTN i = 0u; i < (UINTN)rc; i++) {
+              if (nl + 1u >= sizeof(next)) return 0;
+              next[nl++] = target[i];
+            }
+          } else {
+            for (UINTN i = 0u; i < parent_len; i++) {
+              if (nl + 1u >= sizeof(next)) return 0;
+              next[nl++] = acc[i];
+            }
+            if (nl == 0u || next[nl - 1u] != '/') {
+              if (nl + 1u >= sizeof(next)) return 0;
+              next[nl++] = '/';
+            }
+            for (UINTN i = 0u; i < (UINTN)rc; i++) {
+              if (nl + 1u >= sizeof(next)) return 0;
+              next[nl++] = target[i];
+            }
+          }
+          if (*p != '\0') {
+            if (nl == 0u || next[nl - 1u] != '/') {
+              if (nl + 1u >= sizeof(next)) return 0;
+              next[nl++] = '/';
+            }
+            while (*p != '\0') {
+              if (nl + 1u >= sizeof(next)) return 0;
+              next[nl++] = *p++;
+            }
+          }
+          next[nl] = '\0';
+          memcpy(work, next, nl + 1u);
+          goto restart;
+        }
+      }
+      if (depth >= VFS_MAX_DEPTH) {
+        return 0; /* deeper than any path VFS_PATH_MAX can name */
+      }
+      stack[depth++] = cur;
     }
-    cur = fs->lookup(fs, cur, comp);
-    if (cur == 0) {
-      return 0;
-    }
-    if (depth >= VFS_MAX_DEPTH) {
-      return 0; /* deeper than any path VFS_PATH_MAX can name */
-    }
-    stack[depth++] = cur;
+    return cur;
+  restart:
+    ;
   }
-  return cur;
 }
 
 int vfs_read_file(vfs_fs_t *fs, const char *path, void *buf, UINT32 len) {

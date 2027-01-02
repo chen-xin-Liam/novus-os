@@ -1368,6 +1368,42 @@ static int wr_rollback(ext4_fs_t *fs, const ext4_inode_t *old,
 
 /* ---- file data --------------------------------------------------------- */
 
+int ext4_readlink(ext4_fs_t *fs, UINT32 ino, char *buf, UINT32 cap) {
+  ext4_inode_t in;
+  UINT32       want;
+  INT64        n;
+
+  if (fs == NULL || buf == NULL || cap == 0u) {
+    return -1;
+  }
+  if (ext4_inode_read(fs, ino, &in) != 0) {
+    return -1;
+  }
+  if ((in.mode & 0xF000u) != 0xA000u) {
+    return -1;
+  }
+  if (in.size > 0xFFFFFFFFull) {
+    return -1;
+  }
+  want = (UINT32)in.size;
+  if (want > cap) {
+    want = cap;
+  }
+  if (want == 0u) {
+    return 0;
+  }
+  if ((in.mode & 0xF000u) == 0xA000u && in.size <= 60u && in.blocks == 0u) {
+    /* Fast symlink: i_block holds the target bytes, not block pointers. */
+    memcpy(buf, in.i_block, want);
+    return (int)want;
+  }
+  n = ext4_read(fs, ino, 0, buf, want);
+  if (n < 0 || n > (INT64)want) {
+    return -1;
+  }
+  return (int)n;
+}
+
 INT64 ext4_read(ext4_fs_t *fs, UINT32 ino, UINT64 off, void *buf, UINT32 len) {
   ext4_inode_t in;
   UINT8       *dst = (UINT8 *)buf;

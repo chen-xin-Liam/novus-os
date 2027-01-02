@@ -82,6 +82,7 @@
 #define NOVUSFS_IFREE 0u
 #define NOVUSFS_IFILE 1u
 #define NOVUSFS_IDIR  2u
+#define NOVUSFS_ILNK  3u
 
 #define NOVUSFS_ROOT_INO 1u
 
@@ -611,6 +612,17 @@ UINT32 novusfs_creat(novusfs_fs_t *fs, UINT32 dir_ino, const char *name);
 
 /* Create a directory; returns its inode number. */
 UINT32 novusfs_mkdir(novusfs_fs_t *fs, UINT32 dir_ino, const char *name);
+
+/* Create a symbolic link named `name` whose target bytes are `target`.
+ * The target is stored in the symlink inode's data blocks, so targets up to
+ * 255 bytes survive without touching the fixed 128-byte inode. Returns 0 on
+ * success and -1 on failure. */
+int novusfs_symlink(novusfs_fs_t *fs, UINT32 dir_ino, const char *name,
+                    const char *target);
+
+/* Copy up to `cap` bytes of a symlink's target into `buf`; returns the
+ * number of bytes copied (0..cap), or -1 when `ino` is not a symlink. */
+int novusfs_readlink(novusfs_fs_t *fs, UINT32 ino, char *buf, UINT32 cap);
 
 /* Remove one entry from a directory. */
 int novusfs_unlink(novusfs_fs_t *fs, UINT32 dir_ino, const char *name);

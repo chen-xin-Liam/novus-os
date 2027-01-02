@@ -108,6 +108,16 @@ struct Row {
     name: [u8; 57],
     size: u32,
     kind: u8,
+    /// The directory entry itself is a symbolic link (S_IFLNK), not the type
+    /// of whatever it points at. `kind` stays DIR/FILE so the existing icon
+    /// and sorting paths keep meaning, and link rows take their own branch.
+    link: bool,
+    /// Leading bytes of the stored link target (up to 63 UTF-8 bytes) plus the
+    /// byte length; the full target is re-read when the link is opened/copied.
+    target: [u8; 64],
+    tlen: u8,
+    /// Following the link failed: target missing (dangling) or a loop.
+    dangling: bool,
 }
 
 impl Row {
@@ -118,6 +128,10 @@ impl Row {
             n += 1;
         }
         core::str::from_utf8(&self.name[..n]).unwrap_or("")
+    }
+
+    fn target(&self) -> &str {
+        core::str::from_utf8(&self.target[..self.tlen as usize]).unwrap_or("")
     }
 }
 
@@ -373,6 +387,10 @@ impl State {
                         name: [0; 57],
                         size: page.rec[i].size,
                         kind: page.rec[i].kind,
+                        link: false,
+                        target: [0; 64],
+                        tlen: 0,
+                        dangling: false,
                     };
                     row.name[..24].copy_from_slice(&page.rec[i].name);
                     self.rows[self.n] = row;
@@ -413,13 +431,19 @@ impl State {
                     name: [0; 57],
                     size: 0,
                     kind: if entry.mode == fs::MODE_DIR { 2 } else { 1 },
+                    link: entry.mode == fs::MODE_LINK,
+                    target: [0; 64],
+                    tlen: 0,
+                    dangling: false,
                 };
                 let len = fit_utf8(name.as_bytes(), row.name.len() - 1);
 
                 row.name[..len].copy_from_slice(&name.as_bytes()[..len]);
-                if row.kind != 2 {
-                    row.size = self.stat_child(name);
+                if row.kind != 2 || row.link {
+                    self.fill_child_meta(&mut row, name);
                 }
+                /* Even when the backend's readdir mode is generic, lstat in
+                 * fill_child_meta confirms whether this entry is a symlink. */
                 self.rows[self.n] = row;
                 self.n += 1;
             }
@@ -429,17 +453,30 @@ impl State {
         true
     }
 
-    fn stat_child(&self, name: &str) -> u32 {
+    /// Fill a disk row's size and symbolic-link metadata without ever
+    /// recursing through a link: lstat identifies the entry itself, readlink
+    /// captures the stored target, and stat is only used to mark it dangling.
+    fn fill_child_meta(&self, row: &mut Row, name: &str) {
         let mut p = [0u8; PATH_CAP];
-        let Some(len) = join(self.path(), name, &mut p) else {
-            return 0;
-        };
-        let Ok(full) = core::str::from_utf8(&p[..len]) else {
-            return 0;
-        };
-        match fs::stat(full) {
-            Some(st) => st.size.min(u32::MAX as u64) as u32,
-            None => 0,
+        let Some(len) = join(self.path(), name, &mut p) else { return };
+        let Ok(full) = core::str::from_utf8(&p[..len]) else { return };
+        let Some(ls) = fs::lstat(full) else { return };
+        if ls.mode == fs::MODE_LINK {
+            row.link = true;
+            row.size = ls.size.min(u32::MAX as u64) as u32;
+            let mut tbuf = [0u8; 256];
+            let n = fs::readlink(full, &mut tbuf);
+            if n > 0 {
+                let n = n as usize;
+                let m = fit_utf8(&tbuf[..n], row.target.len() - 1);
+                row.target[..m].copy_from_slice(&tbuf[..m]);
+                row.tlen = m as u8;
+            }
+            /* stat follows the link through the VFS resolver: None means the
+             * target is missing or the chain loops. */
+            row.dangling = fs::stat(full).is_none();
+        } else if !row.link {
+            row.size = ls.size.min(u32::MAX as u64) as u32;
         }
     }
 
@@ -567,6 +604,31 @@ impl State {
                 return;
             };
             let text = core::str::from_utf8(&path[..len]).unwrap_or("");
+            /* A symbolic link follows its target when opened: a link to a
+             * directory navigates into it, a dangling link explains itself,
+             * and a link to a file launches by the target's name/type while
+             * passing the link path (the kernel resolves it on open). */
+            let mut open_name = row.name();
+            let mut target_buf = [0u8; 256];
+            if row.link {
+                let n = fs::readlink(text, &mut target_buf);
+                if n > 0 {
+                    if let Ok(t) = core::str::from_utf8(&target_buf[..n as usize]) {
+                        open_name = t.rsplit('/').next().unwrap_or(t);
+                    }
+                }
+                match fs::stat(text) {
+                    None => {
+                        self.status = "符号链接目标不存在";
+                        return;
+                    }
+                    Some(st) if st.mode == fs::MODE_DIR => {
+                        self.go(View::disk_path(path, len), port);
+                        return;
+                    }
+                    Some(_) => {}
+                }
+            }
             if row.kind == fs::MODE_DIR as u8 {
                 self.go(View::disk_path(path, len), port);
                 return;
@@ -574,7 +636,7 @@ impl State {
             /* `.EXE` as well as `.exe`: a FAT stick from Windows lists
              * SETUP.EXE upper-case, and the bare ends_with(".exe") sent it to
              * "no program for this file". */
-            if openwith::is_exe(row.name()) {
+            if openwith::is_exe(open_name) {
                 self.status = if fs::pe32_exec(text) {
                     "已交给 WOW32 执行"
                 } else {
@@ -586,7 +648,7 @@ impl State {
              * spawn_name() carries only the app's name; if the viewer is
              * already up it drains the slot on its next idle poll and swaps the
              * picture, so the second double-click is not a no-op. */
-            if let Some(app) = openwith::app_for(row.name()) {
+            if let Some(app) = openwith::app_for(open_name) {
                 if app == openwith::PDFVIEWER {
                     self.status = if !launch::put(app, text.as_bytes()) {
                         "无法把路径交给 PDF 查看器"
@@ -1080,7 +1142,7 @@ impl State {
                  * 而不是覆盖。 */
                 let leaf = from.rsplit('/').next().unwrap_or(from);
                 if cmp_name(name, leaf) != core::cmp::Ordering::Equal
-                    && fs::stat(target_s).is_some()
+                    && fs::lstat(target_s).is_some()
                 {
                     self.status = fsmsg::rename_note(fsmsg::EEXIST);
                     return;
@@ -1096,7 +1158,7 @@ impl State {
                 true
             }
             MODAL_NEWFILE => {
-                if fs::stat(target_s).is_some() {
+                if fs::lstat(target_s).is_some() {
                     self.status = fsmsg::newfile_note(fsmsg::EEXIST);
                     return;
                 }
@@ -1239,7 +1301,7 @@ fn join(base: &str, name: &str, out: &mut [u8; PATH_CAP]) -> Option<usize> {
 /// Pick a free name in `dir`: "name", then "name (2)", "name (3)"...
 fn unique_dest(dir: &str, name: &str, out: &mut [u8; PATH_CAP]) -> Option<usize> {
     let mut len = join(dir, name, out)?;
-    if fs::stat(core::str::from_utf8(&out[..len]).unwrap_or("")).is_none() {
+    if fs::lstat(core::str::from_utf8(&out[..len]).unwrap_or("")).is_none() {
         return Some(len);
     }
     for n in 2u32..100u32 {
@@ -1249,7 +1311,7 @@ fn unique_dest(dir: &str, name: &str, out: &mut [u8; PATH_CAP]) -> Option<usize>
         };
         let nm = core::str::from_utf8(&name2[..m]).unwrap_or("");
         len = join(dir, nm, out)?;
-        if fs::stat(core::str::from_utf8(&out[..len]).unwrap_or("")).is_none() {
+        if fs::lstat(core::str::from_utf8(&out[..len]).unwrap_or("")).is_none() {
             return Some(len);
         }
     }
@@ -1311,6 +1373,19 @@ fn copy_tree(src: &str, dst: &str, depth: u8) -> bool {
     if depth > COPY_DEPTH {
         return false;
     }
+    /* A symlink is copied by recreating the link with the same stored target,
+     * never by following it: copying a link to a folder must not duplicate
+     * the whole target tree, and a dangling link still copies as a link. */
+    let Some(ls) = fs::lstat(src) else { return false };
+    if ls.mode == fs::MODE_LINK {
+        let mut target = [0u8; 256];
+        let n = fs::readlink(src, &mut target);
+        if n <= 0 {
+            return false;
+        }
+        let Ok(t) = core::str::from_utf8(&target[..n as usize]) else { return false };
+        return fs::symlink(t, dst) == 0;
+    }
     let Some(st) = fs::stat(src) else { return false };
     if st.mode != fs::MODE_DIR {
         return copy_file(src, dst);
@@ -1371,7 +1446,14 @@ fn delete_tree(path: &str, depth: u8) -> i64 {
     if depth > COPY_DEPTH {
         return -1;
     }
-    let Some(st) = fs::stat(path) else { return -1 };
+    /* lstat first: deleting a symlink removes only the link itself. Using
+     * stat here followed a link-to-folder and recursively erased everything
+     * inside the target. */
+    let Some(ls) = fs::lstat(path) else { return -1 };
+    if ls.mode == fs::MODE_LINK {
+        return fs::unlink_code(path);
+    }
+    let st = ls;
     if st.mode == fs::MODE_DIR {
         let Some(fd) = fs::opendir(path) else { return -1 };
         let mut code = 0;
@@ -1607,7 +1689,9 @@ fn nav_glyph(w: &mut wm::Win, x: i16, y: i16, id: u8, c: u32) {
 
 fn kind_label(st: &State, r: &Row) -> &'static str {
     if st.disk {
-        if r.kind == fs::MODE_DIR as u8 {
+        if r.link {
+            ui::l("符号链接", "Symbolic link")
+        } else if r.kind == fs::MODE_DIR as u8 {
             ui::l("文件夹", "Folder")
         } else if openwith::is_exe(r.name()) {
             ui::l("应用程序", "Application")
@@ -1647,12 +1731,33 @@ fn ext_in(name: &str, exts: &[&str]) -> bool {
     false
 }
 
+/// Type column text for one row. Symlinks show their target inline
+/// ("符号链接 → target") so the link and the file it points at are visibly
+/// different entries, and a dangling link says so.
+fn kind_buf<'a>(st: &State, r: &Row, buf: &'a mut ui::Buf) -> &'a str {
+    if st.disk && r.link {
+        buf.s(kind_label(st, r));
+        if r.tlen > 0 {
+            buf.s(" → ").s(r.target());
+        }
+        if r.dangling {
+            buf.s(ui::l("（目标不存在）", " (missing target)"));
+        }
+        buf.str()
+    } else {
+        kind_label(st, r)
+    }
+}
+
 fn is_video_name(name: &str) -> bool {
     ext_in(name, &["avi", "mjpeg", "mjpg"])
 }
 
 fn short_tag(st: &State, r: &Row) -> &'static str {
     if st.disk {
+        if r.link {
+            return "LNK";
+        }
         if r.kind == fs::MODE_DIR as u8 {
             return "DIR";
         }
@@ -1687,7 +1792,9 @@ fn short_tag(st: &State, r: &Row) -> &'static str {
 
 fn icon_color(st: &State, r: &Row) -> u32 {
     if st.disk {
-        if r.kind == fs::MODE_DIR as u8 {
+        if r.link {
+            if r.dangling { ui::danger() } else { ui::link_color() }
+        } else if r.kind == fs::MODE_DIR as u8 {
             ui::warn()
         } else if openwith::is_exe(r.name()) {
             ui::accent()
@@ -1711,7 +1818,7 @@ fn icon_color(st: &State, r: &Row) -> u32 {
 
 fn size_label<'a>(st: &State, r: &Row, buf: &'a mut [u8; 16]) -> &'a str {
     if st.disk {
-        if r.kind == fs::MODE_DIR as u8 {
+        if r.link || r.kind == fs::MODE_DIR as u8 {
             "—"
         } else {
             ui::fmt_size(r.size, buf)
@@ -2171,16 +2278,30 @@ fn draw_details(w: &mut wm::Win, st: &mut State, accent: u32) {
         }
         let ix = list_x() + ui::px(6);
         let iy = y + ui::px(4);
-        if st.disk && r.kind == fs::MODE_DIR as u8 {
+        if st.disk && r.link {
+            /* Link glyph: an outlined tile with a small chain/arrow mark,
+             * deliberately different from the folder and file shapes. */
+            let c = icon_color(st, &r);
+            w.round_frame(ix, iy, ui::px(15), ui::px(16), 2, c);
+            w.fill(ix + ui::px(3), iy + ui::px(7), ui::px(6), 2, c);
+            w.fill(ix + ui::px(9), iy + ui::px(4), 3, 3, c);
+            w.fill(ix + ui::px(10), iy + ui::px(8), 2, 2, c);
+        } else if st.disk && r.kind == fs::MODE_DIR as u8 {
             w.fill(ix, iy + 2, ui::px(7), ui::px(3), icon_color(st, &r));
             w.round_fill(ix, iy + 4, ui::px(16), ui::px(12), 2, icon_color(st, &r));
         } else {
             w.round_fill(ix, iy, ui::px(14), ui::px(16), 2, icon_color(st, &r));
             w.fill(ix + ui::px(4), iy + ui::px(6), ui::px(6), 2, ui::card_bg());
         }
-        w.text(name_x(), y + ui::px(5), ui::text(),
+        w.text(name_x(), y + ui::px(5),
+               if st.disk && r.link { icon_color(st, &r) } else { ui::text() },
                ui::fit(r.name(), type_x() - name_x() - 10));
-        w.text(type_x(), y + ui::px(5), ui::dim(), kind_label(st, &r));
+        {
+            let mut kb = ui::Buf::new();
+            let desc = kind_buf(st, &r, &mut kb);
+            let max_w = (size_r() - ui::px(64) - type_x()).max(40);
+            w.text(type_x(), y + ui::px(5), ui::dim(), ui::fit(desc, max_w));
+        }
         {
             let mut sb = [0u8; 16];
             let sz = size_label(st, &r, &mut sb);
@@ -2245,7 +2366,8 @@ fn draw_grid(w: &mut wm::Win, st: &mut State, accent: u32) {
             w.text(cx + (cell_w - ui::width(name)) / 2, cy + ui::px(48),
                    ui::text(), name);
             let mut sub = ui::Buf::new();
-            sub.s(kind_label(st, &r));
+            let mut kb = ui::Buf::new();
+            sub.s(kind_buf(st, &r, &mut kb));
             let mut sbuf = [0u8; 16];
             let sz = size_label(st, &r, &mut sbuf);
             if sz != "—" {
@@ -2263,7 +2385,7 @@ fn draw_modal(w: &mut wm::Win, st: &mut State, accent: u32) {
         return;
     }
     let mw = ui::px(390);
-    let mh = if st.modal == MODAL_PROPS { ui::px(190) } else { ui::px(160) };
+    let mh = if st.modal == MODAL_PROPS { ui::px(200) } else { ui::px(160) };
     let mx = (ui::cw() - mw) / 2;
     let my = (ui::ch() - mh) / 2;
 
@@ -2307,13 +2429,22 @@ fn draw_modal(w: &mut wm::Win, st: &mut State, accent: u32) {
             w.text(mx + ui::px(18), my + ui::px(64), ui::text(),
                    ui::fit(b.str(), mw - ui::px(36)));
             w.text(mx + ui::px(18), my + ui::px(86), ui::dim(),
-                   ui::l("文件夹会连同内容一起删除", "A folder is deleted with its contents"));
+                   if fs::lstat(core::str::from_utf8(&st.modal_path[..st.modal_path_len]).unwrap_or(""))
+                       .map(|s| s.mode == fs::MODE_LINK) == Some(true)
+                   {
+                       ui::l("只删除符号链接本身，不影响目标文件", "Removes only the link itself, not its target")
+                   } else {
+                       ui::l("文件夹会连同内容一起删除", "A folder is deleted with its contents")
+                   });
             w.text(mx + ui::px(18), my + ui::px(108), ui::line(),
                    ui::l("Enter 删除   ·   Esc 取消", "Enter delete   ·   Esc cancel"));
         }
         _ => {
             let path = core::str::from_utf8(&st.modal_path[..st.modal_path_len]).unwrap_or("");
-            let stt = fs::stat(path);
+            /* lstat: properties of a link describe the link itself (type,
+             * target, whether the target resolves), not the target file. */
+            let stt = fs::lstat(path);
+            let is_link = stt.map(|s| s.mode == fs::MODE_LINK) == Some(true);
             let mut b = ui::Buf::new();
 
             w.text(mx + ui::px(18), my + ui::px(58), ui::dim(), ui::l("路径", "Path"));
@@ -2321,21 +2452,43 @@ fn draw_modal(w: &mut wm::Win, st: &mut State, accent: u32) {
                    ui::fit(path, mw - ui::px(96)));
             w.text(mx + ui::px(18), my + ui::px(78), ui::dim(), ui::l("类型", "Type"));
             w.text(mx + ui::px(76), my + ui::px(78), ui::text(), match stt {
+                Some(s) if s.mode == fs::MODE_LINK => ui::l("符号链接", "Symbolic link"),
                 Some(s) if s.mode == fs::MODE_DIR => ui::l("文件夹", "Folder"),
                 Some(_) => ui::l("文件", "File"),
                 None => ui::l("不存在", "Missing"),
             });
-            w.text(mx + ui::px(18), my + ui::px(98), ui::dim(), ui::l("大小", "Size"));
-            if let Some(s) = stt {
-                if s.mode == fs::MODE_DIR {
-                    b.s("—");
+            if is_link {
+                let mut tb = [0u8; 256];
+                let n = fs::readlink(path, &mut tb);
+                let target = if n > 0 {
+                    core::str::from_utf8(&tb[..n as usize]).unwrap_or("")
                 } else {
-                    let mut sb = [0u8; 16];
-                    b.s(ui::fmt_size(s.size.min(u32::MAX as u64) as u32, &mut sb));
+                    ""
+                };
+                w.text(mx + ui::px(18), my + ui::px(98), ui::dim(), ui::l("目标", "Target"));
+                w.text(mx + ui::px(76), my + ui::px(98), ui::link_color(),
+                       ui::fit(target, mw - ui::px(96)));
+                w.text(mx + ui::px(18), my + ui::px(118), ui::dim(), ui::l("状态", "Status"));
+                if fs::stat(path).is_some() {
+                    w.text(mx + ui::px(76), my + ui::px(118), ui::good(),
+                           ui::l("目标有效", "Target resolves"));
+                } else {
+                    w.text(mx + ui::px(76), my + ui::px(118), ui::danger(),
+                           ui::l("目标不存在（悬空链接）", "Missing target (dangling)"));
                 }
+            } else {
+                w.text(mx + ui::px(18), my + ui::px(98), ui::dim(), ui::l("大小", "Size"));
+                if let Some(s) = stt {
+                    if s.mode == fs::MODE_DIR {
+                        b.s("—");
+                    } else {
+                        let mut sb = [0u8; 16];
+                        b.s(ui::fmt_size(s.size.min(u32::MAX as u64) as u32, &mut sb));
+                    }
+                }
+                w.text(mx + ui::px(76), my + ui::px(98), ui::text(), b.str());
             }
-            w.text(mx + ui::px(76), my + ui::px(98), ui::text(), b.str());
-            w.text(mx + ui::px(18), my + ui::px(132), ui::line(),
+            w.text(mx + ui::px(18), my + ui::px(150), ui::line(),
                    ui::l("Enter / Esc 关闭", "Enter / Esc close"));
         }
     }
@@ -2420,7 +2573,7 @@ pub extern "C" fn _start() -> ! {
         dir: start.dir,
         path,
         path_len: home.len(),
-        rows: [Row { name: [0; 57], size: 0, kind: 0 }; ROW_CAP],
+        rows: [Row { name: [0; 57], size: 0, kind: 0, link: false, target: [0; 64], tlen: 0, dangling: false }; ROW_CAP],
         n: 0,
         disp: [0; ROW_CAP],
         dn: 0,
