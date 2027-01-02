@@ -14,7 +14,7 @@ const CW: i16 = 460;
 const CH: i16 = 380;
 
 /* (启动名, 中文名, 英文名) */
-const APPS: [(&str, &str, &str); 43] = [
+const APPS: [(&str, &str, &str); 44] = [
     ("fileman", "文件管理器", "Files"),
     ("taskman", "任务管理器", "Task Manager"),
     ("settings", "设置", "Settings"),
@@ -58,6 +58,7 @@ const APPS: [(&str, &str, &str); 43] = [
     ("base64tool", "Base64 工具", "Base64 Tool"),
     ("timer", "倒计时", "Timer"),
     ("display", "显示设置", "Display"),
+    ("backup", "系统备份", "System Backup"),
 ];
 
 /* 子序列匹配：过滤词的字符按序出现在名字里即命中（大小写不敏感）。 */

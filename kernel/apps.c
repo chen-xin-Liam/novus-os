@@ -166,6 +166,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_display
     {"display", k_app_display, &k_app_display_len, &k_app_display_bss},
 #endif
+#ifdef NOVUS_APP_backup
+    {"backup", k_app_backup, &k_app_backup_len, &k_app_backup_bss},
+#endif
 #ifdef NOVUS_APP_snake
     {"snake", k_app_snake, &k_app_snake_len, &k_app_snake_bss},
 #endif
