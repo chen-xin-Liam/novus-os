@@ -939,6 +939,26 @@ static int ehci_attach_hid(ehci_hc_t *hc, UINT8 addr, UINT8 proto,
   return 0;
 }
 
+/* Read the SCSI write-protect bit (MODE SENSE(6) header byte 2 bit 7).
+ * A target that does not answer MODE SENSE is treated as writable. */
+static int ehci_media_readonly(ehci_dev_t *d) {
+  UINT8 cb[6];
+  UINT8 *b;
+
+  if (d == NULL || d->hc == NULL || d->hc->buf == NULL) {
+    return 0;
+  }
+  memset(cb, 0, sizeof(cb));
+  cb[0] = 0x1Au;
+  cb[2] = 0x3Fu;
+  cb[4] = 4u;
+  if (ehci_bot_cmd(d, cb, 6u, 1, 4u) != 0) {
+    return 0;
+  }
+  b = d->hc->buf + EHCI_BOUNCE_OFF;
+  return (b[2] & 0x80u) != 0u;
+}
+
 static int ehci_attach_storage(ehci_hc_t *hc, UINT8 addr, const ehci_cfg_t *c) {
   ehci_dev_t *d = ehci_dev_alloc(hc);
   ehci_disk_t *disk;
@@ -997,7 +1017,10 @@ static int ehci_attach_storage(ehci_hc_t *hc, UINT8 addr, const ehci_cfg_t *c) {
   disk->blk.name = disk->name;
   disk->blk.sector_count = sectors;
   disk->blk.block_size = bs;
-  disk->blk.flags = BLKDEV_FLAG_REMOVABLE;
+  disk->blk.flags = BLKDEV_FLAG_REMOVABLE | BLKDEV_FLAG_USB |
+                    (ehci_media_readonly(disk->dev) != 0
+                         ? BLKDEV_FLAG_READONLY
+                         : 0u);
   disk->blk.ctx = disk;
   disk->blk.read = ehci_disk_read;
   disk->blk.write = ehci_disk_write;

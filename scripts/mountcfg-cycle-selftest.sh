@@ -7,6 +7,7 @@ mkdir -p build/tests
     -Ifs/ext4 -Ifs/ntfs -Ifs/iso9660 \
     -O2 -ffreestanding -fno-builtin -Wall -Wextra -Werror \
     -DCONFIG_BIOS_BOOT=0 scripts/mountcfg-cycle-selftest.c kernel/mountcfg.c \
+    kernel/media_event.c \
     fs/vfs_mount.c \
     -o build/tests/mountcfg-cycle-selftest
 build/tests/mountcfg-cycle-selftest

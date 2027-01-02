@@ -33,6 +33,7 @@
 #include "novus/usb.h"
 #include "nwm_proto.h"
 #include "power.h"
+#include "mountcfg.h"
 #if CONFIG_NOVUS_DWM
 #include <stddef.h>
 #include "vidmem.h"
@@ -1263,6 +1264,7 @@ static void compose(nd_rect_t clip) {
   /* The shell's overlay layer (start menu, IME popup) goes above the
    * client windows, the way a start menu does on a real desktop. */
   ng_render_overlay(clip);
+  nd_demo_paint_overlay(clip);
   nd_surface_reset_clip(dst);
 
   /* Top-right HUD with the display-list totals the WM is holding. The status
@@ -3829,6 +3831,7 @@ void nwm_tick(void) {
   if (++g_housekeeping_ticks >= NWM_HOUSEKEEPING_EVERY) {
     g_housekeeping_ticks = 0u;
     usb_housekeeping();
+    mountcfg_poll();
   }
   if (g_sh_req || g_sh_phase != 0u) {
     nd_event_t drop;
@@ -4034,6 +4037,7 @@ static void compose_shutdown_frame(UINT8 veil) {
     paint_window(&g_wins[g_z[i]], clip);
   }
   ng_render_overlay(clip);
+  nd_demo_paint_overlay(clip);
   if (veil != 0u) {
     nd_blend_rect(dst, clip, ND_RGB(0, 0, 0), veil);
   }
