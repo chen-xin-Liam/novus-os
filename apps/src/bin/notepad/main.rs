@@ -811,9 +811,9 @@ pub extern "C" fn _start() -> ! {
                     if m.kind == wm::MOUSE_WHEEL =>
                 {
                     let step = m.wheel as i32;
-                    if step < 0 && st.scroll > 0 {
+                    if step > 0 && st.scroll > 0 {
                         st.scroll -= 1;
-                    } else if step > 0 && st.scroll + 1 < st.count_lines() {
+                    } else if step < 0 && st.scroll + 1 < st.count_lines() {
                         st.scroll += 1;
                     }
                     redraw = true;

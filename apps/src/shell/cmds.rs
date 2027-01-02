@@ -81,6 +81,9 @@ use super::letcmd::cmd_let;
 use super::getopts::cmd_getopts;
 use super::numfmt::cmd_numfmt;
 use super::xargs::cmd_xargs;
+use super::archive_cli::{
+    cmd_7z, cmd_extract, cmd_tar, cmd_un7z, cmd_unrar, cmd_untar, cmd_unzip,
+};
 use super::update::cmd_update;
 use super::wcwidth::width as wcwidth;
 use super::search::{cmd_find, cmd_grep};
@@ -18318,6 +18321,13 @@ fn cmd_getconf(_shell: &mut Shell, cmd: &Cmd, _stdin: &mut Stdin, out: &mut dyn 
 }
 
 const BUILTINS: &[(&str, Bfn)] = &[
+    ("unzip", cmd_unzip),
+    ("unrar", cmd_unrar),
+    ("7z", cmd_7z),
+    ("un7z", cmd_un7z),
+    ("tar", cmd_tar),
+    ("untar", cmd_untar),
+    ("extract", cmd_extract),
     ("cc", cmd_cc),
     ("c++", cmd_cc),
     ("gcc", cmd_cc),
