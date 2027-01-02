@@ -27,15 +27,20 @@
 #include "../fs/vfs.h"
 #include "../fs/vfs_mount.h"
 
-#define WIN32_REG_MAX_ENTRIES 16u
-#define WIN32_REG_KEY_LEN     48u
-#define WIN32_REG_VALUE_LEN   40u
-#define WIN32_REG_DATA_LEN    72u
+#define WIN32_REG_MAX_ENTRIES 64u
+#define WIN32_REG_KEY_LEN     96u
+#define WIN32_REG_VALUE_LEN   64u
+#define WIN32_REG_DATA_LEN    256u
 #define WIN32_REG_MAGIC       0x4752564Eu /* 'NVRG' little-endian */
-#define WIN32_REG_VERSION     1u
+#define WIN32_REG_VERSION     2u
 #define WIN32_REG_PATH        NVUS_REGISTRY_FILE
 
-#define WIN32_KEY_MAX 8u
+#define WIN32_REG_MAX_ENTRIES_V1 16u
+#define WIN32_REG_KEY_LEN_V1     48u
+#define WIN32_REG_VALUE_LEN_V1   40u
+#define WIN32_REG_DATA_LEN_V1    72u
+
+#define WIN32_KEY_MAX 32u
 #define WIN32_KEY_BASE 0x1000ULL
 
 #define WIN32_HKEY_CURRENT_USER  0x80000001ULL
@@ -76,20 +81,53 @@ typedef struct {
 typedef struct {
   UINT8  used;
   UINT64 owner;
-  char   path[72];
+  char   path[WIN32_REG_KEY_LEN + 16u];
 } win32_key_t;
 
-_Static_assert(sizeof(win32_reg_entry_t) == 168u, "registry ABI drift");
-_Static_assert(sizeof(win32_reg_file_t) == 2704u, "registry file ABI drift");
+/* Version 1 of the on-disk registry (16 entries) stays laid out here so an
+ * existing volume is migrated in place instead of silently discarded. */
+typedef struct {
+  char   key[WIN32_REG_KEY_LEN_V1];
+  char   value[WIN32_REG_VALUE_LEN_V1];
+  UINT32 type;
+  UINT32 len;
+  UINT8  data[WIN32_REG_DATA_LEN_V1];
+} win32_reg_entry_v1_t;
+
+typedef struct {
+  UINT32 magic;
+  UINT32 version;
+  UINT32 count;
+  UINT32 pad;
+  win32_reg_entry_v1_t e[WIN32_REG_MAX_ENTRIES_V1];
+} win32_reg_file_v1_t;
+
+_Static_assert(sizeof(win32_reg_entry_t) == 424u, "registry ABI drift");
+_Static_assert(sizeof(win32_reg_file_t) == 27152u, "registry file ABI drift");
+_Static_assert(sizeof(win32_reg_entry_v1_t) == 168u, "registry v1 ABI drift");
+_Static_assert(sizeof(win32_reg_file_v1_t) == 2704u, "registry v1 file ABI drift");
+
+static win32_reg_file_v1_t g_reg_v1;
 
 static void win32_mem_owner_exit(UINT64 pid);
 static void win32_gui_owner_exit(UINT64 pid);
 static void win32_cwd_owner_exit(UINT64 pid);
+static void win32_sync_owner_exit(UINT64 pid);
 static UINT64 win32_builtin_handle(const char *name);
 static const char *win32_builtin_dll_name(UINT32 index);
 static void win32_api_ext(task_t *t, trap_frame_t *f, UINT32 api);
 static void api_get_module_handle_a(trap_frame_t *f);
 static void win32_display_path(const char *vfs, char *out, UINT32 cap);
+static int win32_path_wide(task_t *t, UINT64 va, char *out, UINT32 cap);
+static UINT32 win32_utf8_to_wide(const char *s, UINT32 sn, UINT16 *out,
+                                 UINT32 wcap);
+static UINT32 win32_wide_to_utf8(const UINT16 *w, UINT32 wn, char *out,
+                                 UINT32 cap);
+static int win32_read_wide_utf8(task_t *t, UINT64 va, char *out, UINT32 cap);
+static int win32_write_wide_utf8(task_t *t, UINT64 va, const char *s,
+                                 UINT32 cap_wchars, UINT32 *out_chars);
+static UINT64 win32_put_scratch(task_t *t, const char *s);
+static UINT64 win32_put_scratch2(task_t *t, const char *s);
 
 static win32_reg_file_t g_reg;
 static win32_key_t      g_keys[WIN32_KEY_MAX];
@@ -456,6 +494,102 @@ enum {
   WIN32_API_CRT_SET_APP_TYPE,
   WIN32_API_CRT_SET_USERMATHERR,
   WIN32_API_CRT_AMSG_EXIT,
+  /* Twenty-third block: registry v2. Wider limits, Unicode names, creation and
+   * enumeration. Installers open and enumerate keys, not just read one seed
+   * value, so the flat table grew from 16 to 64 entries and 256-byte data. */
+  WIN32_API_REG_OPEN_KEY_EX_W,
+  WIN32_API_REG_CREATE_KEY_EX_A,
+  WIN32_API_REG_CREATE_KEY_EX_W,
+  WIN32_API_REG_QUERY_VALUE_EX_W,
+  WIN32_API_REG_SET_VALUE_EX_W,
+  WIN32_API_REG_DELETE_KEY_A,
+  WIN32_API_REG_DELETE_KEY_W,
+  WIN32_API_REG_DELETE_VALUE_A,
+  WIN32_API_REG_DELETE_VALUE_W,
+  WIN32_API_REG_ENUM_KEY_EX_A,
+  WIN32_API_REG_ENUM_KEY_EX_W,
+  WIN32_API_REG_ENUM_VALUE_A,
+  WIN32_API_REG_ENUM_VALUE_W,
+  WIN32_API_REG_QUERY_INFO_KEY_A,
+  WIN32_API_REG_QUERY_INFO_KEY_W,
+  WIN32_API_REG_FLUSH_KEY,
+  /* Twenty-fourth block: Unicode file-system surface. FindFirstFileW used to
+   * be a deliberate stub; these calls complete the W half and the Ex/file
+   * management entry points that installers and modern Win32 programs use. */
+  WIN32_API_FIND_NEXT_FILE_W,
+  WIN32_API_FIND_FIRST_FILE_EX_A,
+  WIN32_API_FIND_FIRST_FILE_EX_W,
+  WIN32_API_DELETE_FILE_W,
+  WIN32_API_CREATE_DIRECTORY_W,
+  WIN32_API_REMOVE_DIRECTORY_W,
+  WIN32_API_MOVE_FILE_W,
+  WIN32_API_COPY_FILE_W,
+  WIN32_API_MOVE_FILE_EX_A,
+  WIN32_API_MOVE_FILE_EX_W,
+  WIN32_API_COPY_FILE_EX_W,
+  WIN32_API_GET_CURRENT_DIRECTORY_W,
+  WIN32_API_SET_CURRENT_DIRECTORY_W,
+  WIN32_API_GET_FULL_PATH_NAME_W,
+  WIN32_API_GET_FILE_ATTRIBUTES_EX_A,
+  WIN32_API_GET_FILE_ATTRIBUTES_EX_W,
+  WIN32_API_SET_FILE_ATTRIBUTES_A,
+  WIN32_API_SET_FILE_ATTRIBUTES_W,
+  WIN32_API_GET_TEMP_FILE_NAME_A,
+  WIN32_API_GET_TEMP_FILE_NAME_W,
+  WIN32_API_GET_DISK_FREE_SPACE_EX_W,
+  /* Twenty-fifth block: synchronization primitives. The layer is still
+   * single-threaded, so an unsignaled wait reports a timeout instead of
+   * parking forever; signaled events, mutexes and semaphores work and let
+   * serial initialization code run. */
+  WIN32_API_CREATE_EVENT_A,
+  WIN32_API_CREATE_EVENT_W,
+  WIN32_API_SET_EVENT,
+  WIN32_API_RESET_EVENT,
+  WIN32_API_WAIT_FOR_SINGLE_OBJECT,
+  WIN32_API_WAIT_FOR_SINGLE_OBJECT_EX,
+  WIN32_API_CREATE_MUTEX_A,
+  WIN32_API_CREATE_MUTEX_W,
+  WIN32_API_RELEASE_MUTEX,
+  WIN32_API_CREATE_SEMAPHORE_A,
+  WIN32_API_CREATE_SEMAPHORE_W,
+  WIN32_API_RELEASE_SEMAPHORE,
+  WIN32_API_WAIT_FOR_MULTIPLE_OBJECTS,
+  WIN32_API_GET_EXIT_CODE_PROCESS,
+  /* Twenty-sixth block: system information and environment strings in the
+   * Unicode forms programs actually link against. */
+  WIN32_API_GET_VERSION_EX_W,
+  WIN32_API_GET_NATIVE_SYSTEM_INFO,
+  WIN32_API_IS_PROCESSOR_FEATURE_PRESENT,
+  WIN32_API_GET_SYSTEM_TIME_PRECISE_AS_FILE_TIME,
+  WIN32_API_GET_STARTUP_INFO_A,
+  WIN32_API_GET_STARTUP_INFO_W,
+  WIN32_API_GET_ENVIRONMENT_STRINGS_A,
+  WIN32_API_GET_ENVIRONMENT_STRINGS_W,
+  WIN32_API_FREE_ENVIRONMENT_STRINGS_A,
+  WIN32_API_FREE_ENVIRONMENT_STRINGS_W,
+  WIN32_API_EXPAND_ENVIRONMENT_STRINGS_A,
+  WIN32_API_EXPAND_ENVIRONMENT_STRINGS_W,
+  WIN32_API_GET_USER_NAME_W,
+  WIN32_API_GET_COMPUTER_NAME_W,
+  WIN32_API_GET_CP_INFO,
+  /* Twenty-seventh block: shell and shlwapi path helpers plus the remaining
+   * string helpers. Small but widely imported by GUI programs and setup
+   * bootstraps. */
+  WIN32_API_COMMAND_LINE_TO_ARGV_W,
+  WIN32_API_SHELL_EXECUTE_W,
+  WIN32_API_PATH_FILE_EXISTS_W,
+  WIN32_API_PATH_IS_DIRECTORY_W,
+  WIN32_API_PATH_REMOVE_FILE_SPEC_W,
+  WIN32_API_PATH_FIND_FILE_NAME_W,
+  WIN32_API_PATH_COMBINE_W,
+  WIN32_API_PATH_STRIP_PATH_W,
+  WIN32_API_PATH_APPEND_W,
+  WIN32_API_PATH_ADD_EXTENSION_W,
+  WIN32_API_LSTR_CMP_W,
+  WIN32_API_LSTR_CMPI_W,
+  WIN32_API_LSTR_CAT_W,
+  WIN32_API_LSTR_CPY_N_A,
+  WIN32_API_LSTR_CPY_N_W,
 };
 
 typedef struct {
@@ -784,6 +918,92 @@ static const win32_api_t g_api[] = {
     {"msvcrt.dll", "_set_invalid_parameter_handler", WIN32_API_CRT_INVALID_PARAMETER_HANDLER},
     {"msvcrt.dll", "_set_se_translator", WIN32_API_CRT_INVALID_PARAMETER_HANDLER},
     {"msvcrt.dll", "_XcptFilter", WIN32_API_CRT_XCPT_FILTER},
+    /* Twenty-third block: registry v2. */
+    {"advapi32.dll", "RegOpenKeyExW", WIN32_API_REG_OPEN_KEY_EX_W},
+    {"advapi32.dll", "RegCreateKeyExA", WIN32_API_REG_CREATE_KEY_EX_A},
+    {"advapi32.dll", "RegCreateKeyExW", WIN32_API_REG_CREATE_KEY_EX_W},
+    {"advapi32.dll", "RegQueryValueExW", WIN32_API_REG_QUERY_VALUE_EX_W},
+    {"advapi32.dll", "RegSetValueExW", WIN32_API_REG_SET_VALUE_EX_W},
+    {"advapi32.dll", "RegDeleteKeyA", WIN32_API_REG_DELETE_KEY_A},
+    {"advapi32.dll", "RegDeleteKeyW", WIN32_API_REG_DELETE_KEY_W},
+    {"advapi32.dll", "RegDeleteValueA", WIN32_API_REG_DELETE_VALUE_A},
+    {"advapi32.dll", "RegDeleteValueW", WIN32_API_REG_DELETE_VALUE_W},
+    {"advapi32.dll", "RegEnumKeyExA", WIN32_API_REG_ENUM_KEY_EX_A},
+    {"advapi32.dll", "RegEnumKeyExW", WIN32_API_REG_ENUM_KEY_EX_W},
+    {"advapi32.dll", "RegEnumValueA", WIN32_API_REG_ENUM_VALUE_A},
+    {"advapi32.dll", "RegEnumValueW", WIN32_API_REG_ENUM_VALUE_W},
+    {"advapi32.dll", "RegQueryInfoKeyA", WIN32_API_REG_QUERY_INFO_KEY_A},
+    {"advapi32.dll", "RegQueryInfoKeyW", WIN32_API_REG_QUERY_INFO_KEY_W},
+    {"advapi32.dll", "RegFlushKey", WIN32_API_REG_FLUSH_KEY},
+    /* Twenty-fourth block: Unicode file system. */
+    {"kernel32.dll", "FindNextFileW", WIN32_API_FIND_NEXT_FILE_W},
+    {"kernel32.dll", "FindFirstFileExA", WIN32_API_FIND_FIRST_FILE_EX_A},
+    {"kernel32.dll", "FindFirstFileExW", WIN32_API_FIND_FIRST_FILE_EX_W},
+    {"kernel32.dll", "DeleteFileW", WIN32_API_DELETE_FILE_W},
+    {"kernel32.dll", "CreateDirectoryW", WIN32_API_CREATE_DIRECTORY_W},
+    {"kernel32.dll", "RemoveDirectoryW", WIN32_API_REMOVE_DIRECTORY_W},
+    {"kernel32.dll", "MoveFileW", WIN32_API_MOVE_FILE_W},
+    {"kernel32.dll", "CopyFileW", WIN32_API_COPY_FILE_W},
+    {"kernel32.dll", "MoveFileExA", WIN32_API_MOVE_FILE_EX_A},
+    {"kernel32.dll", "MoveFileExW", WIN32_API_MOVE_FILE_EX_W},
+    {"kernel32.dll", "CopyFileExW", WIN32_API_COPY_FILE_EX_W},
+    {"kernel32.dll", "GetCurrentDirectoryW", WIN32_API_GET_CURRENT_DIRECTORY_W},
+    {"kernel32.dll", "SetCurrentDirectoryW", WIN32_API_SET_CURRENT_DIRECTORY_W},
+    {"kernel32.dll", "GetFullPathNameW", WIN32_API_GET_FULL_PATH_NAME_W},
+    {"kernel32.dll", "GetFileAttributesExA", WIN32_API_GET_FILE_ATTRIBUTES_EX_A},
+    {"kernel32.dll", "GetFileAttributesExW", WIN32_API_GET_FILE_ATTRIBUTES_EX_W},
+    {"kernel32.dll", "SetFileAttributesA", WIN32_API_SET_FILE_ATTRIBUTES_A},
+    {"kernel32.dll", "SetFileAttributesW", WIN32_API_SET_FILE_ATTRIBUTES_W},
+    {"kernel32.dll", "GetTempFileNameA", WIN32_API_GET_TEMP_FILE_NAME_A},
+    {"kernel32.dll", "GetTempFileNameW", WIN32_API_GET_TEMP_FILE_NAME_W},
+    {"kernel32.dll", "GetDiskFreeSpaceExW", WIN32_API_GET_DISK_FREE_SPACE_EX_W},
+    /* Twenty-fifth block: synchronization. */
+    {"kernel32.dll", "CreateEventA", WIN32_API_CREATE_EVENT_A},
+    {"kernel32.dll", "CreateEventW", WIN32_API_CREATE_EVENT_W},
+    {"kernel32.dll", "SetEvent", WIN32_API_SET_EVENT},
+    {"kernel32.dll", "ResetEvent", WIN32_API_RESET_EVENT},
+    {"kernel32.dll", "WaitForSingleObject", WIN32_API_WAIT_FOR_SINGLE_OBJECT},
+    {"kernel32.dll", "WaitForSingleObjectEx", WIN32_API_WAIT_FOR_SINGLE_OBJECT_EX},
+    {"kernel32.dll", "CreateMutexA", WIN32_API_CREATE_MUTEX_A},
+    {"kernel32.dll", "CreateMutexW", WIN32_API_CREATE_MUTEX_W},
+    {"kernel32.dll", "ReleaseMutex", WIN32_API_RELEASE_MUTEX},
+    {"kernel32.dll", "CreateSemaphoreA", WIN32_API_CREATE_SEMAPHORE_A},
+    {"kernel32.dll", "CreateSemaphoreW", WIN32_API_CREATE_SEMAPHORE_W},
+    {"kernel32.dll", "ReleaseSemaphore", WIN32_API_RELEASE_SEMAPHORE},
+    {"kernel32.dll", "WaitForMultipleObjects", WIN32_API_WAIT_FOR_MULTIPLE_OBJECTS},
+    {"kernel32.dll", "GetExitCodeProcess", WIN32_API_GET_EXIT_CODE_PROCESS},
+    /* Twenty-sixth block: system information and environment strings. */
+    {"kernel32.dll", "GetVersionExW", WIN32_API_GET_VERSION_EX_W},
+    {"kernel32.dll", "GetNativeSystemInfo", WIN32_API_GET_NATIVE_SYSTEM_INFO},
+    {"kernel32.dll", "IsProcessorFeaturePresent", WIN32_API_IS_PROCESSOR_FEATURE_PRESENT},
+    {"kernel32.dll", "GetSystemTimePreciseAsFileTime", WIN32_API_GET_SYSTEM_TIME_PRECISE_AS_FILE_TIME},
+    {"kernel32.dll", "GetStartupInfoA", WIN32_API_GET_STARTUP_INFO_A},
+    {"kernel32.dll", "GetStartupInfoW", WIN32_API_GET_STARTUP_INFO_W},
+    {"kernel32.dll", "GetEnvironmentStringsA", WIN32_API_GET_ENVIRONMENT_STRINGS_A},
+    {"kernel32.dll", "GetEnvironmentStringsW", WIN32_API_GET_ENVIRONMENT_STRINGS_W},
+    {"kernel32.dll", "FreeEnvironmentStringsA", WIN32_API_FREE_ENVIRONMENT_STRINGS_A},
+    {"kernel32.dll", "FreeEnvironmentStringsW", WIN32_API_FREE_ENVIRONMENT_STRINGS_W},
+    {"kernel32.dll", "ExpandEnvironmentStringsA", WIN32_API_EXPAND_ENVIRONMENT_STRINGS_A},
+    {"kernel32.dll", "ExpandEnvironmentStringsW", WIN32_API_EXPAND_ENVIRONMENT_STRINGS_W},
+    {"kernel32.dll", "GetUserNameW", WIN32_API_GET_USER_NAME_W},
+    {"kernel32.dll", "GetComputerNameW", WIN32_API_GET_COMPUTER_NAME_W},
+    {"kernel32.dll", "GetCPInfo", WIN32_API_GET_CP_INFO},
+    /* Twenty-seventh block: shell, shlwapi and wide string helpers. */
+    {"shell32.dll", "CommandLineToArgvW", WIN32_API_COMMAND_LINE_TO_ARGV_W},
+    {"shell32.dll", "ShellExecuteW", WIN32_API_SHELL_EXECUTE_W},
+    {"shlwapi.dll", "PathFileExistsW", WIN32_API_PATH_FILE_EXISTS_W},
+    {"shlwapi.dll", "PathIsDirectoryW", WIN32_API_PATH_IS_DIRECTORY_W},
+    {"shlwapi.dll", "PathRemoveFileSpecW", WIN32_API_PATH_REMOVE_FILE_SPEC_W},
+    {"shlwapi.dll", "PathFindFileNameW", WIN32_API_PATH_FIND_FILE_NAME_W},
+    {"shlwapi.dll", "PathCombineW", WIN32_API_PATH_COMBINE_W},
+    {"shlwapi.dll", "PathStripPathW", WIN32_API_PATH_STRIP_PATH_W},
+    {"shlwapi.dll", "PathAppendW", WIN32_API_PATH_APPEND_W},
+    {"shlwapi.dll", "PathAddExtensionW", WIN32_API_PATH_ADD_EXTENSION_W},
+    {"kernel32.dll", "lstrcmpW", WIN32_API_LSTR_CMP_W},
+    {"kernel32.dll", "lstrcmpiW", WIN32_API_LSTR_CMPI_W},
+    {"kernel32.dll", "lstrcatW", WIN32_API_LSTR_CAT_W},
+    {"kernel32.dll", "lstrcpynA", WIN32_API_LSTR_CPY_N_A},
+    {"kernel32.dll", "lstrcpynW", WIN32_API_LSTR_CPY_N_W},
 };
 
 /* ---- small helpers ----------------------------------------------------- */
@@ -894,6 +1114,13 @@ static win32_reg_entry_t *reg_find(const char *key, const char *value) {
   return NULL;
 }
 
+/* A key created with RegCreateKeyExW but given no values yet is represented
+ * by an entry with an empty value name, REG_NONE type and zero size.  It
+ * keeps subkey enumeration and RegQueryInfoKey accurate for empty keys. */
+static int reg_is_placeholder(const win32_reg_entry_t *e) {
+  return e->type == 0u && e->value[0] == '\0' && e->len == 0u;
+}
+
 static win32_reg_entry_t *reg_alloc(const char *key, const char *value) {
   win32_reg_entry_t *e;
 
@@ -930,8 +1157,9 @@ static int reg_save(void) {
   return 0;
 }
 
-/* The file is accepted only at the exact size this build writes, so a
- * truncated or foreign file is ignored instead of half-loading. */
+/* The file is accepted at the exact size this build writes. A version 1 file
+ * (16 entries, shorter key/value/data fields) is migrated in memory and
+ * written back as version 2 so an existing volume keeps its values. */
 static int reg_load(void) {
   vfs_fs_t *fs = vfs_root();
   UINT32    ino;
@@ -942,8 +1170,42 @@ static int reg_load(void) {
     return -1;
   }
   ino = vfs_lookup_path(fs, WIN32_REG_PATH);
-  if (ino == 0 || fs->stat(fs, ino, &size, &mode) != 0 ||
-      size != (UINT64)sizeof(g_reg)) {
+  if (ino == 0 || fs->stat(fs, ino, &size, &mode) != 0) {
+    return -1;
+  }
+  if (size == (UINT64)sizeof(win32_reg_file_v1_t)) {
+    UINT32 i;
+    UINT32 n;
+
+    if (vfs_read_file(fs, WIN32_REG_PATH, &g_reg_v1,
+                      (UINT32)sizeof(g_reg_v1)) != 0 ||
+        g_reg_v1.magic != WIN32_REG_MAGIC || g_reg_v1.version != 1u ||
+        g_reg_v1.count > WIN32_REG_MAX_ENTRIES_V1) {
+      return -1;
+    }
+    memset(&g_reg, 0, sizeof(g_reg));
+    g_reg.magic = WIN32_REG_MAGIC;
+    g_reg.version = WIN32_REG_VERSION;
+    n = g_reg_v1.count;
+    for (i = 0; i < n; i++) {
+      win32_reg_entry_t *d = &g_reg.e[g_reg.count++];
+      const win32_reg_entry_v1_t *s = &g_reg_v1.e[i];
+      UINT32 dl = s->len;
+
+      if (dl > WIN32_REG_DATA_LEN_V1) {
+        dl = WIN32_REG_DATA_LEN_V1;
+      }
+      copy_text(d->key, sizeof(d->key), s->key);
+      copy_text(d->value, sizeof(d->value), s->value);
+      d->type = s->type;
+      d->len = dl;
+      memcpy(d->data, s->data, dl);
+    }
+    (void)reg_save();
+    kputs("[WIN32] registry: migrated v1 -> v2\n");
+    return 0;
+  }
+  if (size != (UINT64)sizeof(g_reg)) {
     return -1;
   }
   if (vfs_read_file(fs, WIN32_REG_PATH, &g_reg, (UINT32)sizeof(g_reg)) != 0) {
@@ -1035,6 +1297,7 @@ void win32_owner_exit(UINT64 pid) {
   win32_gui_owner_exit(pid);
   pe_dll_owner_exit(pid);
   win32_cwd_owner_exit(pid);
+  win32_sync_owner_exit(pid);
 }
 
 /* ---- key handles ------------------------------------------------------- */
@@ -1136,6 +1399,50 @@ typedef struct {
 
 static win32_alloc_t g_alloc[WIN32_HEAP_SLOTS];
 
+/* Released blocks keep their pages mapped, so the per-process arena cursor
+ * must never move backwards into a range that is still mapped.  A small
+ * high-water table remembers the next free VA for each live process. */
+#define WIN32_ARENA_PIDS 32u
+static UINT64 g_arena_pid[WIN32_ARENA_PIDS];
+static UINT64 g_arena_hi[WIN32_ARENA_PIDS];
+
+static void arena_note(UINT64 pid, UINT64 end) {
+  UINT32 i;
+  UINT32 free_slot = WIN32_ARENA_PIDS;
+
+  for (i = 0u; i < WIN32_ARENA_PIDS; i++) {
+    if (g_arena_pid[i] == pid) {
+      if (end > g_arena_hi[i]) g_arena_hi[i] = end;
+      return;
+    }
+    if (g_arena_pid[i] == 0u && free_slot == WIN32_ARENA_PIDS) free_slot = i;
+  }
+  if (free_slot < WIN32_ARENA_PIDS) {
+    g_arena_pid[free_slot] = pid;
+    g_arena_hi[free_slot] = end;
+  }
+}
+
+static UINT64 arena_high(UINT64 pid) {
+  UINT32 i;
+
+  for (i = 0u; i < WIN32_ARENA_PIDS; i++) {
+    if (g_arena_pid[i] == pid) return g_arena_hi[i];
+  }
+  return WIN32_HEAP_VA;
+}
+
+static void arena_forget(UINT64 pid) {
+  UINT32 i;
+
+  for (i = 0u; i < WIN32_ARENA_PIDS; i++) {
+    if (g_arena_pid[i] == pid) {
+      g_arena_pid[i] = 0u;
+      g_arena_hi[i] = WIN32_HEAP_VA;
+    }
+  }
+}
+
 static void win32_mem_owner_exit(UINT64 pid) {
   UINT32 i;
 
@@ -1144,6 +1451,7 @@ static void win32_mem_owner_exit(UINT64 pid) {
       memset(&g_alloc[i], 0, sizeof(g_alloc[i]));
     }
   }
+  arena_forget(pid);
 }
 
 static UINT64 round_page(UINT64 n) {
@@ -1154,7 +1462,7 @@ static UINT64 round_page(UINT64 n) {
  * already owns, so the range stays contiguous without a per-task cursor
  * that a restart would have to reset. */
 static UINT64 arena_next(UINT64 pid) {
-  UINT64 next = WIN32_HEAP_VA;
+  UINT64 next = arena_high(pid);
   UINT32 i;
 
   for (i = 0; i < WIN32_HEAP_SLOTS; i++) {
@@ -1202,6 +1510,7 @@ static win32_alloc_t *arena_carve(task_t *t, UINT64 bytes) {
       return NULL;
     }
   }
+  arena_note(t->pid, base + size);
   for (va = 0; va < WIN32_HEAP_SLOTS; va++) {
     if (!g_alloc[va].used) {
       slot = &g_alloc[va];
@@ -1360,7 +1669,7 @@ static void api_ticks(trap_frame_t *f, int wide) {
 
 static void api_reg_open(trap_frame_t *f) {
   task_t *t = sched_current();
-  char    path[72];
+  char    path[WIN32_REG_KEY_LEN + 16u];
   UINT64  out_va = 0;
   UINT64  handle = 0;
 
@@ -1386,7 +1695,7 @@ static void api_reg_open(trap_frame_t *f) {
 
 static void api_reg_query(trap_frame_t *f) {
   task_t *t = sched_current();
-  char    path[72];
+  char    path[WIN32_REG_KEY_LEN + 16u];
   char    name[WIN32_REG_VALUE_LEN];
   win32_reg_entry_t *e;
   UINT64  type_va = 0;
@@ -1429,7 +1738,10 @@ static void api_reg_query(trap_frame_t *f) {
       return;
     }
     if (cap < want) {
-      want = cap;
+      (void)user_copy(t->cr3, size_va, &e->len, 4u, 1);
+      t->win32_last_error = 234u; /* ERROR_MORE_DATA */
+      f->rax = 234u;
+      return;
     }
   }
   if (want != 0u && user_copy(t->cr3, data_va, e->data, want, 1) != 0) {
@@ -1445,7 +1757,7 @@ static void api_reg_query(trap_frame_t *f) {
 
 static void api_reg_set(trap_frame_t *f) {
   task_t *t = sched_current();
-  char    path[72];
+  char    path[WIN32_REG_KEY_LEN + 16u];
   char    name[WIN32_REG_VALUE_LEN];
   win32_reg_entry_t *e;
   UINT64  data_va = 0;
@@ -1492,6 +1804,558 @@ static void api_reg_close(trap_frame_t *f) {
   if (t != NULL) {
     key_close(t->pid, f->rdi);
   }
+  f->rax = WIN32_ERROR_SUCCESS;
+}
+
+/* ---- registry v2: Unicode, creation, deletion and enumeration -------- */
+
+/* True when `key` names `prefix` itself or a descendant of it. */
+static int reg_prefix_match(const char *key, const char *prefix) {
+  UINT32 i = 0u;
+
+  while (prefix[i] != '\0') {
+    if (key[i] != prefix[i]) {
+      return 0;
+    }
+    i++;
+  }
+  return key[i] == '\0' || key[i] == '\\';
+}
+
+static int reg_any_under(const char *path) {
+  UINT32 i;
+
+  for (i = 0u; i < g_reg.count && i < WIN32_REG_MAX_ENTRIES; i++) {
+    if (reg_prefix_match(g_reg.e[i].key, path)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int reg_delete_tree(const char *path) {
+  UINT32 i;
+  UINT32 w = 0u;
+  int    removed = 0;
+
+  for (i = 0u; i < g_reg.count && i < WIN32_REG_MAX_ENTRIES; i++) {
+    if (reg_prefix_match(g_reg.e[i].key, path)) {
+      removed = 1;
+      continue;
+    }
+    if (w != i) {
+      g_reg.e[w] = g_reg.e[i];
+    }
+    w++;
+  }
+  g_reg.count = w;
+  if (removed) {
+    (void)reg_save();
+  }
+  return removed;
+}
+
+/* Extract the next path component of entry `idx` under `path`. Returns 0
+ * when the entry is not a descendant with another component. */
+static int reg_subkey_component(const char *path, UINT32 idx, char *out,
+                                UINT32 cap) {
+  const char *k;
+  UINT32 plen = 0u;
+  UINT32 n = 0u;
+
+  if (idx >= g_reg.count || idx >= WIN32_REG_MAX_ENTRIES) {
+    return 0;
+  }
+  k = g_reg.e[idx].key;
+  while (path[plen] != '\0') {
+    if (k[plen] != path[plen]) {
+      return 0;
+    }
+    plen++;
+  }
+  if (k[plen] != '\\' || k[plen + 1u] == '\0') {
+    return 0;
+  }
+  k += plen + 1u;
+  while (k[n] != '\0' && k[n] != '\\' && n + 1u < cap) {
+    out[n] = k[n];
+    n++;
+  }
+  out[n] = '\0';
+  return n != 0u;
+}
+
+static void reg_enum_key_common(trap_frame_t *f, int wide) {
+  task_t *t = sched_current();
+  char    path[WIN32_REG_KEY_LEN + 16u];
+  char    comp[WIN32_REG_KEY_LEN];
+  char    prev[WIN32_REG_KEY_LEN];
+  UINT32  want_index = (UINT32)f->rdx;
+  UINT32  i, j;
+  UINT32  distinct = 0u;
+  int     found = 0;
+  UINT32  required;
+  UINT32  cap = 0u;
+  UINT32  nlen = 0u;
+
+  if (t == NULL || key_path(t->cr3, f->rdi, 0, path, sizeof(path)) != 0) {
+    f->rax = WIN32_ERROR_INVALID_PARAM;
+    return;
+  }
+  for (i = 0u; i < g_reg.count && i < WIN32_REG_MAX_ENTRIES; i++) {
+    if (!reg_subkey_component(path, i, comp, sizeof(comp))) {
+      continue;
+    }
+    for (j = 0u; j < i; j++) {
+      if (reg_subkey_component(path, j, prev, sizeof(prev)) &&
+          text_equal(prev, comp)) {
+        break;
+      }
+    }
+    if (j != i) {
+      continue;
+    }
+    if (distinct == want_index) {
+      found = 1;
+      break;
+    }
+    distinct++;
+  }
+  if (!found) {
+    t->win32_last_error = 259u; /* ERROR_NO_MORE_ITEMS */
+    f->rax = 259u;
+    return;
+  }
+  nlen = 0u;
+  while (comp[nlen] != '\0') {
+    nlen++;
+  }
+  if (f->r9 != 0u) {
+    (void)user_copy(t->cr3, f->r9, &cap, 4u, 0);
+  }
+  required = wide ? (nlen + 1u) : (nlen + 1u); /* same count in TCHARs */
+  if (f->r8 == 0u || f->r9 == 0u || cap < required) {
+    if (f->r9 != 0u) {
+      (void)user_copy(t->cr3, f->r9, &required, 4u, 1);
+    }
+    t->win32_last_error = 234u;
+    f->rax = 234u;
+    return;
+  }
+  if (wide) {
+    UINT16 w[WIN32_REG_KEY_LEN];
+    UINT32 wn = win32_utf8_to_wide(comp, nlen, w,
+                                   sizeof(w) / sizeof(w[0]) - 1u);
+    UINT32 k;
+
+    w[wn] = 0u;
+    for (k = 0u; k <= wn; k++) {
+      (void)user_copy(t->cr3, f->r8 + (UINT64)k * 2u, &w[k], 2u, 1);
+    }
+  } else {
+    (void)user_copy(t->cr3, f->r8, comp, nlen + 1u, 1);
+  }
+  if (f->r9 != 0u) {
+    (void)user_copy(t->cr3, f->r9, &nlen, 4u, 1);
+  }
+  t->win32_last_error = 0u;
+  f->rax = WIN32_ERROR_SUCCESS;
+}
+
+static void reg_enum_value_common(trap_frame_t *f, int wide) {
+  task_t *t = sched_current();
+  char    path[WIN32_REG_KEY_LEN + 16u];
+  UINT32  want_index = (UINT32)f->rdx;
+  UINT32  seen = 0u;
+  UINT32  i;
+  win32_reg_entry_t *e = NULL;
+  UINT32  name_cap = 0u;
+  UINT32  nlen = 0u;
+  UINT64  type_va = 0u;
+  UINT64  data_va = 0u;
+  UINT64  data_len_va = 0u;
+  UINT32  data_cap = 0u;
+
+  if (t == NULL || key_path(t->cr3, f->rdi, 0, path, sizeof(path)) != 0) {
+    f->rax = WIN32_ERROR_INVALID_PARAM;
+    return;
+  }
+  for (i = 0u; i < g_reg.count && i < WIN32_REG_MAX_ENTRIES; i++) {
+    if (text_equal(g_reg.e[i].key, path) && !reg_is_placeholder(&g_reg.e[i])) {
+      if (seen == want_index) {
+        e = &g_reg.e[i];
+        break;
+      }
+      seen++;
+    }
+  }
+  if (e == NULL) {
+    t->win32_last_error = 259u;
+    f->rax = 259u;
+    return;
+  }
+  if (f->r9 != 0u) {
+    (void)user_copy(t->cr3, f->r9, &name_cap, 4u, 0);
+  }
+  nlen = 0u;
+  while (e->value[nlen] != '\0') {
+    nlen++;
+  }
+  if (f->r8 == 0u || f->r9 == 0u || name_cap < nlen + 1u) {
+    UINT32 req = nlen + 1u;
+
+    if (f->r9 != 0u) {
+      (void)user_copy(t->cr3, f->r9, &req, 4u, 1);
+    }
+    t->win32_last_error = 234u;
+    f->rax = 234u;
+    return;
+  }
+  if (wide) {
+    UINT16 w[WIN32_REG_VALUE_LEN];
+    UINT32 wn = win32_utf8_to_wide(e->value, nlen, w,
+                                   sizeof(w) / sizeof(w[0]) - 1u);
+    UINT32 k;
+
+    w[wn] = 0u;
+    for (k = 0u; k <= wn; k++) {
+      (void)user_copy(t->cr3, f->r8 + (UINT64)k * 2u, &w[k], 2u, 1);
+    }
+  } else {
+    (void)user_copy(t->cr3, f->r8, e->value, nlen + 1u, 1);
+  }
+  if (f->r9 != 0u) {
+    (void)user_copy(t->cr3, f->r9, &nlen, 4u, 1);
+  }
+  if (stack_arg(f, t, 6u, &type_va) != 0 ||
+      stack_arg(f, t, 7u, &data_va) != 0 ||
+      stack_arg(f, t, 8u, &data_len_va) != 0) {
+    f->rax = WIN32_ERROR_INVALID_PARAM;
+    return;
+  }
+  if (type_va != 0u) {
+    (void)user_copy(t->cr3, type_va, &e->type, 4u, 1);
+  }
+  if (data_len_va != 0u) {
+    (void)user_copy(t->cr3, data_len_va, &data_cap, 4u, 0);
+  }
+  if (data_va == 0u || data_len_va == 0u) {
+    if (data_len_va != 0u) {
+      (void)user_copy(t->cr3, data_len_va, &e->len, 4u, 1);
+    }
+    t->win32_last_error = 0u;
+    f->rax = WIN32_ERROR_SUCCESS;
+    return;
+  }
+  if (data_cap < e->len) {
+    (void)user_copy(t->cr3, data_len_va, &e->len, 4u, 1);
+    t->win32_last_error = 234u;
+    f->rax = 234u;
+    return;
+  }
+  if (e->len != 0u &&
+      user_copy(t->cr3, data_va, e->data, e->len, 1) != 0) {
+    f->rax = WIN32_ERROR_INVALID_PARAM;
+    return;
+  }
+  if (data_len_va != 0u) {
+    (void)user_copy(t->cr3, data_len_va, &e->len, 4u, 1);
+  }
+  t->win32_last_error = 0u;
+  f->rax = WIN32_ERROR_SUCCESS;
+}
+
+static void reg_query_info_common(trap_frame_t *f, int wide) {
+  task_t *t = sched_current();
+  char    path[WIN32_REG_KEY_LEN + 16u];
+  UINT32  i, j;
+  UINT32  subkeys = 0u;
+  UINT32  values = 0u;
+  UINT32  max_sub = 0u;
+  UINT32  max_valname = 0u;
+  UINT32  max_valdata = 0u;
+  char    comp[WIN32_REG_KEY_LEN];
+  char    prev[WIN32_REG_KEY_LEN];
+  UINT64  arg = 0u;
+  UINT32  zero = 0u;
+  UINT32  n;
+
+  (void)wide;
+  if (t == NULL || key_path(t->cr3, f->rdi, 0, path, sizeof(path)) != 0) {
+    f->rax = WIN32_ERROR_INVALID_PARAM;
+    return;
+  }
+  if (f->rdx != 0u && f->r8 != 0u) {
+    (void)user_copy(t->cr3, f->r8, &zero, 4u, 1);
+  }
+  for (i = 0u; i < g_reg.count && i < WIN32_REG_MAX_ENTRIES; i++) {
+    if (text_equal(g_reg.e[i].key, path) && !reg_is_placeholder(&g_reg.e[i])) {
+      values++;
+      for (j = 0u; g_reg.e[i].value[j] != '\0'; j++) {
+      }
+      if (j > max_valname) max_valname = j;
+      if (g_reg.e[i].len > max_valdata) max_valdata = g_reg.e[i].len;
+    }
+    if (reg_subkey_component(path, i, comp, sizeof(comp))) {
+      for (j = 0u; j < i; j++) {
+        if (reg_subkey_component(path, j, prev, sizeof(prev)) &&
+            text_equal(prev, comp)) {
+          break;
+        }
+      }
+      if (j == i) {
+        subkeys++;
+        for (j = 0u; comp[j] != '\0'; j++) {
+        }
+        if (j > max_sub) max_sub = j;
+      }
+    }
+  }
+  if (stack_arg(f, t, 5u, &arg) == 0 && arg != 0u) {
+    (void)user_copy(t->cr3, arg, &subkeys, 4u, 1);
+  }
+  if (stack_arg(f, t, 6u, &arg) == 0 && arg != 0u) {
+    (void)user_copy(t->cr3, arg, &max_sub, 4u, 1);
+  }
+  if (stack_arg(f, t, 7u, &arg) == 0 && arg != 0u) {
+    (void)user_copy(t->cr3, arg, &zero, 4u, 1);
+  }
+  if (stack_arg(f, t, 8u, &arg) == 0 && arg != 0u) {
+    (void)user_copy(t->cr3, arg, &values, 4u, 1);
+  }
+  if (stack_arg(f, t, 9u, &arg) == 0 && arg != 0u) {
+    (void)user_copy(t->cr3, arg, &max_valname, 4u, 1);
+  }
+  if (stack_arg(f, t, 10u, &arg) == 0 && arg != 0u) {
+    (void)user_copy(t->cr3, arg, &max_valdata, 4u, 1);
+  }
+  if (stack_arg(f, t, 11u, &arg) == 0 && arg != 0u) {
+    (void)user_copy(t->cr3, arg, &zero, 4u, 1);
+  }
+  if (stack_arg(f, t, 12u, &arg) == 0 && arg != 0u) {
+    (void)user_copy(t->cr3, arg, &zero, 8u, 1);
+  }
+  n = 0u;
+  (void)n;
+  t->win32_last_error = 0u;
+  f->rax = WIN32_ERROR_SUCCESS;
+}
+
+static void api_reg_open_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  char    sub[WIN32_REG_KEY_LEN];
+  UINT64  scratch;
+  trap_frame_t g;
+
+  if (t == NULL) {
+    f->rax = WIN32_ERROR_FILE_NOT_FOUND;
+    return;
+  }
+  if (f->rdx == 0u) {
+    sub[0] = '\0';
+  } else if (win32_read_wide_utf8(t, f->rdx, sub, sizeof(sub)) != 0) {
+    f->rax = WIN32_ERROR_FILE_NOT_FOUND;
+    return;
+  }
+  scratch = win32_put_scratch(t, sub);
+  if (scratch == 0u) {
+    f->rax = WIN32_ERROR_FILE_NOT_FOUND;
+    return;
+  }
+  g = *f;
+  g.rdx = scratch;
+  api_reg_open(&g);
+  *f = g;
+}
+
+static void api_reg_create(trap_frame_t *f, int wide) {
+  task_t *t = sched_current();
+  char    path[WIN32_REG_KEY_LEN + 16u];
+  char    sub[WIN32_REG_KEY_LEN];
+  UINT64  scratch = 0u;
+  trap_frame_t g;
+  UINT64  result_va = 0u;
+  UINT64  disp_va = 0u;
+  UINT64  handle = 0u;
+  UINT32  disp = 0u;
+
+  if (t == NULL) {
+    f->rax = WIN32_ERROR_INVALID_PARAM;
+    return;
+  }
+  g = *f;
+  if (wide) {
+    if (f->rdx != 0u) {
+      if (win32_read_wide_utf8(t, f->rdx, sub, sizeof(sub)) != 0) {
+        f->rax = WIN32_ERROR_INVALID_PARAM;
+        return;
+      }
+      scratch = win32_put_scratch(t, sub);
+      if (scratch == 0u) {
+        f->rax = WIN32_ERROR_INVALID_PARAM;
+        return;
+      }
+      g.rdx = scratch;
+    }
+  }
+  if (key_path(t->cr3, g.rdi, g.rdx, path, sizeof(path)) != 0 ||
+      stack_arg(f, t, 8u, &result_va) != 0 || result_va == 0u) {
+    t->win32_last_error = WIN32_ERROR_INVALID_PARAM;
+    f->rax = WIN32_ERROR_INVALID_PARAM;
+    return;
+  }
+  disp = reg_any_under(path) ? 2u : 1u;
+  if (disp == 1u) {
+    win32_reg_entry_t *mk = reg_alloc(path, "");
+
+    if (mk != NULL) {
+      mk->type = 0u;
+      mk->len = 0u;
+      (void)reg_save();
+    }
+  }
+  if (key_open(t->pid, path, &handle) != 0) {
+    t->win32_last_error = WIN32_ERROR_INVALID_PARAM;
+    f->rax = WIN32_ERROR_INVALID_PARAM;
+    return;
+  }
+  (void)user_copy(t->cr3, result_va, &handle, 8u, 1);
+  if (stack_arg(f, t, 9u, &disp_va) == 0 && disp_va != 0u) {
+    (void)user_copy(t->cr3, disp_va, &disp, 4u, 1);
+  }
+  t->win32_last_error = 0u;
+  f->rax = WIN32_ERROR_SUCCESS;
+}
+
+static void api_reg_query_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  char    name[WIN32_REG_VALUE_LEN];
+  UINT64  scratch;
+  trap_frame_t g;
+
+  if (t == NULL) {
+    f->rax = WIN32_ERROR_INVALID_PARAM;
+    return;
+  }
+  if (f->rdx == 0u) {
+    name[0] = '\0';
+  } else if (win32_read_wide_utf8(t, f->rdx, name, sizeof(name)) != 0) {
+    f->rax = WIN32_ERROR_INVALID_PARAM;
+    return;
+  }
+  scratch = win32_put_scratch(t, name);
+  if (scratch == 0u) {
+    f->rax = WIN32_ERROR_INVALID_PARAM;
+    return;
+  }
+  g = *f;
+  g.rdx = scratch;
+  api_reg_query(&g);
+  *f = g;
+}
+
+static void api_reg_set_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  char    name[WIN32_REG_VALUE_LEN];
+  UINT64  scratch;
+  trap_frame_t g;
+
+  if (t == NULL) {
+    f->rax = WIN32_ERROR_INVALID_PARAM;
+    return;
+  }
+  if (f->rdx == 0u) {
+    name[0] = '\0';
+  } else if (win32_read_wide_utf8(t, f->rdx, name, sizeof(name)) != 0) {
+    f->rax = WIN32_ERROR_INVALID_PARAM;
+    return;
+  }
+  scratch = win32_put_scratch(t, name);
+  if (scratch == 0u) {
+    f->rax = WIN32_ERROR_INVALID_PARAM;
+    return;
+  }
+  g = *f;
+  g.rdx = scratch;
+  api_reg_set(&g);
+  *f = g;
+}
+
+static void api_reg_delete_key(trap_frame_t *f, int wide) {
+  task_t *t = sched_current();
+  char    path[WIN32_REG_KEY_LEN + 16u];
+  char    sub[WIN32_REG_KEY_LEN];
+  UINT64  scratch = 0u;
+  trap_frame_t g;
+
+  if (t == NULL) {
+    f->rax = WIN32_ERROR_INVALID_PARAM;
+    return;
+  }
+  g = *f;
+  if (wide && f->rdx != 0u) {
+    if (win32_read_wide_utf8(t, f->rdx, sub, sizeof(sub)) != 0 ||
+        (scratch = win32_put_scratch(t, sub)) == 0u) {
+      f->rax = WIN32_ERROR_INVALID_PARAM;
+      return;
+    }
+    g.rdx = scratch;
+  }
+  if (key_path(t->cr3, g.rdi, g.rdx, path, sizeof(path)) != 0) {
+    f->rax = WIN32_ERROR_INVALID_PARAM;
+    return;
+  }
+  if (!reg_delete_tree(path)) {
+    t->win32_last_error = WIN32_ERROR_FILE_NOT_FOUND;
+    f->rax = WIN32_ERROR_FILE_NOT_FOUND;
+    return;
+  }
+  t->win32_last_error = 0u;
+  f->rax = WIN32_ERROR_SUCCESS;
+}
+
+static void api_reg_delete_value(trap_frame_t *f, int wide) {
+  task_t *t = sched_current();
+  char    path[WIN32_REG_KEY_LEN + 16u];
+  char    name[WIN32_REG_VALUE_LEN];
+  UINT32  i;
+  UINT32  w = 0u;
+  int     removed = 0;
+
+  if (t == NULL || key_path(t->cr3, f->rdi, 0, path, sizeof(path)) != 0) {
+    f->rax = WIN32_ERROR_INVALID_PARAM;
+    return;
+  }
+  if (f->rdx == 0u) {
+    name[0] = '\0';
+  } else if (wide) {
+    if (win32_read_wide_utf8(t, f->rdx, name, sizeof(name)) != 0) {
+      f->rax = WIN32_ERROR_INVALID_PARAM;
+      return;
+    }
+  } else if (read_user_str(t->cr3, f->rdx, name, sizeof(name)) != 0) {
+    f->rax = WIN32_ERROR_INVALID_PARAM;
+    return;
+  }
+  for (i = 0u; i < g_reg.count && i < WIN32_REG_MAX_ENTRIES; i++) {
+    if (text_equal(g_reg.e[i].key, path) &&
+        text_equal(g_reg.e[i].value, name)) {
+      removed = 1;
+      continue;
+    }
+    if (w != i) {
+      g_reg.e[w] = g_reg.e[i];
+    }
+    w++;
+  }
+  g_reg.count = w;
+  if (!removed) {
+    t->win32_last_error = WIN32_ERROR_FILE_NOT_FOUND;
+    f->rax = WIN32_ERROR_FILE_NOT_FOUND;
+    return;
+  }
+  (void)reg_save();
+  t->win32_last_error = 0u;
   f->rax = WIN32_ERROR_SUCCESS;
 }
 
@@ -6333,7 +7197,7 @@ typedef struct {
   vfs_fs_t *fs;
   UINT32   dir;    /* directory inode being listed */
   UINT32   index;  /* how many entries have been handed out */
-  char     pattern[64];
+  char     pattern[256];
 } win32_find_t;
 
 static win32_find_t g_find[WIN32_FIND_SLOTS];
@@ -6990,7 +7854,7 @@ typedef struct {
   int    hit;
   vfs_fs_t *fs;
   const char *pattern;
-  char   name[64];
+  char   name[256];
 } find_ctx_t;
 
 static void find_cb(void *arg, UINT32 ino, const char *name) {
@@ -7017,12 +7881,15 @@ static void find_cb(void *arg, UINT32 ino, const char *name) {
   copy_text(c->name, sizeof(c->name), name);
 }
 
-static int find_step(task_t *t, win32_find_t *s, UINT64 out_va) {
+static int find_step_ex(task_t *t, win32_find_t *s, UINT64 out_va, int wide) {
   UINT8      data[WIN32_FIND_DATA_LEN];
+  UINT8      wdata[592];
   find_ctx_t c;
   UINT32     i;
+  UINT32     nlen;
   int        rc;
   UINT32     seen;
+  UINT32     attr;
 
   /* The back end keeps directory blocks in a write-back cache, so a file
    * the same process created a moment ago is not visible to a block-level
@@ -7058,28 +7925,62 @@ static int find_step(task_t *t, win32_find_t *s, UINT64 out_va) {
   if (c.hit == 0) {
     return -1;
   }
-  memset(data, 0, sizeof(data));
-  data[0] = (UINT8)((c.mode == VFS_MODE_DIR) ? WIN32_A_DIRECTORY : WIN32_A_NORMAL);
-  /* dwFileSizeLow / dwFileSizeHigh */
-  data[0x20] = (UINT8)(c.size & 0xFFu);
-  data[0x21] = (UINT8)((c.size >> 8) & 0xFFu);
-  data[0x22] = (UINT8)((c.size >> 16) & 0xFFu);
-  data[0x23] = (UINT8)((c.size >> 24) & 0xFFu);
-  data[0x24] = (UINT8)((c.size >> 32) & 0xFFu);
-  data[0x25] = (UINT8)((c.size >> 40) & 0xFFu);
-  data[0x26] = (UINT8)((c.size >> 48) & 0xFFu);
-  data[0x27] = (UINT8)((c.size >> 56) & 0xFFu);
-  for (i = 0; i < sizeof(c.name) && c.name[i] != '\0'; i++) {
-    data[0x2C + i] = (UINT8)c.name[i];
+  attr = (c.mode == VFS_MODE_DIR) ? WIN32_A_DIRECTORY : WIN32_A_NORMAL;
+  nlen = 0u;
+  while (nlen < sizeof(c.name) && c.name[nlen] != '\0') {
+    nlen++;
   }
-  if (user_copy(t->cr3, out_va, data, sizeof(data), 1) != 0) {
-    return -1;
+  if (wide) {
+    UINT16 wname[260];
+    UINT32 wn;
+
+    memset(wdata, 0, sizeof(wdata));
+    /* WIN32_FIND_DATAW: attributes 0x00, times 0x04..0x1B, size high
+     * 0x1C, size low 0x20, reserved 0x24/0x28, then WCHAR cFileName at
+     * 0x2C (520 bytes), cAlternateFileName at 0x234 (28 bytes). */
+    wdata[0] = (UINT8)(attr & 0xFFu);
+    wdata[0x1C] = (UINT8)((c.size >> 32) & 0xFFu);
+    wdata[0x1D] = (UINT8)((c.size >> 40) & 0xFFu);
+    wdata[0x1E] = (UINT8)((c.size >> 48) & 0xFFu);
+    wdata[0x1F] = (UINT8)((c.size >> 56) & 0xFFu);
+    wdata[0x20] = (UINT8)(c.size & 0xFFu);
+    wdata[0x21] = (UINT8)((c.size >> 8) & 0xFFu);
+    wdata[0x22] = (UINT8)((c.size >> 16) & 0xFFu);
+    wdata[0x23] = (UINT8)((c.size >> 24) & 0xFFu);
+    memset(wname, 0, sizeof(wname));
+    wn = win32_utf8_to_wide(c.name, nlen, wname, 259u);
+    for (i = 0u; i < wn && i < 259u; i++) {
+      wdata[0x2C + i * 2u] = (UINT8)(wname[i] & 0xFFu);
+      wdata[0x2C + i * 2u + 1u] = (UINT8)((wname[i] >> 8) & 0xFFu);
+    }
+    if (user_copy(t->cr3, out_va, wdata, sizeof(wdata), 1) != 0) {
+      return -1;
+    }
+  } else {
+    memset(data, 0, sizeof(data));
+    data[0] = (UINT8)(attr & 0xFFu);
+    /* Correct sizes: nFileSizeHigh at 0x1C, nFileSizeLow at 0x20. */
+    data[0x1C] = (UINT8)((c.size >> 32) & 0xFFu);
+    data[0x1D] = (UINT8)((c.size >> 40) & 0xFFu);
+    data[0x1E] = (UINT8)((c.size >> 48) & 0xFFu);
+    data[0x1F] = (UINT8)((c.size >> 56) & 0xFFu);
+    data[0x20] = (UINT8)(c.size & 0xFFu);
+    data[0x21] = (UINT8)((c.size >> 8) & 0xFFu);
+    data[0x22] = (UINT8)((c.size >> 16) & 0xFFu);
+    data[0x23] = (UINT8)((c.size >> 24) & 0xFFu);
+    for (i = 0u; i < nlen && i < 259u; i++) {
+      data[0x2C + i] = (UINT8)c.name[i];
+    }
+    if (user_copy(t->cr3, out_va, data, sizeof(data), 1) != 0) {
+      return -1;
+    }
   }
   s->index++;
   return 0;
 }
 
-static void api_find_first(trap_frame_t *f) {
+static void api_find_open(trap_frame_t *f, UINT64 path_va, UINT64 out_va,
+                          int wide) {
   task_t   *t = sched_current();
   char      path[VFS_PATH_MAX];
   char      dir[VFS_PATH_MAX];
@@ -7089,9 +7990,14 @@ static void api_find_first(trap_frame_t *f) {
   char     *pat;
   UINT32    i;
 
-  if (t == NULL || win32_path(t, f->rdi, path, sizeof(path)) != 0 ||
-      f->rdx == 0u) {
-    f->rax = 0u;
+  if (t == NULL ||
+      (wide ? win32_path_wide(t, path_va, path, sizeof(path))
+            : win32_path(t, path_va, path, sizeof(path))) != 0 ||
+      out_va == 0u) {
+    if (t != NULL) {
+      t->win32_last_error = WIN32_ERROR_FILE_NOT_FOUND;
+    }
+    f->rax = (UINT64)-1;
     return;
   }
   /* Split "dir/pattern" into the directory and the leaf pattern. */
@@ -7105,7 +8011,7 @@ static void api_find_first(trap_frame_t *f) {
   }
   if (pat == NULL) {
     t->win32_last_error = WIN32_ERROR_FILE_NOT_FOUND;
-    f->rax = 0u;
+    f->rax = (UINT64)-1;
     return;
   }
   {
@@ -7125,7 +8031,7 @@ static void api_find_first(trap_frame_t *f) {
   ino = vfs_resolve_path(dir, &fs);
   if (ino == 0 || fs == NULL) {
     t->win32_last_error = WIN32_ERROR_FILE_NOT_FOUND;
-    f->rax = 0u;
+    f->rax = (UINT64)-1;
     return;
   }
   for (slot = 0; slot < WIN32_FIND_SLOTS; slot++) {
@@ -7135,7 +8041,7 @@ static void api_find_first(trap_frame_t *f) {
   }
   if (slot == WIN32_FIND_SLOTS) {
     t->win32_last_error = 4u;
-    f->rax = 0u;
+    f->rax = (UINT64)-1;
     return;
   }
   memset(&g_find[slot], 0, sizeof(g_find[slot]));
@@ -7144,30 +8050,56 @@ static void api_find_first(trap_frame_t *f) {
   g_find[slot].dir = ino;
   g_find[slot].index = 0u;
   copy_text(g_find[slot].pattern, sizeof(g_find[slot].pattern), pat);
-  if (find_step(t, &g_find[slot], f->rdx) != 0) {
+  if (find_step_ex(t, &g_find[slot], out_va, wide) != 0) {
     memset(&g_find[slot], 0, sizeof(g_find[slot]));
     t->win32_last_error = WIN32_ERROR_FILE_NOT_FOUND;
-    f->rax = 0u;
+    f->rax = (UINT64)-1;
     return;
   }
   f->rax = (UINT64)(WIN32_FIND_HANDLE | slot);
 }
 
-static void api_find_next(trap_frame_t *f) {
+static void api_find_first(trap_frame_t *f) {
+  api_find_open(f, f->rdi, f->rdx, 0);
+}
+
+static void api_find_first_w(trap_frame_t *f) {
+  api_find_open(f, f->rdi, f->rdx, 1);
+}
+
+static void api_find_first_ex(trap_frame_t *f, int wide) {
+  /* FindFirstFileEx(path, infoLevel, findData, searchOp, filter, flags):
+   * the result buffer is argument 3 (R8), not argument 2. */
+  api_find_open(f, f->rdi, f->r8, wide);
+}
+
+static void api_find_next_common(trap_frame_t *f, int wide) {
   task_t *t = sched_current();
   UINT32  h = (UINT32)f->rdi;
   UINT32  slot = h & 0xFFu;
 
   if (t == NULL || h < WIN32_FIND_HANDLE || slot >= WIN32_FIND_SLOTS ||
       g_find[slot].used == 0u || f->rdx == 0u) {
+    if (t != NULL) {
+      t->win32_last_error = WIN32_ERROR_INVALID_HANDLE;
+    }
     f->rax = 0u;
     return;
   }
-  if (find_step(t, &g_find[slot], f->rdx) != 0) {
+  if (find_step_ex(t, &g_find[slot], f->rdx, wide) != 0) {
+    t->win32_last_error = 18u; /* ERROR_NO_MORE_FILES */
     f->rax = 0u;
     return;
   }
   f->rax = 1u;
+}
+
+static void api_find_next(trap_frame_t *f) {
+  api_find_next_common(f, 0);
+}
+
+static void api_find_next_w(trap_frame_t *f) {
+  api_find_next_common(f, 1);
 }
 
 static void api_find_close(trap_frame_t *f) {
@@ -8490,7 +9422,26 @@ static UINT64 win32_put_scratch(task_t *t, const char *s) {
   while (s[n] != '\0' && n < 0x700u) {
     n++;
   }
-  if (user_copy(t->cr3, va, (void *)s, n + 1u, 1) != 0) {
+  if (n >= 0x700u || user_copy(t->cr3, va, (void *)s, n + 1u, 1) != 0) {
+    return 0u;
+  }
+  return va;
+}
+
+/* Second scratch slot at 0x300, clear of the argv array (0x000..0x210) and
+ * of the first slot at 0x800. Used by the two-path Unicode wrappers such as
+ * MoveFileW/CopyFileW. */
+static UINT64 win32_put_scratch2(task_t *t, const char *s) {
+  UINT64 va = WIN32_ARGV_VA + 0x300ULL;
+  UINT32 n = 0u;
+
+  if (t == NULL || s == NULL) {
+    return 0u;
+  }
+  while (s[n] != '\0' && n < 0x480u) {
+    n++;
+  }
+  if (n >= 0x480u || user_copy(t->cr3, va, (void *)s, n + 1u, 1) != 0) {
     return 0u;
   }
   return va;
@@ -8564,31 +9515,54 @@ static void win32_console_emit(const char *buf, UINT32 len) {
   }
 }
 
-static const char *win32_env_lookup(const char *name) {
-  static const char *const keys[] = {
-    "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "HOMEDRIVE", "HOMEPATH",
-    "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PATH",
-    "USERNAME", "COMPUTERNAME", "OS", "NUMBER_OF_PROCESSORS",
-    "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA", "COMSPEC",
-  };
-  static const char *const vals[] = {
-    "C:\\Windows", "C:\\Windows", "C:", "C:", "\\Users\\alice",
-    "C:\\Users\\alice", "C:\\Users\\alice\\AppData\\Roaming",
-    "C:\\Users\\alice\\AppData\\Local",
-    "C:\\Users\\alice\\AppData\\Local\\Temp",
-    "C:\\Users\\alice\\AppData\\Local\\Temp",
-    "C:\\Windows\\System32;C:\\Windows", "alice", "NOVUS", "Windows_NT",
-    "1", "C:\\Program Files", "C:\\Program Files (x86)",
-    "C:\\ProgramData", "C:\\Windows\\System32\\cmd.exe",
-  };
+static const char *const g_env_keys[] = {
+  "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "HOMEDRIVE", "HOMEPATH",
+  "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PATH",
+  "USERNAME", "COMPUTERNAME", "OS", "NUMBER_OF_PROCESSORS",
+  "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA", "COMSPEC",
+};
+
+static const char *const g_env_vals[] = {
+  "C:\\Windows", "C:\\Windows", "C:", "C:", "\\Users\\alice",
+  "C:\\Users\\alice", "C:\\Users\\alice\\AppData\\Roaming",
+  "C:\\Users\\alice\\AppData\\Local",
+  "C:\\Users\\alice\\AppData\\Local\\Temp",
+  "C:\\Users\\alice\\AppData\\Local\\Temp",
+  "C:\\Windows\\System32;C:\\Windows", "alice", "NOVUS", "Windows_NT",
+  "1", "C:\\Program Files", "C:\\Program Files (x86)",
+  "C:\\ProgramData", "C:\\Windows\\System32\\cmd.exe",
+};
+
+#define WIN32_ENV_COUNT (sizeof(g_env_keys) / sizeof(g_env_keys[0]))
+
+static const char *win32_env_lookup_n(const char *name, UINT32 nlen) {
   UINT32 i;
 
-  for (i = 0u; i < sizeof(keys) / sizeof(keys[0]); i++) {
-    if (ci_equal(name, keys[i])) {
-      return vals[i];
+  for (i = 0u; i < WIN32_ENV_COUNT; i++) {
+    UINT32 j = 0u;
+
+    while (j < nlen && g_env_keys[i][j] != '\0' &&
+           (g_env_keys[i][j] == name[j] ||
+            (g_env_keys[i][j] >= 'a' && g_env_keys[i][j] <= 'z' &&
+             g_env_keys[i][j] - 32 == name[j]) ||
+            (g_env_keys[i][j] >= 'A' && g_env_keys[i][j] <= 'Z' &&
+             g_env_keys[i][j] + 32 == name[j]))) {
+      j++;
+    }
+    if (j == nlen && g_env_keys[i][j] == '\0') {
+      return g_env_vals[i];
     }
   }
   return NULL;
+}
+
+static const char *win32_env_lookup(const char *name) {
+  UINT32 n = 0u;
+
+  while (name[n] != '\0') {
+    n++;
+  }
+  return win32_env_lookup_n(name, n);
 }
 
 static int win32_handle_slot(trap_frame_t *f, task_t *t, UINT32 *slot_out) {
@@ -9403,7 +10377,7 @@ static void api_get_full_path_name_a(trap_frame_t *f) {
         last = i;
       }
     }
-    part = buf + (UINT64)(last == 0xFFFFFFFFu ? 0u : last + 1u) * 2u;
+    part = buf + (UINT64)(last == 0xFFFFFFFFu ? 0u : last + 1u);
     (void)user_copy(t->cr3, f->r9, &part, 8u, 1);
   }
   if (buf == 0u || nbuf == 0u) {
@@ -9866,11 +10840,12 @@ static void api_get_file_type(trap_frame_t *f) {
   f->rax = 0u; /* FILE_TYPE_UNKNOWN */
 }
 
-static void api_move_file_a(trap_frame_t *f) {
+static void api_move_file_common(trap_frame_t *f, UINT32 flags) {
   task_t   *t = sched_current();
   char      oldp[VFS_PATH_MAX];
   char      newp[VFS_PATH_MAX];
   vfs_fs_t *fs = vfs_root();
+  vfs_fs_t *dfs = NULL;
 
   if (t == NULL || fs == NULL ||
       win32_path(t, f->rdi, oldp, sizeof(oldp)) != 0 ||
@@ -9878,12 +10853,24 @@ static void api_move_file_a(trap_frame_t *f) {
     f->rax = 0u;
     return;
   }
+  if ((flags & 1u) != 0u && vfs_resolve_path(newp, &dfs) != 0u &&
+      dfs != NULL) {
+    (void)vfs_unlink_path(dfs, newp);
+  }
   if (vfs_rename_path(fs, oldp, newp) != 0) {
     t->win32_last_error = 3u;
     f->rax = 0u;
     return;
   }
   f->rax = 1u;
+}
+
+static void api_move_file_a(trap_frame_t *f) {
+  api_move_file_common(f, 0u);
+}
+
+static void api_move_file_ex_a(trap_frame_t *f) {
+  api_move_file_common(f, (UINT32)f->r8);
 }
 
 static void api_copy_file_a(trap_frame_t *f) {
@@ -9904,45 +10891,72 @@ static void api_copy_file_a(trap_frame_t *f) {
   if (t == NULL || fs == NULL ||
       win32_path(t, f->rdi, oldp, sizeof(oldp)) != 0 ||
       win32_path(t, f->rdx, newp, sizeof(newp)) != 0) {
+    if (t != NULL) t->win32_last_error = 3u; /* ERROR_PATH_NOT_FOUND */
     f->rax = 0u;
     return;
   }
   src_ino = vfs_resolve_path(oldp, &fs);
   if (src_ino == 0u || fs == NULL ||
       fs->stat(fs, src_ino, &size, &mode) != 0) {
-    t->win32_last_error = WIN32_ERROR_FILE_NOT_FOUND;
+    t->win32_last_error = 2u; /* ERROR_FILE_NOT_FOUND */
     f->rax = 0u;
     return;
   }
   copy_text(parent, sizeof(parent), newp);
   if (vfs_resolve_parent(parent, &dfs, &dparent, &leaf) != 0 ||
       dfs == NULL || leaf == NULL || dfs->readonly != 0u) {
+    t->win32_last_error = (dfs != NULL && dfs->readonly != 0u) ? 5u : 3u;
     f->rax = 0u;
     return;
   }
   dst_ino = dfs->lookup(dfs, dparent, leaf);
-  if (dst_ino == 0u) {
-    dst_ino = dfs->creat(dfs, dparent, leaf);
-  }
-  if (dst_ino == 0u || dfs->write == NULL) {
+  if (dst_ino != 0u && f->r8 != 0u) {
+    t->win32_last_error = 80u; /* ERROR_FILE_EXISTS */
     f->rax = 0u;
     return;
   }
-  while (off < size) {
-    UINT32 chunk = (size - off > 4096ULL) ? 4096u : (UINT32)(size - off);
-    INT64 got = fs->read(fs, src_ino, off, g_fio, chunk);
+  {
+    UINT32 existed = (dst_ino != 0u) ? 1u : 0u;
+    if (dst_ino == 0u) {
+      dst_ino = dfs->creat(dfs, dparent, leaf);
+    }
+    if (dst_ino == 0u || dfs->write == NULL) {
+      t->win32_last_error = 5u; /* ERROR_ACCESS_DENIED */
+      f->rax = 0u;
+      return;
+    }
+    while (off < size) {
+      UINT32 chunk = (size - off > 4096ULL) ? 4096u : (UINT32)(size - off);
+      INT64 got = fs->read(fs, src_ino, off, g_fio, chunk);
+      INT64 wr;
 
-    if (got <= 0) {
-      t->win32_last_error = 29u;
-      f->rax = 0u;
-      return;
+      if (got <= 0) {
+        if (!existed && dfs->unlink != NULL) {
+          (void)dfs->unlink(dfs, dparent, leaf);
+        }
+        t->win32_last_error = 30u; /* ERROR_READ_FAULT */
+        f->rax = 0u;
+        return;
+      }
+      wr = dfs->write(dfs, dst_ino, off, g_fio, (UINT32)got);
+      if (wr < 0 || wr != got) {
+        UINT32 err = 5u;
+        if (wr == -8) {
+          err = 112u; /* ERROR_DISK_FULL */
+        } else if (wr == -16) {
+          err = 223u; /* ERROR_FILE_TOO_LARGE */
+        } else if (wr == -29 || wr >= 0) {
+          err = 29u; /* ERROR_WRITE_FAULT */
+        }
+        if (!existed && dfs->unlink != NULL) {
+          (void)dfs->unlink(dfs, dparent, leaf);
+        }
+        t->win32_last_error = err;
+        f->rax = 0u;
+        return;
+      }
+      off += (UINT64)got;
     }
-    if (dfs->write(dfs, dst_ino, off, g_fio, (UINT32)got) < 0) {
-      t->win32_last_error = 29u;
-      f->rax = 0u;
-      return;
-    }
-    off += (UINT64)got;
   }
   f->rax = 1u;
 }
@@ -9964,13 +10978,450 @@ static void api_remove_directory_a(trap_frame_t *f) {
   f->rax = 1u;
 }
 
-static void api_find_first_w(trap_frame_t *f) {
-  task_t *t = sched_current();
+/* ---- Unicode file-system surface --------------------------------------- */
 
-  if (t != NULL) {
-    t->win32_last_error = 120u; /* ERROR_CALL_NOT_IMPLEMENTED */
+/* Convert a UTF-16 path argument into UTF-8 and park it in one of the two
+ * scratch slots. `second` picks the 0x800 slot; otherwise 0x300 is used so
+ * two-path calls (MoveFileW/CopyFileW) do not overwrite each other. */
+static UINT64 wide_arg_scratch(task_t *t, UINT64 va, int second) {
+  char buf[VFS_PATH_MAX];
+
+  if (t == NULL || win32_read_wide_utf8(t, va, buf, sizeof(buf)) != 0) {
+    return 0u;
   }
-  f->rax = (UINT64)-1;
+  return second ? win32_put_scratch(t, buf) : win32_put_scratch2(t, buf);
+}
+
+static void api_delete_file_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  trap_frame_t g;
+  UINT64 s;
+
+  if (t == NULL || (s = wide_arg_scratch(t, f->rdi, 0)) == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  g = *f;
+  g.rdi = s;
+  api_delete_file(&g);
+  *f = g;
+}
+
+static void api_create_directory_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  trap_frame_t g;
+  UINT64 s;
+
+  if (t == NULL || (s = wide_arg_scratch(t, f->rdi, 0)) == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  g = *f;
+  g.rdi = s;
+  api_create_directory(&g);
+  *f = g;
+}
+
+static void api_remove_directory_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  trap_frame_t g;
+  UINT64 s;
+
+  if (t == NULL || (s = wide_arg_scratch(t, f->rdi, 0)) == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  g = *f;
+  g.rdi = s;
+  api_remove_directory_a(&g);
+  *f = g;
+}
+
+static void api_move_file_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  trap_frame_t g;
+  UINT64 s1, s2;
+
+  if (t == NULL || (s1 = wide_arg_scratch(t, f->rdi, 0)) == 0u ||
+      (s2 = wide_arg_scratch(t, f->rdx, 1)) == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  g = *f;
+  g.rdi = s1;
+  g.rdx = s2;
+  api_move_file_common(&g, 0u);
+  *f = g;
+}
+
+static void api_move_file_ex_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  trap_frame_t g;
+  UINT32 flags = (UINT32)f->r8;
+  UINT64 s1, s2;
+
+  if (t == NULL || (s1 = wide_arg_scratch(t, f->rdi, 0)) == 0u ||
+      (s2 = wide_arg_scratch(t, f->rdx, 1)) == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  g = *f;
+  g.rdi = s1;
+  g.rdx = s2;
+  api_move_file_common(&g, flags);
+  *f = g;
+}
+
+static void api_copy_file_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  trap_frame_t g;
+  UINT64 s1, s2;
+
+  if (t == NULL || (s1 = wide_arg_scratch(t, f->rdi, 0)) == 0u ||
+      (s2 = wide_arg_scratch(t, f->rdx, 1)) == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  g = *f;
+  g.rdi = s1;
+  g.rdx = s2;
+  api_copy_file_a(&g);
+  *f = g;
+}
+
+static void api_copy_file_ex_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  trap_frame_t g;
+  UINT64 s1, s2;
+
+  if (t == NULL || (s1 = wide_arg_scratch(t, f->rdi, 0)) == 0u ||
+      (s2 = wide_arg_scratch(t, f->rdx, 1)) == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  g = *f;
+  g.rdi = s1;
+  g.rdx = s2;
+  g.r8 = 0u; /* progress callback pointer is not a bFailIfExists flag */
+  api_copy_file_a(&g);
+  *f = g;
+}
+
+static void api_get_current_directory_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  char    disp[VFS_PATH_MAX];
+  UINT16  w[512];
+  UINT32  sn = 0u;
+  UINT32  wn;
+  UINT32  cap = (UINT32)f->rdi;
+  UINT64  buf = f->rdx;
+  UINT32  i;
+
+  if (t == NULL) {
+    f->rax = 0u;
+    return;
+  }
+  win32_display_path(win32_cwd_get(t->pid), disp, sizeof(disp));
+  while (disp[sn] != '\0') {
+    sn++;
+  }
+  wn = win32_utf8_to_wide(disp, sn, w, 511u);
+  w[wn] = 0u;
+  if (buf == 0u || cap == 0u) {
+    f->rax = wn + 1u;
+    return;
+  }
+  if (cap < wn + 1u) {
+    t->win32_last_error = 122u;
+    f->rax = wn + 1u;
+    return;
+  }
+  for (i = 0u; i <= wn; i++) {
+    (void)user_copy(t->cr3, buf + (UINT64)i * 2u, &w[i], 2u, 1);
+  }
+  f->rax = wn;
+}
+
+static void api_set_current_directory_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  trap_frame_t g;
+  UINT64 s;
+
+  if (t == NULL || (s = wide_arg_scratch(t, f->rdi, 0)) == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  g = *f;
+  g.rdi = s;
+  api_set_current_directory_a(&g);
+  *f = g;
+}
+
+static void api_get_full_path_name_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  char    in[VFS_PATH_MAX];
+  char    abs[VFS_PATH_MAX];
+  char    resolved[VFS_PATH_MAX];
+  char    disp[VFS_PATH_MAX];
+  UINT16  w[512];
+  UINT32  sn = 0u;
+  UINT32  wn;
+  UINT32  nbuf = (UINT32)f->rdx;
+  UINT64  buf = f->r8;
+  UINT32  i;
+  UINT32  last = 0xFFFFFFFFu;
+
+  if (t == NULL || win32_read_wide_utf8(t, f->rdi, in, sizeof(in)) != 0) {
+    f->rax = 0u;
+    return;
+  }
+  if (win32_norm_path(in, win32_cwd_get(t->pid), abs, sizeof(abs)) != 0) {
+    f->rax = 0u;
+    return;
+  }
+  if (win32_fs_resolve_ci(abs, resolved, sizeof(resolved), NULL) == 0) {
+    win32_display_path(resolved, disp, sizeof(disp));
+  } else {
+    win32_display_path(abs, disp, sizeof(disp));
+  }
+  while (disp[sn] != '\0') {
+    sn++;
+  }
+  wn = win32_utf8_to_wide(disp, sn, w, 511u);
+  w[wn] = 0u;
+  for (i = 0u; i < wn; i++) {
+    if (w[i] == '\\' || w[i] == '/') {
+      last = i;
+    }
+  }
+  if (f->r9 != 0u) {
+    UINT64 part = buf + (UINT64)(last == 0xFFFFFFFFu ? 0u : last + 1u) * 2u;
+
+    (void)user_copy(t->cr3, f->r9, &part, 8u, 1);
+  }
+  if (buf == 0u || nbuf == 0u) {
+    f->rax = wn + 1u;
+    return;
+  }
+  if (nbuf < wn + 1u) {
+    f->rax = wn + 1u;
+    return;
+  }
+  for (i = 0u; i <= wn; i++) {
+    (void)user_copy(t->cr3, buf + (UINT64)i * 2u, &w[i], 2u, 1);
+  }
+  f->rax = wn;
+}
+
+static void api_get_file_attributes_ex(trap_frame_t *f, int wide) {
+  task_t   *t = sched_current();
+  char      path[VFS_PATH_MAX];
+  vfs_fs_t *fs = NULL;
+  UINT32    ino;
+  UINT64    size = 0u;
+  UINT16    mode = 0u;
+  UINT8     data[36];
+  UINT64    out_va = f->r8;
+
+  if (t == NULL || out_va == 0u ||
+      (wide ? win32_path_wide(t, f->rdi, path, sizeof(path))
+            : win32_path(t, f->rdi, path, sizeof(path))) != 0) {
+    if (t != NULL) t->win32_last_error = WIN32_ERROR_FILE_NOT_FOUND;
+    f->rax = 0u;
+    return;
+  }
+  ino = vfs_resolve_path(path, &fs);
+  if (ino == 0u || fs == NULL || fs->stat(fs, ino, &size, &mode) != 0) {
+    t->win32_last_error = WIN32_ERROR_FILE_NOT_FOUND;
+    f->rax = 0u;
+    return;
+  }
+  memset(data, 0, sizeof(data));
+  data[0] = (UINT8)((mode == VFS_MODE_DIR) ? WIN32_A_DIRECTORY : WIN32_A_NORMAL);
+  data[0x1C] = (UINT8)((size >> 32) & 0xFFu);
+  data[0x1D] = (UINT8)((size >> 40) & 0xFFu);
+  data[0x1E] = (UINT8)((size >> 48) & 0xFFu);
+  data[0x1F] = (UINT8)((size >> 56) & 0xFFu);
+  data[0x20] = (UINT8)(size & 0xFFu);
+  data[0x21] = (UINT8)((size >> 8) & 0xFFu);
+  data[0x22] = (UINT8)((size >> 16) & 0xFFu);
+  data[0x23] = (UINT8)((size >> 24) & 0xFFu);
+  if (user_copy(t->cr3, out_va, data, sizeof(data), 1) != 0) {
+    f->rax = 0u;
+    return;
+  }
+  t->win32_last_error = 0u;
+  f->rax = 1u;
+}
+
+static void api_get_file_attributes_ex_a(trap_frame_t *f) {
+  api_get_file_attributes_ex(f, 0);
+}
+
+static void api_get_file_attributes_ex_w(trap_frame_t *f) {
+  api_get_file_attributes_ex(f, 1);
+}
+
+static void api_set_file_attributes(trap_frame_t *f, int wide) {
+  task_t   *t = sched_current();
+  char      path[VFS_PATH_MAX];
+  vfs_fs_t *fs = NULL;
+
+  if (t == NULL ||
+      (wide ? win32_path_wide(t, f->rdi, path, sizeof(path))
+            : win32_path(t, f->rdi, path, sizeof(path))) != 0 ||
+      vfs_resolve_path(path, &fs) == 0u || fs == NULL) {
+    if (t != NULL) t->win32_last_error = WIN32_ERROR_FILE_NOT_FOUND;
+    f->rax = 0u;
+    return;
+  }
+  t->win32_last_error = 0u;
+  f->rax = 1u;
+}
+
+static void api_set_file_attributes_a(trap_frame_t *f) {
+  api_set_file_attributes(f, 0);
+}
+
+static void api_set_file_attributes_w(trap_frame_t *f) {
+  api_set_file_attributes(f, 1);
+}
+
+static UINT32 win32_temp_counter;
+
+static void api_get_temp_file_name(trap_frame_t *f, int wide) {
+  task_t   *t = sched_current();
+  char      dir[VFS_PATH_MAX];
+  char      prefix[32];
+  char      disp[VFS_PATH_MAX];
+  char      vfs[VFS_PATH_MAX];
+  char      leaf[64];
+  char      copy[VFS_PATH_MAX];
+  char     *leafp = NULL;
+  vfs_fs_t *fs = NULL;
+  UINT32    parent = 0u;
+  UINT32    ino;
+  UINT32    n;
+  UINT32    num;
+
+  if (t == NULL || f->r9 == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  if (wide) {
+    if (f->rdi != 0u) {
+      if (win32_read_wide_utf8(t, f->rdi, dir, sizeof(dir)) != 0) {
+        f->rax = 0u;
+        return;
+      }
+    } else {
+      dir[0] = '\0';
+    }
+    if (f->rdx != 0u) {
+      if (win32_read_wide_utf8(t, f->rdx, prefix, sizeof(prefix)) != 0) {
+        f->rax = 0u;
+        return;
+      }
+    } else {
+      prefix[0] = '\0';
+    }
+  } else {
+    dir[0] = '\0';
+    prefix[0] = '\0';
+    if (f->rdi != 0u) {
+      (void)read_user_str(t->cr3, f->rdi, dir, sizeof(dir));
+    }
+    if (f->rdx != 0u) {
+      (void)read_user_str(t->cr3, f->rdx, prefix, sizeof(prefix));
+    }
+  }
+  if (dir[0] == '\0') {
+    copy_text(dir, sizeof(dir), "C:\\Users\\alice\\AppData\\Local\\Temp");
+  }
+  n = 0u;
+  while (dir[n] != '\0') n++;
+  if (n > 0u && dir[n - 1u] != '\\' && dir[n - 1u] != '/' && n + 1u < sizeof(dir)) {
+    dir[n++] = '\\';
+    dir[n] = '\0';
+  }
+  if (prefix[0] == '\0') {
+    copy_text(prefix, sizeof(prefix), "tmp");
+  }
+  win32_temp_counter++;
+  num = win32_temp_counter & 0xFFFFu;
+  copy_text(leaf, sizeof(leaf), prefix);
+  n = 0u;
+  while (leaf[n] != '\0' && n + 5u < sizeof(leaf)) n++;
+  leaf[n++] = (char)('0' + ((num >> 12) & 0xFu));
+  leaf[n++] = (char)('0' + ((num >> 8) & 0xFu));
+  leaf[n++] = (char)('0' + ((num >> 4) & 0xFu));
+  leaf[n++] = (char)('0' + (num & 0xFu));
+  leaf[n++] = 'T';
+  leaf[n++] = 'M';
+  leaf[n++] = 'P';
+  leaf[n] = '\0';
+  /* Compose the display path without relying on libc snprintf. */
+  {
+    UINT32 p = 0u, q = 0u;
+
+    while (dir[p] != '\0' && p + 1u < sizeof(disp)) {
+      disp[p] = dir[p];
+      p++;
+    }
+    disp[p] = '\0';
+    while (leaf[q] != '\0' && p + 1u < sizeof(disp)) {
+      disp[p++] = leaf[q++];
+    }
+    disp[p] = '\0';
+  }
+  if (win32_norm_path(disp, "/", vfs, sizeof(vfs)) != 0) {
+    f->rax = 0u;
+    return;
+  }
+  copy_text(copy, sizeof(copy), vfs);
+  if (vfs_resolve_parent(copy, &fs, &parent, &leafp) != 0 ||
+      fs == NULL || leafp == NULL || fs->readonly != 0u) {
+    f->rax = 0u;
+    return;
+  }
+  ino = fs->lookup(fs, parent, leafp);
+  if (ino == 0u) {
+    ino = fs->creat(fs, parent, leafp);
+  }
+  if (ino == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  if (wide) {
+    (void)win32_copy_out_w(t, f->r9, 260u, disp);
+  } else {
+    (void)win32_copy_out_a(t, f->r9, 260u, disp);
+  }
+  t->win32_last_error = 0u;
+  f->rax = num == 0u ? 1u : num;
+}
+
+static void api_get_temp_file_name_a(trap_frame_t *f) {
+  api_get_temp_file_name(f, 0);
+}
+
+static void api_get_temp_file_name_w(trap_frame_t *f) {
+  api_get_temp_file_name(f, 1);
+}
+
+static void api_get_disk_free_space_ex_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT64 total = 0x0000000040000000ULL; /* 1 GiB reported volume */
+  UINT64 avail = 0x0000000010000000ULL; /* 256 MiB free */
+
+  if (t == NULL) {
+    f->rax = 0u;
+    return;
+  }
+  if (f->rdx != 0u) (void)user_copy(t->cr3, f->rdx, &avail, 8u, 1);
+  if (f->r8 != 0u) (void)user_copy(t->cr3, f->r8, &total, 8u, 1);
+  if (f->r9 != 0u) (void)user_copy(t->cr3, f->r9, &avail, 8u, 1);
+  f->rax = 1u;
 }
 
 static void api_co_init(trap_frame_t *f) {
@@ -11496,6 +12947,1068 @@ static void api_crt_abs(trap_frame_t *f, int is64) {
 /* One switch for the whole extension block. Keeping it in one place makes
  * the ids contiguous with the enum tail and leaves the historical dispatch
  * untouched. */
+/* ---- synchronization objects (single-threaded semantics) ---------------- */
+
+#define WIN32_SYNC_BASE 0x27000000u
+#define WIN32_SYNC_MAX  32u
+
+typedef struct {
+  UINT8  used;
+  UINT64 owner;
+  UINT8  type;       /* 0 event, 1 mutex, 2 semaphore */
+  UINT8  manual;
+  UINT8  signaled;
+  UINT32 count;
+  UINT32 max_count;
+} win32_sync_t;
+
+static win32_sync_t g_sync[WIN32_SYNC_MAX];
+
+static void win32_sync_owner_exit(UINT64 pid) {
+  UINT32 i;
+
+  for (i = 0u; i < WIN32_SYNC_MAX; i++) {
+    if (g_sync[i].used && g_sync[i].owner == pid) {
+      memset(&g_sync[i], 0, sizeof(g_sync[i]));
+    }
+  }
+}
+
+static win32_sync_t *sync_from_handle(UINT32 h) {
+  UINT32 slot;
+
+  if ((h & 0xFFFF0000u) != WIN32_SYNC_BASE) {
+    return NULL;
+  }
+  slot = h & 0xFFFFu;
+  if (slot >= WIN32_SYNC_MAX || !g_sync[slot].used) {
+    return NULL;
+  }
+  return &g_sync[slot];
+}
+
+static win32_sync_t *sync_alloc(task_t *t, UINT8 type) {
+  UINT32 i;
+
+  if (t == NULL) {
+    return NULL;
+  }
+  for (i = 0u; i < WIN32_SYNC_MAX; i++) {
+    if (!g_sync[i].used) {
+      memset(&g_sync[i], 0, sizeof(g_sync[i]));
+      g_sync[i].used = 1u;
+      g_sync[i].owner = t->pid;
+      g_sync[i].type = type;
+      return &g_sync[i];
+    }
+  }
+  return NULL;
+}
+
+static void api_create_event(trap_frame_t *f, int wide) {
+  task_t *t = sched_current();
+  win32_sync_t *s = sync_alloc(t, 0u);
+
+  (void)wide;
+  if (s == NULL) {
+    f->rax = 0u;
+    return;
+  }
+  s->manual = (UINT8)(f->rdx != 0u);
+  s->signaled = (UINT8)(f->r8 != 0u);
+  f->rax = (UINT64)(WIN32_SYNC_BASE | (UINT32)(s - g_sync));
+}
+
+static void api_set_event(trap_frame_t *f) {
+  win32_sync_t *s = sync_from_handle((UINT32)f->rdi);
+
+  if (s == NULL || s->type != 0u) {
+    f->rax = 0u;
+    return;
+  }
+  s->signaled = 1u;
+  f->rax = 1u;
+}
+
+static void api_reset_event(trap_frame_t *f) {
+  win32_sync_t *s = sync_from_handle((UINT32)f->rdi);
+
+  if (s == NULL || s->type != 0u) {
+    f->rax = 0u;
+    return;
+  }
+  s->signaled = 0u;
+  f->rax = 1u;
+}
+
+static int sync_try_acquire(win32_sync_t *s) {
+  if (!s->signaled) {
+    return 0;
+  }
+  if (s->type == 1u) {
+    s->signaled = 0u;
+  } else if (s->type == 2u) {
+    if (s->count > 0u) {
+      s->count--;
+    }
+    if (s->count == 0u) {
+      s->signaled = 0u;
+    }
+  } else if (!s->manual) {
+    s->signaled = 0u;
+  }
+  return 1;
+}
+
+static void api_wait_single(trap_frame_t *f, int ex) {
+  task_t *t = sched_current();
+  win32_sync_t *s = sync_from_handle((UINT32)f->rdi);
+
+  (void)ex;
+  if (s == NULL) {
+    if (t != NULL) t->win32_last_error = WIN32_ERROR_INVALID_HANDLE;
+    f->rax = 0xFFFFFFFFu; /* WAIT_FAILED */
+    return;
+  }
+  if (sync_try_acquire(s)) {
+    f->rax = 0u; /* WAIT_OBJECT_0 */
+    return;
+  }
+  /* No second thread exists in this layer yet, so an unsignaled object can
+   * never become signaled while we sit here. Report a timeout instead of
+   * parking forever. */
+  f->rax = 258u; /* WAIT_TIMEOUT */
+}
+
+static void api_create_mutex(trap_frame_t *f, int wide) {
+  task_t *t = sched_current();
+  win32_sync_t *s = sync_alloc(t, 1u);
+
+  (void)wide;
+  if (s == NULL) {
+    f->rax = 0u;
+    return;
+  }
+  s->signaled = (UINT8)(f->rdx == 0u);
+  f->rax = (UINT64)(WIN32_SYNC_BASE | (UINT32)(s - g_sync));
+}
+
+static void api_release_mutex(trap_frame_t *f) {
+  win32_sync_t *s = sync_from_handle((UINT32)f->rdi);
+
+  if (s == NULL || s->type != 1u) {
+    f->rax = 0u;
+    return;
+  }
+  s->signaled = 1u;
+  f->rax = 1u;
+}
+
+static void api_create_semaphore(trap_frame_t *f, int wide) {
+  task_t *t = sched_current();
+  win32_sync_t *s = sync_alloc(t, 2u);
+
+  (void)wide;
+  if (s == NULL) {
+    f->rax = 0u;
+    return;
+  }
+  s->count = (UINT32)f->rdx;
+  s->max_count = (UINT32)f->r8;
+  if (s->max_count == 0u) {
+    s->max_count = s->count == 0u ? 1u : s->count;
+  }
+  if (s->count > s->max_count) {
+    s->count = s->max_count;
+  }
+  s->signaled = (UINT8)(s->count > 0u);
+  f->rax = (UINT64)(WIN32_SYNC_BASE | (UINT32)(s - g_sync));
+}
+
+static void api_release_semaphore(trap_frame_t *f) {
+  task_t *t = sched_current();
+  win32_sync_t *s = sync_from_handle((UINT32)f->rdi);
+  UINT32 prev;
+
+  if (s == NULL || s->type != 2u) {
+    f->rax = 0u;
+    return;
+  }
+  prev = s->count;
+  s->count += (UINT32)f->rdx;
+  if (s->count > s->max_count) {
+    s->count = s->max_count;
+  }
+  s->signaled = (UINT8)(s->count > 0u);
+  if (f->r8 != 0u) {
+    (void)user_copy(t->cr3, f->r8, &prev, 4u, 1);
+  }
+  f->rax = 1u;
+}
+
+static void api_wait_multiple(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT32 count = (UINT32)f->rdi;
+  UINT64 arr = f->rdx;
+  UINT32 all = (UINT32)f->r8;
+  UINT32 handles[64];
+  UINT32 i;
+
+  if (t == NULL || count == 0u || count > 64u || arr == 0u) {
+    f->rax = 0xFFFFFFFFu;
+    return;
+  }
+  for (i = 0u; i < count; i++) {
+    if (user_copy(t->cr3, arr + (UINT64)i * 8u, &handles[i], 4u, 0) != 0) {
+      f->rax = 0xFFFFFFFFu;
+      return;
+    }
+  }
+  if (all != 0u) {
+    for (i = 0u; i < count; i++) {
+      win32_sync_t *s = sync_from_handle(handles[i]);
+
+      if (s == NULL || !s->signaled) {
+        f->rax = 258u;
+        return;
+      }
+    }
+    for (i = 0u; i < count; i++) {
+      win32_sync_t *s = sync_from_handle(handles[i]);
+
+      if (s != NULL) {
+        (void)sync_try_acquire(s);
+      }
+    }
+    f->rax = 0u;
+    return;
+  }
+  for (i = 0u; i < count; i++) {
+    win32_sync_t *s = sync_from_handle(handles[i]);
+
+    if (s != NULL && s->signaled) {
+      (void)sync_try_acquire(s);
+      f->rax = (UINT64)i;
+      return;
+    }
+  }
+  f->rax = 258u;
+}
+
+static void api_get_exit_code_process(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT32 code = 0u;
+
+  if (t == NULL) {
+    f->rax = 0u;
+    return;
+  }
+  if (f->rdx != 0u) {
+    (void)user_copy(t->cr3, f->rdx, &code, 4u, 1);
+  }
+  f->rax = 1u;
+}
+
+/* ---- system information and Unicode environment strings ----------------- */
+
+static void api_get_version_ex_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT8 vi[276];
+  UINT32 want;
+  UINT32 size;
+  UINT32 maj, min, build;
+
+  if (t == NULL) {
+    f->rax = 0u;
+    return;
+  }
+  if (user_copy(t->cr3, f->rdi, vi, 4u, 0) != 0) {
+    f->rax = 0u;
+    return;
+  }
+  want = (UINT32)vi[0] | ((UINT32)vi[1] << 8) | ((UINT32)vi[2] << 16) |
+         ((UINT32)vi[3] << 24);
+  if (want < 20u) {
+    f->rax = 0u;
+    return;
+  }
+  memset(vi, 0, sizeof(vi));
+  compat_version(&maj, &min, &build);
+  vi[0] = (UINT8)(want & 0xFFu);
+  vi[1] = (UINT8)((want >> 8) & 0xFFu);
+  vi[2] = (UINT8)((want >> 16) & 0xFFu);
+  vi[3] = (UINT8)((want >> 24) & 0xFFu);
+  vi[4] = (UINT8)(maj & 0xFFu);
+  vi[5] = (UINT8)((maj >> 8) & 0xFFu);
+  vi[6] = (UINT8)((maj >> 16) & 0xFFu);
+  vi[7] = (UINT8)((maj >> 24) & 0xFFu);
+  vi[8] = (UINT8)(min & 0xFFu);
+  vi[9] = (UINT8)((min >> 8) & 0xFFu);
+  vi[10] = (UINT8)((min >> 16) & 0xFFu);
+  vi[11] = (UINT8)((min >> 24) & 0xFFu);
+  vi[12] = (UINT8)(build & 0xFFu);
+  vi[13] = (UINT8)((build >> 8) & 0xFFu);
+  vi[14] = (UINT8)((build >> 16) & 0xFFu);
+  vi[15] = (UINT8)((build >> 24) & 0xFFu);
+  vi[16] = 2u;
+  size = want > sizeof(vi) ? sizeof(vi) : want;
+  if (user_copy(t->cr3, f->rdi, vi, size, 1) != 0) {
+    f->rax = 0u;
+    return;
+  }
+  f->rax = 1u;
+}
+
+static void api_get_native_system_info(trap_frame_t *f) {
+  api_system_info(f);
+}
+
+static void api_is_processor_feature_present(trap_frame_t *f) {
+  UINT32 feat = (UINT32)f->rdi;
+
+  switch (feat) {
+  case 3u:
+  case 4u:
+  case 6u:
+  case 8u:
+  case 10u:
+  case 12u:
+  case 13u:
+  case 17u:
+  case 23u:
+  case 36u:
+  case 37u:
+  case 40u:
+    f->rax = 1u;
+    return;
+  default:
+    f->rax = 0u;
+    return;
+  }
+}
+
+static void api_get_system_time_precise(trap_frame_t *f) {
+  api_get_system_time_as_file_time(f);
+}
+
+static void api_get_startup_info(trap_frame_t *f, int wide) {
+  task_t *t = sched_current();
+  UINT8 si[104];
+
+  (void)wide;
+  if (t == NULL || f->rdi == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  memset(si, 0, sizeof(si));
+  si[0] = 104u;
+  (void)user_copy(t->cr3, f->rdi, si, sizeof(si), 1);
+  f->rax = 0u;
+}
+
+static void api_get_env_strings(trap_frame_t *f, int wide) {
+  task_t *t = sched_current();
+  static UINT16 wblock[2048];
+  static char ablock[2048];
+  UINT32 i, j, pos = 0u;
+  win32_alloc_t *a;
+  UINT64 bytes;
+
+  if (t == NULL) {
+    f->rax = 0u;
+    return;
+  }
+  if (wide) {
+    memset(wblock, 0, sizeof(wblock));
+    for (i = 0u; i < WIN32_ENV_COUNT; i++) {
+      const char *parts[3];
+      UINT32 p;
+
+      parts[0] = g_env_keys[i];
+      parts[1] = "=";
+      parts[2] = g_env_vals[i];
+      for (p = 0u; p < 3u; p++) {
+        const char *s = parts[p];
+        UINT32 n = 0u;
+        UINT16 tmp[256];
+        UINT32 wn;
+
+        while (s[n] != '\0') n++;
+        wn = win32_utf8_to_wide(s, n, tmp, 255u);
+        for (j = 0u; j < wn && pos + 1u < 2047u; j++) {
+          wblock[pos++] = tmp[j];
+        }
+      }
+      if (pos + 1u < 2048u) {
+        wblock[pos++] = 0u;
+      }
+    }
+    wblock[pos++] = 0u;
+    bytes = (UINT64)pos * 2u;
+    a = arena_carve(t, bytes);
+    if (a == NULL) {
+      f->rax = 0u;
+      return;
+    }
+    if (user_copy(t->cr3, a->va, wblock, (UINT32)bytes, 1) != 0) {
+      f->rax = 0u;
+      return;
+    }
+    f->rax = a->va;
+  } else {
+    memset(ablock, 0, sizeof(ablock));
+    for (i = 0u; i < WIN32_ENV_COUNT; i++) {
+      const char *parts[4];
+
+      parts[0] = g_env_keys[i];
+      parts[1] = "=";
+      parts[2] = g_env_vals[i];
+      for (j = 0u; j < 3u; j++) {
+        const char *s = parts[j];
+        UINT32 k;
+
+        for (k = 0u; s[k] != '\0' && pos + 1u < 2047u; k++) {
+          ablock[pos++] = s[k];
+        }
+      }
+      if (pos + 1u < 2048u) {
+        ablock[pos++] = '\0';
+      }
+    }
+    ablock[pos++] = '\0';
+    a = arena_carve(t, pos);
+    if (a == NULL) {
+      f->rax = 0u;
+      return;
+    }
+    if (user_copy(t->cr3, a->va, ablock, pos, 1) != 0) {
+      f->rax = 0u;
+      return;
+    }
+    f->rax = a->va;
+  }
+}
+
+static void api_free_env_strings(trap_frame_t *f, int wide) {
+  task_t *t = sched_current();
+
+  (void)wide;
+  if (t == NULL || f->rdi == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  f->rax = (UINT64)arena_release(t->pid, f->rdi);
+}
+
+static UINT32 env_expand_utf8(const char *in, char *out, UINT32 cap) {
+  UINT32 i = 0u, p = 0u;
+
+  while (in[i] != '\0') {
+    if (in[i] == '%') {
+      UINT32 end = i + 1u;
+      const char *val = NULL;
+
+      while (in[end] != '\0' && in[end] != '%' && end < i + 64u) {
+        end++;
+      }
+      if (in[end] == '%' && end > i) {
+        val = win32_env_lookup_n(in + i + 1u, end - i - 1u);
+      }
+      if (val != NULL) {
+        UINT32 v = 0u;
+
+        while (val[v] != '\0' && p + 1u < cap) {
+          out[p++] = val[v++];
+        }
+        i = end + 1u;
+        continue;
+      }
+      if (in[end] == '%' && end > i + 1u) {
+        UINT32 k = i;
+        while (k <= end && p + 1u < cap) {
+          out[p++] = in[k++];
+        }
+        i = end + 1u;
+        continue;
+      }
+    }
+    if (p + 1u < cap) {
+      out[p++] = in[i];
+    }
+    i++;
+  }
+  out[p] = '\0';
+  return p;
+}
+
+static void api_expand_environment_strings(trap_frame_t *f, int wide) {
+  task_t *t = sched_current();
+  char in[1024];
+  char out[2048];
+  UINT32 n;
+  UINT64 src = f->rdi;
+  UINT64 dst = f->rdx;
+  UINT32 cap = (UINT32)f->r8;
+
+  if (t == NULL) {
+    f->rax = 0u;
+    return;
+  }
+  if (wide) {
+    if (win32_read_wide_utf8(t, src, in, sizeof(in)) != 0) {
+      f->rax = 0u;
+      return;
+    }
+  } else if (read_user_str(t->cr3, src, in, sizeof(in)) != 0) {
+    f->rax = 0u;
+    return;
+  }
+  n = env_expand_utf8(in, out, sizeof(out));
+  if (wide) {
+    UINT16 w[1024];
+    UINT32 wn = win32_utf8_to_wide(out, n, w, 1023u);
+    UINT32 i;
+
+    w[wn] = 0u;
+    if (dst != 0u && cap > 0u) {
+      UINT32 k = (wn < cap - 1u) ? wn : (cap - 1u);
+
+      for (i = 0u; i <= k; i++) {
+        (void)user_copy(t->cr3, dst + (UINT64)i * 2u, &w[i], 2u, 1);
+      }
+    }
+    f->rax = wn + 1u;
+  } else {
+    UINT32 i;
+    UINT32 k = 0u;
+
+    if (dst != 0u && cap > 0u) {
+      k = (n < cap - 1u) ? n : (cap - 1u);
+      for (i = 0u; i <= k; i++) {
+        UINT8 z = (i < k) ? (UINT8)out[i] : 0u;
+        (void)user_copy(t->cr3, dst + i, &z, 1u, 1);
+      }
+    }
+    f->rax = n + 1u;
+  }
+}
+
+static void api_get_user_name_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT32 size = 0u;
+  const char *name = "alice";
+  UINT32 req = 6u;
+  UINT16 w[8];
+  UINT32 i;
+
+  if (t == NULL || f->rdx == 0u ||
+      user_copy(t->cr3, f->rdx, &size, 4u, 0) != 0) {
+    f->rax = 0u;
+    return;
+  }
+  if (size < req || f->rdi == 0u) {
+    (void)user_copy(t->cr3, f->rdx, &req, 4u, 1);
+    t->win32_last_error = 122u;
+    f->rax = 0u;
+    return;
+  }
+  for (i = 0u; i < 6u; i++) {
+    w[i] = (UINT16)(unsigned char)name[i];
+  }
+  for (i = 0u; i < 6u; i++) {
+    (void)user_copy(t->cr3, f->rdi + (UINT64)i * 2u, &w[i], 2u, 1);
+  }
+  (void)user_copy(t->cr3, f->rdx, &req, 4u, 1);
+  f->rax = 1u;
+}
+
+static void api_get_computer_name_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT32 size = 0u;
+  const char *name = "NOVUS";
+  UINT32 len = 5u;
+  UINT16 w[8];
+  UINT32 i;
+
+  if (t == NULL || f->rdx == 0u ||
+      user_copy(t->cr3, f->rdx, &size, 4u, 0) != 0) {
+    f->rax = 0u;
+    return;
+  }
+  if (size < len + 1u || f->rdi == 0u) {
+    UINT32 req = len + 1u;
+
+    (void)user_copy(t->cr3, f->rdx, &req, 4u, 1);
+    t->win32_last_error = 122u;
+    f->rax = 0u;
+    return;
+  }
+  for (i = 0u; i <= len; i++) {
+    w[i] = (UINT16)(unsigned char)name[i];
+  }
+  for (i = 0u; i <= len; i++) {
+    (void)user_copy(t->cr3, f->rdi + (UINT64)i * 2u, &w[i], 2u, 1);
+  }
+  (void)user_copy(t->cr3, f->rdx, &len, 4u, 1);
+  f->rax = 1u;
+}
+
+static void api_get_cp_info(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT8 info[20];
+
+  if (t == NULL || f->rdx == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  memset(info, 0, sizeof(info));
+  info[0] = 1u;
+  info[2] = '?';
+  (void)user_copy(t->cr3, f->rdx, info, sizeof(info), 1);
+  f->rax = 1u;
+}
+
+/* ---- shell, shlwapi and wide string helpers ----------------------------- */
+
+static UINT32 wide_u16_len(const UINT16 *w) {
+  UINT32 n = 0u;
+
+  while (w[n] != 0u) n++;
+  return n;
+}
+
+static void wide_u16_copy(UINT16 *dst, UINT32 cap, const UINT16 *src) {
+  UINT32 i = 0u;
+
+  if (cap == 0u) return;
+  while (src[i] != 0u && i + 1u < cap) {
+    dst[i] = src[i];
+    i++;
+  }
+  dst[i] = 0u;
+}
+
+static UINT32 wide_read_user(task_t *t, UINT64 va, UINT16 *out, UINT32 cap) {
+  UINT32 i;
+
+  if (t == NULL || va == 0u || out == NULL || cap == 0u) {
+    if (out != NULL && cap > 0u) out[0] = 0u;
+    return 0u;
+  }
+  for (i = 0u; i + 1u < cap; i++) {
+    UINT16 c = 0u;
+
+    if (user_copy(t->cr3, va + (UINT64)i * 2u, &c, 2u, 0) != 0) {
+      break;
+    }
+    out[i] = c;
+    if (c == 0u) {
+      return i;
+    }
+  }
+  out[i] = 0u;
+  return i;
+}
+
+static void wide_write_user(task_t *t, UINT64 va, const UINT16 *w) {
+  UINT32 i = 0u;
+
+  if (t == NULL || va == 0u || w == NULL) return;
+  while (i < 512u) {
+    (void)user_copy(t->cr3, va + (UINT64)i * 2u, (void *)&w[i], 2u, 1);
+    if (w[i] == 0u) break;
+    i++;
+  }
+}
+
+static void api_command_line_to_argv_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT16 cmd[512];
+  UINT16 args[32][260];
+  UINT32 argc = 0u;
+  UINT32 i = 0u, n;
+  UINT32 total = 0u;
+  UINT32 header;
+  win32_alloc_t *a;
+  UINT64 ptrs[33];
+  UINT64 cursor;
+
+  if (t == NULL || f->rdi == 0u) {
+    if (t != NULL) t->win32_last_error = 87u;
+    f->rax = 0u;
+    return;
+  }
+  n = wide_read_user(t, f->rdi, cmd, 512u);
+  while (i < n) {
+    UINT32 len = 0u;
+    int quote = 0;
+
+    while (i < n && (cmd[i] == ' ' || cmd[i] == '\t')) i++;
+    if (i >= n) break;
+    if (argc >= 32u) break;
+    while (i < n) {
+      UINT16 c = cmd[i];
+
+      if (!quote && (c == ' ' || c == '\t')) {
+        break;
+      }
+      if (c == '"') {
+        quote = !quote;
+        i++;
+        continue;
+      }
+      if (c == '\\' && i + 1u < n && cmd[i + 1u] == '"') {
+        cmd[i] = '\\';
+        if (len + 1u < 259u) args[argc][len++] = '"';
+        i += 2u;
+        continue;
+      }
+      if (len + 1u < 259u) {
+        args[argc][len++] = c;
+      }
+      i++;
+    }
+    args[argc][len] = 0u;
+    total += len + 1u;
+    argc++;
+  }
+  header = (argc + 1u) * 8u;
+  a = arena_carve(t, header + (UINT64)total * 2u);
+  if (a == NULL) {
+    t->win32_last_error = 8u;
+    f->rax = 0u;
+    return;
+  }
+  if (argc == 0u) {
+    t->win32_last_error = 9202u;
+  } else {
+    t->win32_last_error = 0u;
+  }
+  cursor = a->va + header;
+  for (i = 0u; i < argc; i++) {
+    UINT32 alen = wide_u16_len(args[i]);
+
+    ptrs[i] = cursor;
+    (void)user_copy(t->cr3, cursor, args[i], (alen + 1u) * 2u, 1);
+    cursor += (UINT64)(alen + 1u) * 2u;
+  }
+  ptrs[argc] = 0u;
+  for (i = 0u; i <= argc; i++) {
+    (void)user_copy(t->cr3, a->va + (UINT64)i * 8u, &ptrs[i], 8u, 1);
+  }
+  if (f->rdx != 0u) {
+    (void)user_copy(t->cr3, f->rdx, &argc, 4u, 1);
+  }
+  f->rax = a->va;
+}
+
+static void api_shell_execute_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+
+  if (t != NULL) {
+    t->win32_last_error = 1155u;
+  }
+  f->rax = 0u;
+}
+
+static int path_exists_wide(task_t *t, UINT64 va, UINT16 *mode_out) {
+  char path[VFS_PATH_MAX];
+  vfs_fs_t *fs = NULL;
+  UINT32 ino;
+  UINT64 size = 0u;
+  UINT16 mode = 0u;
+
+  if (win32_path_wide(t, va, path, sizeof(path)) != 0) {
+    return 0;
+  }
+  ino = vfs_resolve_path(path, &fs);
+  if (ino == 0u || fs == NULL) {
+    return 0;
+  }
+  if (fs->stat != NULL && fs->stat(fs, ino, &size, &mode) == 0) {
+    if (mode_out != NULL) *mode_out = mode;
+  } else if (mode_out != NULL) {
+    *mode_out = 0u;
+  }
+  return 1;
+}
+
+static void api_path_file_exists_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+
+  f->rax = (t != NULL && path_exists_wide(t, f->rdi, NULL)) ? 1u : 0u;
+}
+
+static void api_path_is_directory_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT16 mode = 0u;
+
+  f->rax = (t != NULL && path_exists_wide(t, f->rdi, &mode) &&
+           mode == VFS_MODE_DIR) ? 1u : 0u;
+}
+
+static void api_path_remove_file_spec_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT16 w[520];
+  UINT32 n, i;
+  UINT32 last = 0xFFFFFFFFu;
+
+  if (t == NULL) {
+    f->rax = 0u;
+    return;
+  }
+  n = wide_read_user(t, f->rdi, w, 520u);
+  for (i = 0u; i < n; i++) {
+    if (w[i] == '\\' || w[i] == '/') last = i;
+  }
+  if (last == 0xFFFFFFFFu) {
+    f->rax = 0u;
+    return;
+  }
+  if (last == 0u) {
+    w[0] = '\\';
+    w[1] = 0u;
+  } else {
+    w[last] = 0u;
+  }
+  wide_write_user(t, f->rdi, w);
+  f->rax = 1u;
+}
+
+static void api_path_find_file_name_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT16 w[520];
+  UINT32 n, i;
+  UINT32 last = 0xFFFFFFFFu;
+
+  if (t == NULL || f->rdi == 0u) {
+    f->rax = f->rdi;
+    return;
+  }
+  n = wide_read_user(t, f->rdi, w, 520u);
+  for (i = 0u; i < n; i++) {
+    if (w[i] == '\\' || w[i] == '/') last = i;
+  }
+  f->rax = f->rdi + (UINT64)(last == 0xFFFFFFFFu ? 0u : last + 1u) * 2u;
+}
+
+static void api_path_strip_path_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT16 w[520];
+  UINT32 n, i;
+  UINT32 last = 0xFFFFFFFFu;
+
+  if (t == NULL) {
+    f->rax = 0u;
+    return;
+  }
+  n = wide_read_user(t, f->rdi, w, 520u);
+  for (i = 0u; i < n; i++) {
+    if (w[i] == '\\' || w[i] == '/') last = i;
+  }
+  if (last != 0xFFFFFFFFu) {
+    UINT16 tmp[520];
+
+    wide_u16_copy(tmp, 520u, w + last + 1u);
+    wide_write_user(t, f->rdi, tmp);
+  }
+  f->rax = 0u;
+}
+
+static void api_path_combine_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT16 dir[520], file[520], out[520];
+  UINT32 dn, fn, i;
+  int absolute = 0;
+
+  if (t == NULL || f->rdi == 0u) {
+    f->rax = 0u;
+    return;
+  }
+  dn = wide_read_user(t, f->rdx, dir, 520u);
+  fn = wide_read_user(t, f->r8, file, 520u);
+  (void)fn;
+  if (wide_u16_len(file) >= 2u && file[1] == ':') absolute = 1;
+  if (file[0] == '\\' || file[0] == '/') absolute = 1;
+  if (absolute || dn == 0u) {
+    wide_u16_copy(out, 520u, file);
+  } else {
+    i = 0u;
+    while (i < dn && i + 1u < 520u) {
+      out[i] = dir[i];
+      i++;
+    }
+    if (i > 0u && out[i - 1u] != '\\' && out[i - 1u] != '/' && i + 1u < 520u) {
+      out[i++] = '\\';
+    }
+    dn = 0u;
+    while (file[dn] != 0u && i + 1u < 520u) {
+      out[i++] = file[dn++];
+    }
+    out[i] = 0u;
+  }
+  wide_write_user(t, f->rdi, out);
+  f->rax = f->rdi;
+}
+
+static void api_path_append_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT16 path[520], more[520], out[520];
+  UINT32 pn, mn, i;
+
+  if (t == NULL) {
+    f->rax = 0u;
+    return;
+  }
+  pn = wide_read_user(t, f->rdi, path, 520u);
+  (void)wide_read_user(t, f->rdx, more, 520u);
+  for (i = 0u; i < pn && i + 1u < 520u; i++) out[i] = path[i];
+  if (i > 0u && more[0] != 0u && out[i - 1u] != '\\' && out[i - 1u] != '/' &&
+      i + 1u < 520u) {
+    out[i++] = '\\';
+  }
+  mn = 0u;
+  while (more[mn] != 0u && i + 1u < 520u) out[i++] = more[mn++];
+  out[i] = 0u;
+  wide_write_user(t, f->rdi, out);
+  f->rax = 1u;
+}
+
+static void api_path_add_extension_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT16 path[520], ext[520], out[520];
+  UINT32 pn, en, i, base = 0u;
+  int has_dot = 0;
+
+  if (t == NULL) {
+    f->rax = 0u;
+    return;
+  }
+  pn = wide_read_user(t, f->rdi, path, 520u);
+  (void)wide_read_user(t, f->rdx, ext, 520u);
+  for (i = 0u; i < pn; i++) {
+    if (path[i] == '\\' || path[i] == '/') base = i + 1u;
+  }
+  for (i = base; i < pn; i++) {
+    if (path[i] == '.') { has_dot = 1; break; }
+  }
+  if (has_dot || ext[0] == 0u) {
+    f->rax = 1u;
+    return;
+  }
+  for (i = 0u; i < pn && i + 1u < 520u; i++) out[i] = path[i];
+  en = 0u;
+  while (ext[en] != 0u && i + 1u < 520u) out[i++] = ext[en++];
+  out[i] = 0u;
+  wide_write_user(t, f->rdi, out);
+  f->rax = 1u;
+}
+
+static void api_lstr_cmp_w(trap_frame_t *f, int insensitive) {
+  task_t *t = sched_current();
+  UINT16 a[520], b[520];
+  UINT32 i;
+
+  if (t == NULL) {
+    f->rax = 0u;
+    return;
+  }
+  (void)wide_read_user(t, f->rdi, a, 520u);
+  (void)wide_read_user(t, f->rdx, b, 520u);
+  for (i = 0u; ; i++) {
+    UINT16 ca = a[i], cb = b[i];
+
+    if (insensitive) {
+      if (ca >= 'A' && ca <= 'Z') ca = (UINT16)(ca + 32u);
+      if (cb >= 'A' && cb <= 'Z') cb = (UINT16)(cb + 32u);
+    }
+    if (ca != cb) {
+      f->rax = ca < cb ? (UINT64)-1 : 1u;
+      return;
+    }
+    if (ca == 0u) {
+      f->rax = 0u;
+      return;
+    }
+  }
+}
+
+static void api_lstr_cat_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT16 a[520], b[520], out[520];
+  UINT32 an, i;
+
+  if (t == NULL || f->rdi == 0u) {
+    f->rax = f->rdi;
+    return;
+  }
+  an = wide_read_user(t, f->rdi, a, 520u);
+  (void)wide_read_user(t, f->rdx, b, 520u);
+  for (i = 0u; i < an && i + 1u < 520u; i++) out[i] = a[i];
+  an = 0u;
+  while (b[an] != 0u && i + 1u < 520u) out[i++] = b[an++];
+  out[i] = 0u;
+  wide_write_user(t, f->rdi, out);
+  f->rax = f->rdi;
+}
+
+static void api_lstr_cpyn_a(trap_frame_t *f) {
+  task_t *t = sched_current();
+  char src[520];
+  UINT32 n = (UINT32)f->r8;
+  UINT32 i;
+
+  if (t == NULL || f->rdi == 0u || n == 0u) {
+    f->rax = f->rdi;
+    return;
+  }
+  if (f->rdx == 0u) {
+    src[0] = '\0';
+  } else {
+    (void)read_user_str(t->cr3, f->rdx, src, sizeof(src));
+  }
+  for (i = 0u; i + 1u < n; i++) {
+    UINT8 c = (UINT8)src[i];
+
+    (void)user_copy(t->cr3, f->rdi + i, &c, 1u, 1);
+    if (c == 0u) break;
+  }
+  if (i >= n - 1u) {
+    UINT8 z = 0u;
+    (void)user_copy(t->cr3, f->rdi + n - 1u, &z, 1u, 1);
+  }
+  f->rax = f->rdi;
+}
+
+static void api_lstr_cpyn_w(trap_frame_t *f) {
+  task_t *t = sched_current();
+  UINT16 src[520], out[520];
+  UINT32 n = (UINT32)f->r8;
+  UINT32 i;
+
+  if (t == NULL || f->rdi == 0u || n == 0u) {
+    f->rax = f->rdi;
+    return;
+  }
+  if (f->rdx == 0u) {
+    src[0] = 0u;
+  } else {
+    (void)wide_read_user(t, f->rdx, src, 520u);
+  }
+  for (i = 0u; i + 1u < n && i < 519u; i++) {
+    out[i] = src[i];
+    if (src[i] == 0u) break;
+  }
+  if (i >= 519u) i = 519u;
+  if (i + 1u < n) {
+    out[i] = 0u;
+  } else {
+    out[n - 1u] = 0u;
+  }
+  wide_write_user(t, f->rdi, out);
+  f->rax = f->rdi;
+}
+
 static void win32_api_ext(task_t *t, trap_frame_t *f, UINT32 api) {
   switch (api) {
   case WIN32_API_GET_MODULE_HANDLE_W:
@@ -11924,6 +14437,249 @@ static void win32_api_ext(task_t *t, trap_frame_t *f, UINT32 api) {
     return;
   case WIN32_API_CRT_SRAND:
     api_crt_srand(f);
+    return;
+  case WIN32_API_REG_OPEN_KEY_EX_W:
+    api_reg_open_w(f);
+    return;
+  case WIN32_API_REG_CREATE_KEY_EX_A:
+    api_reg_create(f, 0);
+    return;
+  case WIN32_API_REG_CREATE_KEY_EX_W:
+    api_reg_create(f, 1);
+    return;
+  case WIN32_API_REG_QUERY_VALUE_EX_W:
+    api_reg_query_w(f);
+    return;
+  case WIN32_API_REG_SET_VALUE_EX_W:
+    api_reg_set_w(f);
+    return;
+  case WIN32_API_REG_DELETE_KEY_A:
+    api_reg_delete_key(f, 0);
+    return;
+  case WIN32_API_REG_DELETE_KEY_W:
+    api_reg_delete_key(f, 1);
+    return;
+  case WIN32_API_REG_DELETE_VALUE_A:
+    api_reg_delete_value(f, 0);
+    return;
+  case WIN32_API_REG_DELETE_VALUE_W:
+    api_reg_delete_value(f, 1);
+    return;
+  case WIN32_API_REG_ENUM_KEY_EX_A:
+    reg_enum_key_common(f, 0);
+    return;
+  case WIN32_API_REG_ENUM_KEY_EX_W:
+    reg_enum_key_common(f, 1);
+    return;
+  case WIN32_API_REG_ENUM_VALUE_A:
+    reg_enum_value_common(f, 0);
+    return;
+  case WIN32_API_REG_ENUM_VALUE_W:
+    reg_enum_value_common(f, 1);
+    return;
+  case WIN32_API_REG_QUERY_INFO_KEY_A:
+    reg_query_info_common(f, 0);
+    return;
+  case WIN32_API_REG_QUERY_INFO_KEY_W:
+    reg_query_info_common(f, 1);
+    return;
+  case WIN32_API_REG_FLUSH_KEY:
+    f->rax = reg_save() == 0 ? WIN32_ERROR_SUCCESS : WIN32_ERROR_INVALID_PARAM;
+    return;
+  case WIN32_API_FIND_NEXT_FILE_W:
+    api_find_next_w(f);
+    return;
+  case WIN32_API_FIND_FIRST_FILE_EX_A:
+    api_find_first_ex(f, 0);
+    return;
+  case WIN32_API_FIND_FIRST_FILE_EX_W:
+    api_find_first_ex(f, 1);
+    return;
+  case WIN32_API_DELETE_FILE_W:
+    api_delete_file_w(f);
+    return;
+  case WIN32_API_CREATE_DIRECTORY_W:
+    api_create_directory_w(f);
+    return;
+  case WIN32_API_REMOVE_DIRECTORY_W:
+    api_remove_directory_w(f);
+    return;
+  case WIN32_API_MOVE_FILE_W:
+    api_move_file_w(f);
+    return;
+  case WIN32_API_COPY_FILE_W:
+    api_copy_file_w(f);
+    return;
+  case WIN32_API_MOVE_FILE_EX_A:
+    api_move_file_ex_a(f);
+    return;
+  case WIN32_API_MOVE_FILE_EX_W:
+    api_move_file_ex_w(f);
+    return;
+  case WIN32_API_COPY_FILE_EX_W:
+    api_copy_file_ex_w(f);
+    return;
+  case WIN32_API_GET_CURRENT_DIRECTORY_W:
+    api_get_current_directory_w(f);
+    return;
+  case WIN32_API_SET_CURRENT_DIRECTORY_W:
+    api_set_current_directory_w(f);
+    return;
+  case WIN32_API_GET_FULL_PATH_NAME_W:
+    api_get_full_path_name_w(f);
+    return;
+  case WIN32_API_GET_FILE_ATTRIBUTES_EX_A:
+    api_get_file_attributes_ex_a(f);
+    return;
+  case WIN32_API_GET_FILE_ATTRIBUTES_EX_W:
+    api_get_file_attributes_ex_w(f);
+    return;
+  case WIN32_API_SET_FILE_ATTRIBUTES_A:
+    api_set_file_attributes_a(f);
+    return;
+  case WIN32_API_SET_FILE_ATTRIBUTES_W:
+    api_set_file_attributes_w(f);
+    return;
+  case WIN32_API_GET_TEMP_FILE_NAME_A:
+    api_get_temp_file_name_a(f);
+    return;
+  case WIN32_API_GET_TEMP_FILE_NAME_W:
+    api_get_temp_file_name_w(f);
+    return;
+  case WIN32_API_GET_DISK_FREE_SPACE_EX_W:
+    api_get_disk_free_space_ex_w(f);
+    return;
+  case WIN32_API_CREATE_EVENT_A:
+    api_create_event(f, 0);
+    return;
+  case WIN32_API_CREATE_EVENT_W:
+    api_create_event(f, 1);
+    return;
+  case WIN32_API_SET_EVENT:
+    api_set_event(f);
+    return;
+  case WIN32_API_RESET_EVENT:
+    api_reset_event(f);
+    return;
+  case WIN32_API_WAIT_FOR_SINGLE_OBJECT:
+    api_wait_single(f, 0);
+    return;
+  case WIN32_API_WAIT_FOR_SINGLE_OBJECT_EX:
+    api_wait_single(f, 1);
+    return;
+  case WIN32_API_CREATE_MUTEX_A:
+    api_create_mutex(f, 0);
+    return;
+  case WIN32_API_CREATE_MUTEX_W:
+    api_create_mutex(f, 1);
+    return;
+  case WIN32_API_RELEASE_MUTEX:
+    api_release_mutex(f);
+    return;
+  case WIN32_API_CREATE_SEMAPHORE_A:
+    api_create_semaphore(f, 0);
+    return;
+  case WIN32_API_CREATE_SEMAPHORE_W:
+    api_create_semaphore(f, 1);
+    return;
+  case WIN32_API_RELEASE_SEMAPHORE:
+    api_release_semaphore(f);
+    return;
+  case WIN32_API_WAIT_FOR_MULTIPLE_OBJECTS:
+    api_wait_multiple(f);
+    return;
+  case WIN32_API_GET_EXIT_CODE_PROCESS:
+    api_get_exit_code_process(f);
+    return;
+  case WIN32_API_GET_VERSION_EX_W:
+    api_get_version_ex_w(f);
+    return;
+  case WIN32_API_GET_NATIVE_SYSTEM_INFO:
+    api_get_native_system_info(f);
+    return;
+  case WIN32_API_IS_PROCESSOR_FEATURE_PRESENT:
+    api_is_processor_feature_present(f);
+    return;
+  case WIN32_API_GET_SYSTEM_TIME_PRECISE_AS_FILE_TIME:
+    api_get_system_time_precise(f);
+    return;
+  case WIN32_API_GET_STARTUP_INFO_A:
+    api_get_startup_info(f, 0);
+    return;
+  case WIN32_API_GET_STARTUP_INFO_W:
+    api_get_startup_info(f, 1);
+    return;
+  case WIN32_API_GET_ENVIRONMENT_STRINGS_A:
+    api_get_env_strings(f, 0);
+    return;
+  case WIN32_API_GET_ENVIRONMENT_STRINGS_W:
+    api_get_env_strings(f, 1);
+    return;
+  case WIN32_API_FREE_ENVIRONMENT_STRINGS_A:
+    api_free_env_strings(f, 0);
+    return;
+  case WIN32_API_FREE_ENVIRONMENT_STRINGS_W:
+    api_free_env_strings(f, 1);
+    return;
+  case WIN32_API_EXPAND_ENVIRONMENT_STRINGS_A:
+    api_expand_environment_strings(f, 0);
+    return;
+  case WIN32_API_EXPAND_ENVIRONMENT_STRINGS_W:
+    api_expand_environment_strings(f, 1);
+    return;
+  case WIN32_API_GET_USER_NAME_W:
+    api_get_user_name_w(f);
+    return;
+  case WIN32_API_GET_COMPUTER_NAME_W:
+    api_get_computer_name_w(f);
+    return;
+  case WIN32_API_GET_CP_INFO:
+    api_get_cp_info(f);
+    return;
+  case WIN32_API_COMMAND_LINE_TO_ARGV_W:
+    api_command_line_to_argv_w(f);
+    return;
+  case WIN32_API_SHELL_EXECUTE_W:
+    api_shell_execute_w(f);
+    return;
+  case WIN32_API_PATH_FILE_EXISTS_W:
+    api_path_file_exists_w(f);
+    return;
+  case WIN32_API_PATH_IS_DIRECTORY_W:
+    api_path_is_directory_w(f);
+    return;
+  case WIN32_API_PATH_REMOVE_FILE_SPEC_W:
+    api_path_remove_file_spec_w(f);
+    return;
+  case WIN32_API_PATH_FIND_FILE_NAME_W:
+    api_path_find_file_name_w(f);
+    return;
+  case WIN32_API_PATH_COMBINE_W:
+    api_path_combine_w(f);
+    return;
+  case WIN32_API_PATH_STRIP_PATH_W:
+    api_path_strip_path_w(f);
+    return;
+  case WIN32_API_PATH_APPEND_W:
+    api_path_append_w(f);
+    return;
+  case WIN32_API_PATH_ADD_EXTENSION_W:
+    api_path_add_extension_w(f);
+    return;
+  case WIN32_API_LSTR_CMP_W:
+    api_lstr_cmp_w(f, 0);
+    return;
+  case WIN32_API_LSTR_CMPI_W:
+    api_lstr_cmp_w(f, 1);
+    return;
+  case WIN32_API_LSTR_CAT_W:
+    api_lstr_cat_w(f);
+    return;
+  case WIN32_API_LSTR_CPY_N_A:
+    api_lstr_cpyn_a(f);
+    return;
+  case WIN32_API_LSTR_CPY_N_W:
+    api_lstr_cpyn_w(f);
     return;
   default:
     t->win32_last_error = WIN32_ERROR_INVALID_PARAM;

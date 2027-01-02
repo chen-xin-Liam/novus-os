@@ -36,6 +36,8 @@
 #include "gpt.h"
 #include "novusfs.h"
 #include "nkm.h"
+#include "components.h"
+#include "nvus_paths.h"
 
 #ifndef CONFIG_NOVUS_MERKLE
 #define CONFIG_NOVUS_MERKLE 1
@@ -1692,9 +1694,6 @@ static void wpkg_load(void) {
 #if CONFIG_NOVUS_INSTALLER && CONFIG_NOVUS_INSTALLER_TEXT
 
 /* Unattended installs never pick an existing OS, including Novus. */
-/* Pick a plausible target: a whole disk (not a partition), writable, not
- * removable and not already somebody's system. Returns NULL when there is
- * none. */
 /* Say why a device was not offered. "No writable whole disk found" is
  * true and useless on a machine with two disks in it: what is needed is
  * which disk, and what about it ruled it out - because the usual answer
@@ -1709,36 +1708,60 @@ static void install_skip(blkdev_t *d, const char *why) {
   say_line(L"");
 }
 
+/* One place decides whether a block device is a legal install target.
+ * The automatic picker and the interactive command interpreter must
+ * agree; when they were separate, a disk could be listed as usable and
+ * then refused at install time, or vice versa. */
+/* UEFI block devices are all flagged BOOT_ONLY (they die at
+ * ExitBootServices), so that flag cannot name the boot medium. The
+ * firmware's loaded-image device does: reject exactly that device. */
+static int ti_is_boot_device(blkdev_t *d) {
+  int boot = blkdev_uefi_boot_device();
+
+  if (boot < 0) {
+    return 0;
+  }
+  return blkdev_get_at((UINTN)boot) == d;
+}
+
+static const char *ti_disk_reason(blkdev_t *d) {
+  if (d == NULL) {
+    return "missing device";
+  }
+  if ((d->flags & BLKDEV_FLAG_PARTITION) != 0) {
+    return "it is a partition, not a whole disk";
+  }
+  if ((d->flags & BLKDEV_FLAG_READONLY) != 0) {
+    return "read-only";
+  }
+  if ((d->flags & BLKDEV_FLAG_REMOVABLE) != 0) {
+    return "removable media";
+  }
+  if (ti_is_boot_device(d)) {
+    return "boot medium";
+  }
+  if (d->sector_count < 4096u) {
+    return "too small";
+  }
+  if (!gpt_install_target(d, 0)) {
+    return "existing data or unreadable metadata";
+  }
+  return NULL;
+}
+
 static blkdev_t *install_pick_target(void) {
   UINTN i;
 
   for (i = 0; i < blkdev_count(); i++) {
     blkdev_t *d = blkdev_get_at(i);
+    const char *why;
 
     if (d == NULL) {
       continue;
     }
-    if ((d->flags & BLKDEV_FLAG_PARTITION) != 0) {
-      install_skip(d, "it is a partition, not a whole disk");
-      continue;
-    }
-    if ((d->flags & BLKDEV_FLAG_READONLY) != 0) {
-      install_skip(d, "read-only");
-      continue;
-    }
-    if ((d->flags & BLKDEV_FLAG_REMOVABLE) != 0) {
-      install_skip(d, "removable media");
-      continue;
-    }
-    /* A device too small to hold a GPT and both partitions is not a
-     * usable target however willing it looks. */
-    if (d->sector_count < 4096u) {
-      install_skip(d, "too small");
-      continue;
-    }
-    if ((d->flags & BLKDEV_FLAG_BOOT_ONLY) != 0 ||
-        !gpt_install_target(d, 0)) {
-      install_skip(d, "boot medium, existing data or unreadable metadata");
+    why = ti_disk_reason(d);
+    if (why != NULL) {
+      install_skip(d, why);
       continue;
     }
     return d;
@@ -1779,73 +1802,914 @@ static int install_blob(blkdev_t *dev, UINT64 lba, const UINT8 *src,
   return 0;
 }
 
-/* Lay Novus out on a whole disk: a GPT with an EFI system partition and
- * a NovusFS system partition, the two payloads copied off the boot
- * volume, and the system partition's integrity tree built on the spot.
- *
- * Both payloads are read through the file protocol rather than through a
- * block device of the boot volume: whether one exists depends on how the
- * firmware chose to present the image it booted us from, while the file
- * protocol is what the loader was itself read through and therefore
- * always there.
- *
- * Every write goes through the firmware block I/O protocol, so this can
- * only run before ExitBootServices - which is exactly where it runs. */
-static int install_run(void) {
-  blkdev_t       *disk;
-  UINT8          *sys_blob = NULL;
-  UINT8          *esp_blob = NULL;
-  UINT64          sys_bytes = 0;
-  UINT64          esp_bytes = 0;
-  UINT64          esp_lba;
-  UINT64          esp_sectors;
-  UINT64          sys_lba;
-  UINT64          sys_sectors;
+/* ------------------------------------------------------------------ */
+/* Text installer command mode (server and console installs)           */
+/* ------------------------------------------------------------------ */
+/* This path deliberately never touches GOP, a framebuffer, or the WM.
+ * The server image builds with CONFIG_NOVUS_INSTALLER_TEXT=1 and this is
+ * the installer its menu starts; a serial console is enough. */
+
+static void ti_puts(const char *s) {
+  CHAR16 buf[65];
+  UINTN  i;
+
+  if (s == NULL) {
+    return;
+  }
+  while (*s != '\0') {
+    i = 0;
+    while (*s != '\0' && i < 64u) {
+      buf[i] = (CHAR16)(UINT8)*s;
+      s++;
+      i++;
+    }
+    buf[i] = 0;
+    boot_puts(buf);
+  }
+}
+
+static void ti_line(const char *s) {
+  ti_puts(s);
+  boot_puts((CHAR16 *)L"\r\n");
+}
+
+static void ti_put_u64(UINT64 v) {
+  char buf[24];
+  char one[2];
+  int  n = 0;
+
+  if (v == 0) {
+    ti_puts("0");
+    return;
+  }
+  while (v > 0 && n < 23) {
+    buf[n] = (char)('0' + (int)(v % 10u));
+    n++;
+    v /= 10u;
+  }
+  while (n > 0) {
+    n--;
+    one[0] = buf[n];
+    one[1] = '\0';
+    ti_puts(one);
+  }
+}
+
+static void ti_put_hex(const UINT8 *p, UINTN n) {
+  static const char digits[] = "0123456789ABCDEF";
+  char two[3];
+  UINTN i;
+
+  two[2] = '\0';
+  for (i = 0; i < n; i++) {
+    two[0] = digits[(p[i] >> 4) & 0x0fu];
+    two[1] = digits[p[i] & 0x0fu];
+    ti_puts(two);
+  }
+}
+
+static int ti_streq(const char *a, const char *b) {
+  char ca;
+  char cb;
+
+  if (a == NULL || b == NULL) {
+    return 0;
+  }
+  while (*a != '\0' && *b != '\0') {
+    ca = *a;
+    cb = *b;
+    if (ca >= 'A' && ca <= 'Z') {
+      ca = (char)(ca + ('a' - 'A'));
+    }
+    if (cb >= 'A' && cb <= 'Z') {
+      cb = (char)(cb + ('a' - 'A'));
+    }
+    if (ca != cb) {
+      return 0;
+    }
+    a++;
+    b++;
+  }
+  return (*a == '\0' && *b == '\0') ? 1 : 0;
+}
+
+static char *ti_trim(char *s) {
+  char *start;
+  char *end;
+
+  if (s == NULL) {
+    return NULL;
+  }
+  start = s;
+  while (*start == ' ' || *start == '\t' || *start == '\r') {
+    start++;
+  }
+  end = start;
+  while (*end != '\0') {
+    end++;
+  }
+  while (end > start &&
+         (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) {
+    end--;
+  }
+  *end = '\0';
+  return start;
+}
+
+/* Read one character from COM1 or the firmware keyboard. The server
+ * image has no keyboard on many boards, so the UART is checked first;
+ * either source works and a key is consumed only once. */
+static int ti_getc(UINTN wait_ms) {
+  EFI_SIMPLE_TEXT_INPUT_PROTOCOL *conin;
+  EFI_INPUT_KEY key;
+  UINTN         i;
+
+  conin = NULL;
+  if (g_st != NULL && g_st->ConIn != NULL) {
+    conin = (EFI_SIMPLE_TEXT_INPUT_PROTOCOL *)g_st->ConIn;
+  }
+  for (i = 0; i < wait_ms; i++) {
+    if ((io_in8(0x3FDu) & 0x01u) != 0u) {
+      UINT8 c = io_in8(0x3F8u);
+
+      if (c == '\r') {
+        return '\n';
+      }
+      if (c == 0x7Fu) {
+        return 8;
+      }
+      return (int)c;
+    }
+    if (conin != NULL && conin->ReadKeyStroke != NULL &&
+        conin->ReadKeyStroke(conin, &key) == EFI_SUCCESS) {
+      if (key.UnicodeChar == 0) {
+        if (key.ScanCode == 0x17u) { /* UEFI ESC scan code */
+          return 3;
+        }
+        continue;
+      }
+      if (key.UnicodeChar == 0x0Du) {
+        return '\n';
+      }
+      if (key.UnicodeChar == 0x08u || key.UnicodeChar == 0x7Fu) {
+        return 8;
+      }
+      if (key.UnicodeChar < 0x80u) {
+        return (int)key.UnicodeChar;
+      }
+    }
+    if (g_bs != NULL) {
+      g_bs->Stall(1000u);
+    }
+  }
+  return -1;
+}
+
+static int ti_readline(char *buf, UINTN cap) {
+  UINTN len = 0;
+  int   c;
+
+  if (buf == NULL || cap == 0) {
+    return -1;
+  }
+  buf[0] = '\0';
+  for (;;) {
+    c = ti_getc(1000u);
+    if (c < 0) {
+      continue;
+    }
+    if (c == '\n') {
+      ti_puts("\r\n");
+      return (int)len;
+    }
+    if (c == 8) {
+      if (len > 0) {
+        len--;
+        buf[len] = '\0';
+        ti_puts("\b \b");
+      }
+      continue;
+    }
+    if (c == 3 || c == 27) {
+      ti_puts("^C\r\n");
+      buf[0] = '\0';
+      return -1;
+    }
+    if (c >= 32 && c < 127) {
+      if (len + 1u < cap) {
+        char echo[2];
+
+        buf[len] = (char)c;
+        len++;
+        buf[len] = '\0';
+        echo[0] = (char)c;
+        echo[1] = '\0';
+        ti_puts(echo);
+      }
+    }
+  }
+}
+
+typedef struct {
+  UINT8 mode_auto;
+  UINT8 confirm_yes;
+  UINT8 accept_terms;
+  UINT8 lang_set;
+  UINT8 lang;
+  UINT8 bad;
+  UINT8 from_file;
+  UINT8 marker;
+  char  disk[24];
+} ti_cfg_t;
+
+typedef struct {
+  ti_cfg_t cfg;
+  blkdev_t *selected;
+  UINT8     terms;
+  UINT8     lang_set;
+  UINT8     lang;
+  UINT8     installed;
+  UINT8     root[NOVUSFS_MERKLE_ROOT_LEN];
+  blkdev_t *installed_disk;
+  UINT64    installed_sys_lba;
+  UINT64    installed_sys_sectors;
+} ti_state_t;
+
+static void ti_cfg_defaults(ti_cfg_t *cfg, int marker) {
+  memset(cfg, 0, sizeof(*cfg));
+  cfg->marker = marker ? 1u : 0u;
+  /* INSTALL.YES itself is the unattended consent record, matching the
+   * historical marker contract. A config file used interactively still
+   * has to say accept_terms=yes and confirm=yes explicitly. */
+  cfg->mode_auto = marker ? 1u : 0u;
+  cfg->accept_terms = marker ? 1u : 0u;
+  cfg->confirm_yes = marker ? 1u : 0u;
+}
+
+static int ti_yesno(const char *v, int *out) {
+  if (ti_streq(v, "yes") || ti_streq(v, "true") || ti_streq(v, "1") ||
+      ti_streq(v, "on")) {
+    *out = 1;
+    return 0;
+  }
+  if (ti_streq(v, "no") || ti_streq(v, "false") || ti_streq(v, "0") ||
+      ti_streq(v, "off")) {
+    *out = 0;
+    return 0;
+  }
+  return -1;
+}
+
+/* Parse INSTALL.CFG from the ESP root when present. The built-in FAT
+ * reader only walks the root and the file is 8.3, so no subdirectory
+ * search is needed. Unknown keys are rejected in auto mode instead of
+ * being silently misread as the default action. */
+static void ti_load_config(ti_cfg_t *cfg, int marker) {
+  UINT8 *blob = NULL;
+  UINT64 len = 0;
+  static char text[2048];
+  char *p;
+  char *line;
+  UINT64 i;
+
+  ti_cfg_defaults(cfg, marker);
+  if (esp_read(L"INSTALL.CFG", &blob, &len) != 0 || blob == NULL) {
+    return;
+  }
+  if (len >= sizeof(text)) {
+    cfg->bad = 1;
+    ti_line("[INST] config error: INSTALL.CFG is too large");
+    efi_free(blob);
+    return;
+  }
+  for (i = 0; i < len; i++) {
+    text[i] = (char)blob[i];
+  }
+  text[len] = '\0';
+  efi_free(blob);
+  cfg->from_file = 1u;
+  p = text;
+  while (*p != '\0') {
+    char *eq;
+    char *key;
+    char *val;
+    char *k;
+
+    line = p;
+    while (*p != '\0' && *p != '\n') {
+      p++;
+    }
+    if (*p == '\n') {
+      *p = '\0';
+      p++;
+    }
+    for (i = 0; line[i] != '\0'; i++) {
+      if (line[i] == '#') {
+        line[i] = '\0';
+        break;
+      }
+    }
+    line = ti_trim(line);
+    if (*line == '\0') {
+      continue;
+    }
+    eq = line;
+    while (*eq != '\0' && *eq != '=' && *eq != ' ' && *eq != '\t') {
+      eq++;
+    }
+    key = line;
+    if (*eq == '=') {
+      *eq = '\0';
+      val = ti_trim(eq + 1);
+    } else if (*eq != '\0') {
+      *eq = '\0';
+      val = ti_trim(eq + 1);
+    } else {
+      val = eq;
+    }
+    key = ti_trim(key);
+    for (k = key; *k != '\0'; k++) {
+      if (*k >= 'A' && *k <= 'Z') {
+        *k = (char)(*k + ('a' - 'A'));
+      }
+    }
+    if (ti_streq(key, "mode")) {
+      if (ti_streq(val, "auto")) {
+        cfg->mode_auto = 1u;
+      } else if (ti_streq(val, "cli")) {
+        cfg->mode_auto = 0u;
+      } else {
+        cfg->bad = 1;
+        ti_line("[INST] config error: mode must be auto or cli");
+      }
+    } else if (ti_streq(key, "disk")) {
+      UINTN n = 0;
+
+      while (val[n] != '\0' && n + 1u < sizeof(cfg->disk)) {
+        cfg->disk[n] = val[n];
+        n++;
+      }
+      cfg->disk[n] = '\0';
+      if (val[n] != '\0') {
+        cfg->bad = 1;
+        ti_line("[INST] config error: disk value is too long");
+      }
+    } else if (ti_streq(key, "lang")) {
+      if (ti_streq(val, "zh")) {
+        cfg->lang = 0;
+        cfg->lang_set = 1u;
+      } else if (ti_streq(val, "en")) {
+        cfg->lang = 1;
+        cfg->lang_set = 1u;
+      } else {
+        cfg->bad = 1;
+        ti_line("[INST] config error: lang must be zh or en");
+      }
+    } else if (ti_streq(key, "accept_terms")) {
+      int yn = 0;
+
+      if (ti_yesno(val, &yn) != 0) {
+        cfg->bad = 1;
+        ti_line("[INST] config error: accept_terms must be yes or no");
+      } else {
+        cfg->accept_terms = yn ? 1u : 0u;
+      }
+    } else if (ti_streq(key, "confirm")) {
+      int yn = 0;
+
+      if (ti_yesno(val, &yn) != 0) {
+        cfg->bad = 1;
+        ti_line("[INST] config error: confirm must be yes or no");
+      } else {
+        cfg->confirm_yes = yn ? 1u : 0u;
+      }
+    } else {
+      cfg->bad = 1;
+      ti_puts("[INST] config error: unknown key ");
+      ti_line(key);
+    }
+  }
+}
+
+static int ti_write_language(novusfs_fs_t *fs, UINT8 lang) {
+  typedef struct {
+    UINT32 magic;
+    UINT32 lang;
+  } lang_cfg_t;
+  lang_cfg_t cfg;
+  UINT32     ino;
+  UINT32     dir;
+
+  ino = novusfs_lookup_path(fs, fs->sb.root_inode, NVUS_LANG_FILE);
+  if (ino == 0) {
+    dir = novusfs_mkdir_p(fs, "/Novus/kernel/core");
+    if (dir == 0) {
+      return -1;
+    }
+    ino = novusfs_creat(fs, dir, "language.cfg");
+  }
+  if (ino == 0) {
+    return -1;
+  }
+  cfg.magic = 0x474E4C56u;
+  cfg.lang = lang;
+  return (novusfs_write(fs, ino, 0, &cfg, sizeof(cfg)) ==
+          (INT64)sizeof(cfg)) ? 0 : -1;
+}
+
+static int ti_write_terms(novusfs_fs_t *fs) {
+  typedef struct {
+    UINT32 magic;
+    UINT8  accepted;
+    UINT8  pad[3];
+    char   version[16];
+  } terms_cfg_t;
+  terms_cfg_t cfg;
+  UINT32      ino;
+  UINT32      dir;
+  UINT32      i;
+
+  ino = novusfs_lookup_path(fs, fs->sb.root_inode, NVUS_TERMS_FILE);
+  if (ino == 0) {
+    dir = novusfs_mkdir_p(fs, "/Novus/kernel/core");
+    if (dir == 0) {
+      return -1;
+    }
+    ino = novusfs_creat(fs, dir, "terms.cfg");
+  }
+  if (ino == 0) {
+    return -1;
+  }
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.magic = 0x52544E56u;
+  cfg.accepted = 1u;
+  for (i = 0; i + 1u < sizeof(cfg.version) &&
+              NOVUS_COMPONENT_TERMS_VERSION[i] != '\0'; i++) {
+    cfg.version[i] = NOVUS_COMPONENT_TERMS_VERSION[i];
+  }
+  return (novusfs_write(fs, ino, 0, &cfg, sizeof(cfg)) ==
+          (INT64)sizeof(cfg)) ? 0 : -1;
+}
+
+static void ti_print_disks(void) {
+  UINTN i;
+  UINTN n = blkdev_count();
+
+  ti_line("[INST] block devices (index name size status):");
+  for (i = 0; i < n; i++) {
+    blkdev_t *d = blkdev_get_at(i);
+    const char *why;
+
+    if (d == NULL) {
+      continue;
+    }
+    why = ti_disk_reason(d);
+    ti_puts("[INST]   ");
+    ti_put_u64((UINT64)i);
+    ti_puts(" ");
+    ti_puts(d->name);
+    ti_puts(" ");
+    ti_put_u64(d->sector_count / 2048u);
+    ti_puts(" MiB ");
+    if (why == NULL) {
+      ti_line("eligible");
+    } else {
+      ti_puts("skip: ");
+      ti_line(why);
+    }
+  }
+}
+
+static blkdev_t *ti_find_disk(const char *spec, int verbose) {
+  UINTN i;
+  UINTN count = blkdev_count();
+  UINT64 idx = 0;
+  int numeric = 1;
+  const char *s;
+
+  if (spec == NULL || *spec == '\0' || ti_streq(spec, "auto")) {
+    blkdev_t *d = install_pick_target();
+
+    if (d == NULL && verbose) {
+      ti_line("[INST] no eligible whole disk found");
+    }
+    return d;
+  }
+  s = spec;
+  if (*s == '\0') {
+    numeric = 0;
+  }
+  while (*s != '\0') {
+    if (*s < '0' || *s > '9') {
+      numeric = 0;
+      break;
+    }
+    idx = idx * 10u + (UINT64)(*s - '0');
+    if (idx > 4096u) {
+      numeric = 0;
+      break;
+    }
+    s++;
+  }
+  if (numeric) {
+    blkdev_t *d;
+    const char *why;
+
+    if (idx >= (UINT64)count) {
+      if (verbose) {
+        ti_line("[INST] no disk with that index");
+      }
+      return NULL;
+    }
+    d = blkdev_get_at((UINTN)idx);
+    why = ti_disk_reason(d);
+    if (why != NULL) {
+      if (verbose && d != NULL) {
+        ti_puts("[INST] disk ");
+        ti_puts(d->name);
+        ti_puts(" cannot be used: ");
+        ti_line(why);
+      }
+      return NULL;
+    }
+    return d;
+  }
+  for (i = 0; i < count; i++) {
+    blkdev_t *d = blkdev_get_at(i);
+    const char *why;
+
+    if (d == NULL || !ti_streq(d->name, spec)) {
+      continue;
+    }
+    why = ti_disk_reason(d);
+    if (why != NULL) {
+      if (verbose) {
+        ti_puts("[INST] disk ");
+        ti_puts(d->name);
+        ti_puts(" cannot be used: ");
+        ti_line(why);
+      }
+      return NULL;
+    }
+    return d;
+  }
+  if (verbose) {
+    ti_puts("[INST] no disk named ");
+    ti_line(spec);
+  }
+  return NULL;
+}
+
+static void ti_print_plan(ti_state_t *st) {
+  blkdev_t *d = st->selected;
+
+  ti_puts("[INST] target: ");
+  if (d == NULL) {
+    ti_line("(none)");
+  } else {
+    ti_puts(d->name);
+    ti_puts(" (");
+    ti_put_u64(d->sector_count / 2048u);
+    ti_line(" MiB)");
+  }
+  ti_line("[INST] layout: GPT with ESP + NovusFS system partition; erases all data on the target");
+  ti_puts("[INST] language: ");
+  if (!st->lang_set) {
+    ti_line("image default");
+  } else {
+    ti_line(st->lang == 0 ? "zh" : "en");
+  }
+  ti_puts("[INST] terms accepted: ");
+  ti_line(st->terms ? "yes" : "no");
+  if (st->installed) {
+    ti_puts("[INST] last install: ");
+    ti_puts(st->installed_disk != NULL ? st->installed_disk->name : "unknown");
+    ti_line("");
+  }
+}
+
+static int ti_verify_state(ti_state_t *st) {
+  static stage3_part_ctx_t pctx;
+  static blkdev_t          pdev;
+  static novusfs_fs_t      fs;
+  UINT8  root[NOVUSFS_MERKLE_ROOT_LEN];
+  UINT32 rc;
+
+  if (!st->installed || st->installed_disk == NULL) {
+    ti_line("[INST] verify: nothing installed in this session");
+    return -1;
+  }
+  memset(&pctx, 0, sizeof(pctx));
+  memset(&pdev, 0, sizeof(pdev));
+  pctx.parent = st->installed_disk;
+  pctx.base = st->installed_sys_lba;
+  pctx.sectors = st->installed_sys_sectors;
+  pdev.name = "instverify";
+  pdev.sector_count = st->installed_sys_sectors;
+  pdev.flags = BLKDEV_FLAG_PARTITION;
+  pdev.ctx = &pctx;
+  pdev.read = part_read;
+  pdev.write = part_write;
+  if (blkdev_register(&pdev) < 0) {
+    ti_line("[INST] verify: cannot register partition");
+    return -1;
+  }
+  if (novusfs_mount(&fs, &pdev) != 0) {
+    ti_line("[INST] verify: cannot mount installed filesystem");
+    (void)blkdev_release(&pdev);
+    return -1;
+  }
+  rc = novusfs_merkle_verify(&fs, root);
+  novusfs_unmount(&fs);
+  (void)blkdev_release(&pdev);
+  if (rc != NOVUSFS_MERKLE_OK) {
+    ti_puts("[INST] verify FAILED code ");
+    ti_put_u64((UINT64)rc);
+    ti_line("");
+    return -1;
+  }
+  ti_puts("[INST] verify OK root ");
+  ti_put_hex(root, 8);
+  ti_line("...");
+  return 0;
+}
+
+/* The live El Torito ESP carries BOOTX64.EFI and SYSTEM.IMG, but the
+ * install template lives at /ESP.IMG in the ISO9660 directory tree.
+ * esp_read() only looks at FAT volumes, so ask every firmware
+ * SimpleFileSystem instance as a fallback; on a CD that reaches the
+ * ISO root, and on a USB stick it reaches any other FAT volume. */
+static int ti_read_other_volume(const CHAR16 *path, UINT8 **out_buf,
+                                UINT64 *out_len) {
+  EFI_GUID sfs_guid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
+  EFI_HANDLE *handles = NULL;
+  UINTN count = 0;
+  UINTN i;
+  int found = -1;
+
+  if (g_bs == NULL || g_bs->LocateHandleBuffer == NULL ||
+      out_buf == NULL || out_len == NULL) {
+    return -1;
+  }
+  if (g_bs->LocateHandleBuffer(ByProtocol, &sfs_guid, NULL,
+                               &count, &handles) != EFI_SUCCESS ||
+      handles == NULL) {
+    return -1;
+  }
+  for (i = 0; i < count && found != 0; i++) {
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = NULL;
+    EFI_FILE_PROTOCOL *root = NULL;
+    EFI_FILE_PROTOCOL *f = NULL;
+
+    if (open_by_guid(handles[i], &sfs_guid, (VOID **)&sfs) != EFI_SUCCESS ||
+        sfs == NULL || sfs->OpenVolume == NULL) {
+      continue;
+    }
+    if (sfs->OpenVolume(sfs, &root) != EFI_SUCCESS || root == NULL) {
+      continue;
+    }
+    if (root->Open(root, &f, (CHAR16 *)path, EFI_FILE_MODE_READ, 0) ==
+            EFI_SUCCESS && f != NULL) {
+      EFI_GUID info_guid = EFI_FILE_INFO_ID;
+      UINT8    info_buf[1024];
+      UINTN    info_size = sizeof(info_buf);
+
+      if (f->GetInfo(f, &info_guid, &info_size, info_buf) == EFI_SUCCESS) {
+        UINT64 size = ((EFI_FILE_INFO *)info_buf)->FileSize;
+
+        if (size > 0 && size <= (64u * 1024u * 1024u)) {
+          UINT8 *buf = (UINT8 *)efi_alloc(size);
+          UINTN  got = (UINTN)size;
+
+          if (buf != NULL) {
+            if (f->Read(f, &got, buf) == EFI_SUCCESS &&
+                (UINT64)got == size) {
+              *out_buf = buf;
+              *out_len = size;
+              found = 0;
+            } else {
+              efi_free(buf);
+            }
+          }
+        }
+      }
+      f->Close(f);
+    }
+  }
+  if (g_bs->FreePool != NULL) {
+    g_bs->FreePool(handles);
+  }
+  return found;
+}
+
+/* ISO9660 root-file fallback: see ti_read_payload. */
+static UINT32 ti_iso_le32(const UINT8 *p) {
+  return (UINT32)p[0] | ((UINT32)p[1] << 8) |
+         ((UINT32)p[2] << 16) | ((UINT32)p[3] << 24);
+}
+
+static int ti_iso_name_eq(const UINT8 *rec, UINTN name_len, const char *want) {
+  UINTN i = 0;
+
+  while (i < name_len && rec[33 + i] != ';') {
+    char c = (char)rec[33 + i];
+    char w = want[i];
+
+    if (c >= 'a' && c <= 'z') {
+      c = (char)(c - 'a' + 'A');
+    }
+    if (w >= 'a' && w <= 'z') {
+      w = (char)(w - 'a' + 'A');
+    }
+    if (w == '\0' || c != w) {
+      return 0;
+    }
+    i++;
+  }
+  return want[i] == '\0';
+}
+
+static int ti_iso_read(blkdev_t *disk, const CHAR16 *path16,
+                       UINT8 **out_buf, UINT64 *out_len) {
+  UINT8  sec[2048];
+  UINT8  dir[4096];
+  UINT32 lba;
+  UINT32 root_lba = 0;
+  UINT32 root_size = 0;
+  UINT32 pos = 0;
+  char   want[16];
+  UINTN  wi = 0;
+
+  while (path16[wi] != 0 && wi < sizeof(want) - 1u) {
+    want[wi] = (char)path16[wi];
+    wi++;
+  }
+  want[wi] = '\0';
+  if (wi == 0) {
+    return -1;
+  }
+  for (lba = 16u; lba < 24u; lba++) {
+    if (blkdev_read(disk, (UINT64)lba * 4u, 4u, sec) != 0) {
+      return -1;
+    }
+    if (memcmp(sec + 1, "CD001", 5) != 0) {
+      return -1;
+    }
+    if (sec[0] == 1u) {
+      root_lba = ti_iso_le32(sec + 156 + 2);
+      root_size = ti_iso_le32(sec + 156 + 10);
+      break;
+    }
+  }
+  if (root_lba == 0u || root_size == 0u || root_size > sizeof(dir)) {
+    return -1;
+  }
+  memset(dir, 0, sizeof(dir));
+  if (blkdev_read(disk, (UINT64)root_lba * 4u,
+                  (root_size + 2047u) / 2048u * 4u, dir) != 0) {
+    return -1;
+  }
+  while (pos + 34u <= root_size) {
+    UINT8  len = dir[pos];
+    UINT32 ext;
+    UINT32 fsize;
+    UINTN  name_len;
+
+    if (len == 0u) {
+      pos = (pos / 2048u + 1u) * 2048u;
+      continue;
+    }
+    if (len < 34u || pos + len > root_size) {
+      break;
+    }
+    name_len = dir[pos + 32];
+    if ((dir[pos + 25] & 0x02u) == 0u &&
+        ti_iso_name_eq(&dir[pos], name_len, want)) {
+      UINT64   size;
+      UINT8   *buf;
+      UINT64   done = 0;
+
+      ext = ti_iso_le32(&dir[pos + 2]);
+      fsize = ti_iso_le32(&dir[pos + 10]);
+      if (ext == 0u || fsize == 0u || fsize > (64u * 1024u * 1024u)) {
+        return -1;
+      }
+      size = fsize;
+      buf = (UINT8 *)efi_alloc((UINTN)(size + 2048u));
+      if (buf == NULL) {
+        return -1;
+      }
+      while (done < size) {
+        UINT64 left = size - done;
+        UINTN  chunk = (left > (256u * 1024u)) ? (256u * 1024u)
+                                                : (UINTN)left;
+        UINTN  secs = (chunk + 511u) / 512u;
+
+        if (blkdev_read(disk, (UINT64)ext * 4u + done / 512u, secs,
+                        buf + (UINTN)done) != 0) {
+          efi_free(buf);
+          return -1;
+        }
+        done += (UINT64)secs * 512u;
+      }
+      *out_buf = buf;
+      *out_len = size;
+      return 0;
+    }
+    pos += len;
+  }
+  return -1;
+}
+
+static int ti_read_payload(const CHAR16 *path, UINT8 **out_buf,
+                           UINT64 *out_len) {
+  UINTN i;
+
+  if (esp_read(path, out_buf, out_len) == 0) {
+    return 0;
+  }
+  if (ti_read_other_volume(path, out_buf, out_len) == 0) {
+    ti_line("[INST] payload read via firmware volume");
+    return 0;
+  }
+  for (i = 0; i < blkdev_count(); i++) {
+    blkdev_t *d = blkdev_get_at(i);
+
+    if (d != NULL && ti_iso_read(d, path, out_buf, out_len) == 0) {
+      ti_line("[INST] payload read via ISO9660");
+      return 0;
+    }
+  }
+  return -1;
+}
+
+static int ti_execute(blkdev_t *disk, ti_state_t *st) {
+  UINT8 *sys_blob = NULL;
+  UINT8 *esp_blob = NULL;
+  UINT64 sys_bytes = 0;
+  UINT64 esp_bytes = 0;
+  UINT64 esp_lba = 2048u;
+  UINT64 esp_sectors;
+  UINT64 sys_lba;
+  UINT64 sys_sectors;
   gpt_part_spec_t specs[2];
-  int             rc = -1;
+  static stage3_part_ctx_t pctx;
+  static blkdev_t          pdev;
+  static novusfs_fs_t      fs;
+  UINT8  root[NOVUSFS_MERKLE_ROOT_LEN];
+  UINT8  vroot[NOVUSFS_MERKLE_ROOT_LEN];
+  UINT32 vrc;
+  UINTN  i;
+  int    registered = 0;
+  int    mounted = 0;
+  int    rc = -1;
+  const char *why;
 
-  disk = install_pick_target();
   if (disk == NULL) {
-    say_line(L"[INST] no writable whole disk found");
+    ti_line("[INST] no target selected");
     return -1;
   }
-  say(L"[INST] target ");
-  boot_put_dec(disk->sector_count);
-  say_line(L" sectors");
+  why = ti_disk_reason(disk);
+  if (why != NULL) {
+    ti_puts("[INST] target refused: ");
+    ti_line(why);
+    return -1;
+  }
+  st->installed = 0u;
+  ti_puts("[INST] installing to ");
+  ti_puts(disk->name);
+  ti_puts(" (");
+  ti_put_u64(disk->sector_count / 2048u);
+  ti_line(" MiB)");
+  ti_line("[INST] reading SYSTEM.IMG");
+  if (ti_read_payload(L"SYSTEM.IMG", &sys_blob, &sys_bytes) != 0) {
+    ti_line("[INST] SYSTEM.IMG missing: cannot build a system");
+    return -1;
+  }
+  ti_line("[INST] reading ESP.IMG");
+  if (ti_read_payload(L"ESP.IMG", &esp_blob, &esp_bytes) != 0) {
+    ti_line("[INST] ESP.IMG missing: cannot build an ESP");
+    goto done;
+  }
 
-  if (esp_read(L"SYSTEM.IMG", &sys_blob, &sys_bytes) != 0) {
-    say_line(L"[INST] SYSTEM.IMG missing: cannot build a system");
-    return -1;
-  }
-
-  /* Both payloads start on a 1 MiB boundary, which every alignment
-   * convention in the firmware and in NovusFS is happy with.
-   *
-   * The ESP image is read the same way as the system image rather than
-   * streamed off the boot volume through its own block device: whether
-   * the firmware even *gives* us a block device for the boot image
-   * depends on how it was started - an El Torito no-emulation image is
-   * handed over as a filesystem and nothing more on some firmwares. The
-   * file protocol is the one interface that is guaranteed to be there,
-   * since the loader itself was read through it. */
-  esp_lba = 2048u;
-  if (esp_read(L"ESP.IMG", &esp_blob, &esp_bytes) != 0) {
-    say_line(L"[INST] ESP.IMG missing: cannot build an ESP");
-    return -1;
-  }
   esp_sectors = (esp_bytes + BLKDEV_SECTOR_SIZE - 1u) / BLKDEV_SECTOR_SIZE;
-  /* Round both partitions up to a whole MiB. Besides keeping the
-   * filesystem's block count clean, it keeps them on a device-block
-   * boundary on a 4Kn disk (1 MiB is a multiple of every block size in
-   * use), which a partition table has to be: gpt_write() refuses a range
-   * the disk cannot address rather than write one no firmware accepts. */
   esp_sectors = (esp_sectors + 2047u) & ~(UINT64)2047u;
   sys_lba = esp_lba + esp_sectors;
   sys_sectors = (sys_bytes + BLKDEV_SECTOR_SIZE - 1u) / BLKDEV_SECTOR_SIZE;
   sys_sectors = (sys_sectors + 2047u) & ~(UINT64)2047u;
 
+  ti_puts("[INST] layout: esp LBA ");
+  ti_put_u64(esp_lba);
+  ti_puts(" sectors ");
+  ti_put_u64(esp_sectors);
+  ti_puts("; system LBA ");
+  ti_put_u64(sys_lba);
+  ti_puts(" sectors ");
+  ti_put_u64(sys_sectors);
+  ti_line("");
+
   if (esp_lba + esp_sectors + sys_sectors + 64u >= disk->sector_count) {
-    say_line(L"[INST] target disk too small");
+    ti_line("[INST] target disk too small");
     goto done;
   }
 
@@ -1870,64 +2734,86 @@ static int install_run(void) {
   }
 
   if (gpt_write(disk, specs, 2) != 0) {
-    say_line(L"[INST] GPT write failed");
+    ti_line("[INST] GPT write failed");
     goto done;
   }
-  say_line(L"[INST] partition table written");
+  ti_line("[INST] partition table written");
 
-  /* Write both payloads now that the table is on disk. The ESP goes
-   * first: it is what a firmware looks at when it boots the result. */
   if (install_blob(disk, esp_lba, esp_blob, esp_bytes) != 0) {
-    say_line(L"[INST] ESP payload write failed");
+    ti_line("[INST] ESP payload write failed");
     goto done;
   }
+  ti_line("[INST] ESP payload written");
   if (install_blob(disk, sys_lba, sys_blob, sys_bytes) != 0) {
-    say_line(L"[INST] system payload write failed");
+    ti_line("[INST] system payload write failed");
     goto done;
   }
-  say_line(L"[INST] partitions written");
+  ti_line("[INST] system payload written");
 
-  /* Build the integrity tree over the freshly written system
-   * partition: an installed system must boot holding a valid root hash,
-   * not discover on its first boot that it does not have one. */
-  {
-    static stage3_part_ctx_t pctx;
-    static blkdev_t          pdev;
-    static novusfs_fs_t      fs;
-    UINT8 root[NOVUSFS_MERKLE_ROOT_LEN];
-
-    pctx.parent = disk;
-    pctx.base = sys_lba;
-    pctx.sectors = sys_sectors;
-    pdev.name = "instpart";
-    pdev.sector_count = sys_sectors;
-    pdev.flags = BLKDEV_FLAG_PARTITION;
-    pdev.ctx = &pctx;
-    pdev.read = part_read;
-    pdev.write = part_write;
-    if (blkdev_register(&pdev) < 0) {
-      say_line(L"[INST] cannot register the new partition");
-      goto done;
-    }
-    if (novusfs_mount(&fs, &pdev) != 0) {
-      say_line(L"[INST] cannot mount the new system partition");
-      goto done;
-    }
-    if (novusfs_merkle_build(&fs, root) != 0) {
-      say_line(L"[INST] merkle build failed");
-      novusfs_unmount(&fs);
-      goto done;
-    }
-    say(L"[INST] merkle root ");
-    hex8(root, 8);
-    say_line(L"... written");
-    novusfs_unmount(&fs);
+  memset(&pctx, 0, sizeof(pctx));
+  memset(&pdev, 0, sizeof(pdev));
+  pctx.parent = disk;
+  pctx.base = sys_lba;
+  pctx.sectors = sys_sectors;
+  pdev.name = "instpart";
+  pdev.sector_count = sys_sectors;
+  pdev.flags = BLKDEV_FLAG_PARTITION;
+  pdev.ctx = &pctx;
+  pdev.read = part_read;
+  pdev.write = part_write;
+  if (blkdev_register(&pdev) < 0) {
+    ti_line("[INST] cannot register the new partition");
+    goto done;
   }
-
-  say_line(L"[INST] install complete");
+  registered = 1;
+  if (novusfs_mount(&fs, &pdev) != 0) {
+    ti_line("[INST] cannot mount the new system partition");
+    goto done;
+  }
+  mounted = 1;
+  if (st->lang_set && ti_write_language(&fs, st->lang) != 0) {
+    ti_line("[INST] writing language.cfg failed");
+    goto done;
+  }
+  if (st->terms && ti_write_terms(&fs) != 0) {
+    ti_line("[INST] writing terms.cfg failed");
+    goto done;
+  }
+  if (novusfs_merkle_build(&fs, root) != 0) {
+    ti_line("[INST] merkle build failed");
+    goto done;
+  }
+  ti_puts("[INST] merkle root ");
+  ti_put_hex(root, 8);
+  ti_line("... written");
+  st->installed_disk = disk;
+  st->installed_sys_lba = sys_lba;
+  st->installed_sys_sectors = sys_sectors;
+  for (i = 0; i < (UINTN)sizeof(st->root); i++) {
+    st->root[i] = root[i];
+  }
+  st->installed = 1u;
+  vrc = novusfs_merkle_verify(&fs, vroot);
+  if (vrc != NOVUSFS_MERKLE_OK) {
+    ti_puts("[INST] verify FAILED code ");
+    ti_put_u64((UINT64)vrc);
+    ti_line("");
+    rc = -1;
+    goto done;
+  }
+  ti_puts("[INST] verify OK root ");
+  ti_put_hex(vroot, 8);
+  ti_line("...");
+  ti_line("[INST] install complete");
   rc = 0;
 
 done:
+  if (mounted) {
+    novusfs_unmount(&fs);
+  }
+  if (registered) {
+    (void)blkdev_release(&pdev);
+  }
   if (sys_blob != NULL) {
     efi_free(sys_blob);
   }
@@ -1935,6 +2821,240 @@ done:
     efi_free(esp_blob);
   }
   return rc;
+}
+
+static void ti_help(void) {
+  ti_line("[INST] commands:");
+  ti_line("[INST]   list                      list disks, indices and eligibility");
+  ti_line("[INST]   select <index|name|auto> choose the target whole disk");
+  ti_line("[INST]   status                    show current target and settings");
+  ti_line("[INST]   lang <zh|en>              set installed system language");
+  ti_line("[INST]   terms accept              accept the licence terms");
+  ti_line("[INST]   install                   erase selected disk and install");
+  ti_line("[INST]   verify                    verify installed Merkle tree");
+  ti_line("[INST]   reboot                    cold reboot the machine");
+  ti_line("[INST]   quit                      leave the installer");
+}
+
+static int ti_cmd_install(ti_state_t *st) {
+  blkdev_t *d = st->selected;
+  char ans[16];
+  const char *why;
+
+  if (d == NULL) {
+    ti_line("[INST] no target selected: run select <index|name|auto>");
+    return -1;
+  }
+  if (!st->terms) {
+    ti_line("[INST] licence terms not accepted: run terms accept");
+    return -1;
+  }
+  why = ti_disk_reason(d);
+  if (why != NULL) {
+    ti_puts("[INST] target refused: ");
+    ti_line(why);
+    return -1;
+  }
+  ti_puts("[INST] ERASE ALL DATA on ");
+  ti_puts(d->name);
+  ti_puts(" (");
+  ti_put_u64(d->sector_count / 2048u);
+  ti_line(" MiB)?");
+  ti_puts("[INST] type yes to continue: ");
+  if (ti_readline(ans, sizeof(ans)) < 0 || !ti_streq(ans, "yes")) {
+    ti_line("[INST] install cancelled");
+    return -1;
+  }
+  return ti_execute(d, st);
+}
+
+static void ti_reboot(void) {
+  EFI_RUNTIME_SERVICES *rt = NULL;
+
+  if (g_st != NULL) {
+    rt = (EFI_RUNTIME_SERVICES *)g_st->RuntimeServices;
+  }
+  if (rt != NULL && rt->ResetSystem != NULL) {
+    ti_line("[INST] rebooting...");
+    rt->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
+  }
+  ti_line("[INST] reboot not available; power-cycle the machine");
+}
+
+static int ti_auto_flow(ti_cfg_t *cfg, int marker) {
+  ti_state_t st;
+  blkdev_t  *d;
+
+  memset(&st, 0, sizeof(st));
+  st.terms = (cfg->accept_terms != 0 || marker != 0) ? 1u : 0u;
+  st.lang_set = cfg->lang_set;
+  st.lang = cfg->lang;
+  ti_puts("[INST] unattended install (");
+  if (cfg->from_file) {
+    ti_puts(marker ? "INSTALL.YES + INSTALL.CFG" : "INSTALL.CFG");
+  } else {
+    ti_puts(marker ? "INSTALL.YES" : "INSTALL.CFG");
+  }
+  ti_line(")");
+  if (cfg->bad) {
+    ti_line("[INST] INSTALL.CFG has errors; refusing to install");
+    return -1;
+  }
+  if (!st.terms) {
+    ti_line("[INST] accept_terms=yes is required for unattended install");
+    return -1;
+  }
+  if (!cfg->confirm_yes && !marker) {
+    ti_line("[INST] confirm=yes is required for unattended install");
+    return -1;
+  }
+  d = ti_find_disk(cfg->disk, 1);
+  if (d == NULL) {
+    return -1;
+  }
+  st.selected = d;
+  ti_print_plan(&st);
+  return ti_execute(d, &st);
+}
+
+/* Marker-driven unattended entry (INSTALL.YES). Runs without drawing
+ * anything: on a server image this is pure text on the firmware
+ * console/serial line. */
+static int install_run(void) {
+  ti_cfg_t cfg;
+
+  ti_load_config(&cfg, 1);
+  return ti_auto_flow(&cfg, 1);
+}
+
+/* Interactive command-mode installer. Never initialises graphics. */
+static void install_cli(void) {
+  ti_cfg_t   cfg;
+  ti_state_t st;
+  char       line[96];
+
+  ti_load_config(&cfg, 0);
+  if (cfg.bad) {
+    ti_line("[INST] INSTALL.CFG has errors; continuing with defaults");
+  }
+  memset(&st, 0, sizeof(st));
+  st.cfg = cfg;
+  st.terms = cfg.accept_terms;
+  st.lang_set = cfg.lang_set;
+  st.lang = cfg.lang;
+  if (cfg.mode_auto) {
+    (void)ti_auto_flow(&cfg, 0);
+    return;
+  }
+  ti_line("");
+  ti_line("[INST] Novus OS text installer");
+  ti_line("[INST] command mode on this console (no graphics initialised)");
+  ti_line("[INST] type help for commands");
+  if (cfg.from_file) {
+    ti_line("[INST] defaults loaded from INSTALL.CFG");
+  }
+  if (cfg.disk[0] != '\0' && !ti_streq(cfg.disk, "auto")) {
+    blkdev_t *d = ti_find_disk(cfg.disk, 1);
+
+    if (d != NULL) {
+      st.selected = d;
+      ti_puts("[INST] preselect ");
+      ti_line(d->name);
+    }
+  }
+  for (;;) {
+    char *p;
+    char *arg;
+
+    ti_puts("novus-install> ");
+    if (ti_readline(line, sizeof(line)) < 0) {
+      ti_line("");
+      continue;
+    }
+    p = ti_trim(line);
+    if (*p == '\0') {
+      continue;
+    }
+    arg = p;
+    while (*arg != '\0' && *arg != ' ' && *arg != '\t') {
+      arg++;
+    }
+    if (*arg != '\0') {
+      *arg = '\0';
+      arg = ti_trim(arg + 1);
+    }
+    if (ti_streq(p, "help") || ti_streq(p, "?")) {
+      ti_help();
+    } else if (ti_streq(p, "list") || ti_streq(p, "disks")) {
+      ti_print_disks();
+    } else if (ti_streq(p, "select") || ti_streq(p, "disk")) {
+      if (*arg == '\0') {
+        ti_print_plan(&st);
+      } else {
+        blkdev_t *d = ti_find_disk(arg, 1);
+
+        if (d != NULL) {
+          st.selected = d;
+          ti_puts("[INST] selected ");
+          ti_line(d->name);
+        }
+      }
+    } else if (ti_streq(p, "status") || ti_streq(p, "show")) {
+      ti_print_plan(&st);
+    } else if (ti_streq(p, "lang")) {
+      if (*arg == '\0') {
+        ti_puts("[INST] language: ");
+        if (!st.lang_set) {
+          ti_line("image default");
+        } else {
+          ti_line(st.lang == 0 ? "zh" : "en");
+        }
+      } else if (ti_streq(arg, "zh")) {
+        st.lang = 0;
+        st.lang_set = 1u;
+        ti_line("[INST] language set to zh");
+      } else if (ti_streq(arg, "en")) {
+        st.lang = 1;
+        st.lang_set = 1u;
+        ti_line("[INST] language set to en");
+      } else {
+        ti_line("[INST] usage: lang <zh|en>");
+      }
+    } else if (ti_streq(p, "terms")) {
+      if (ti_streq(arg, "accept")) {
+        st.terms = 1u;
+        ti_line("[INST] licence terms accepted");
+      } else if (*arg == '\0') {
+        ti_puts("[INST] terms accepted: ");
+        ti_line(st.terms ? "yes" : "no");
+      } else {
+        ti_line("[INST] usage: terms accept");
+      }
+    } else if (ti_streq(p, "verify")) {
+      (void)ti_verify_state(&st);
+    } else if (ti_streq(p, "install")) {
+      if (ti_cmd_install(&st) == 0) {
+        ti_line("[INST] installation finished; run verify, reboot or quit");
+      }
+    } else if (ti_streq(p, "auto")) {
+      blkdev_t *d = ti_find_disk("auto", 1);
+
+      if (d != NULL) {
+        st.selected = d;
+        ti_puts("[INST] selected ");
+        ti_line(d->name);
+      }
+    } else if (ti_streq(p, "reboot")) {
+      ti_reboot();
+    } else if (ti_streq(p, "quit") || ti_streq(p, "exit")) {
+      ti_line("[INST] leaving installer");
+      return;
+    } else {
+      ti_puts("[INST] unknown command: ");
+      ti_line(p);
+      ti_line("[INST] type help for commands");
+    }
+  }
 }
 
 #endif /* CONFIG_NOVUS_INSTALLER && CONFIG_NOVUS_INSTALLER_TEXT */
@@ -2257,7 +3377,7 @@ static void menu_run(void) {
   case L'3':
 #if CONFIG_NOVUS_INSTALLER
 #if CONFIG_NOVUS_INSTALLER_TEXT
-    (VOID)install_run();
+    install_cli();
 #else
     say_line(L"[MENU] booting the graphical installer");
     shared_mem_get()->boot_mode = SHM_BOOT_MODE_INSTALL;
