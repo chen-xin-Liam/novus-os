@@ -31,6 +31,7 @@
 #include "install.h"
 #include "hotkey_cfg.h"
 #include "nd_hotkey.h"
+#include "sysdetail.h"
 
 #if CONFIG_NOVUS_IPC && CONFIG_NOVUS_WM
 
@@ -982,6 +983,21 @@ static void req_display_modes(const ipc_msg_t *m) {
   answer(m, SYSINFO_RSP_DISPLAY_MODES, &r, sizeof(r));
 }
 
+/* System information detail page: six fixed 112-byte pages (CPU, board,
+ * GPU, memory, firmware, OS version) selected by the request's page index. */
+static void req_sysdetail(const ipc_msg_t *m) {
+  sysinfo_sysdetail_req_t  q;
+  sysinfo_sysdetail_rsp_t  r;
+
+  if (m->hdr.len < sizeof(q)) {
+    rsp_err(m);
+    return;
+  }
+  memcpy(&q, m->payload, sizeof(q));
+  sysdetail_fill_page(q.page, &r);
+  answer(m, SYSINFO_RSP_SYSDETAIL, &r, sizeof(r));
+}
+
 /* Name-based launch: the wire format is the task name, zero padded. Kept
  * alongside the M8 index request so adding an app cannot change what an
  * old caller meant. */
@@ -1279,6 +1295,9 @@ static void handle(const ipc_msg_t *m) {
     break;
   case SYSINFO_REQ_MONITOR:
     req_monitor(m);
+    break;
+  case SYSINFO_REQ_SYSDETAIL:
+    req_sysdetail(m);
     break;
   default:
     rsp_err(m);

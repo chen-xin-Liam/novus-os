@@ -1258,6 +1258,24 @@ static void read_firmware(UINT64 mmap, UINT64 size, UINT64 stride) {
   memcpy(&g_fw_rev, (const UINT8 *)facp + 0x18, 4);
 }
 
+const char *devtab_pci_vendor_name(UINT16 id) {
+  return pci_vendor_name(id);
+}
+
+const char *devtab_pci_gpu_name(UINT16 vendor, UINT16 device) {
+  const char *name = pci_gpu_name(vendor, device);
+
+  return (name != 0) ? name : "";
+}
+
+const char *devtab_firmware_oem(void) {
+  return g_fw_oem;
+}
+
+UINT32 devtab_firmware_rev(void) {
+  return g_fw_rev;
+}
+
 void devtab_init(UINT64 mmap, UINT64 size, UINT64 stride) {
   UINT8  h = 0;
   UINT8  m = 0;

@@ -413,6 +413,7 @@ const KNOWN_APPS: &[&str] = &[
     "calc", "notepad", "paint", "charmap", "fontview", "clock", "perfmon", "eventvwr",
     "resmon", "services", "regedit", "diskmgmt", "cleandisk", "cmd", "control", "winver",
     "taskbar", "calendar", "dxdiag", "unitconv", "stopwatch",
+    "sysinfo",
 ];
 
 /// Where the kernel seeds those applications (`kernel/sysapps.h`): one NUC
