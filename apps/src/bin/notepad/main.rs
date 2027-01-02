@@ -49,6 +49,9 @@ struct State {
     repl: [u8; 64],
     repl_n: usize,
     repl_focus: bool,
+    /* 应用内剪贴板：右键菜单可以复制全文/粘贴/清空正文。 */
+    clip: [u8; 1024],
+    clip_n: usize,
 }
 
 impl State {
@@ -70,6 +73,8 @@ impl State {
             repl: [0; 64],
             repl_n: 0,
             repl_focus: false,
+            clip: [0; 1024],
+            clip_n: 0,
         }
     }
 
@@ -257,6 +262,37 @@ impl State {
         b.s(ui::l("已替换 ", "Replaced ")).num(count as u32)
          .s(ui::l(" 处", " occurrence(s)"));
         self.say(b.str());
+    }
+
+    fn copy_all(&mut self) {
+        self.clip_n = self.len.min(self.clip.len());
+        self.clip[..self.clip_n].copy_from_slice(&self.buf[..self.clip_n]);
+        let mut b = ui::Buf::new();
+        b.s(ui::l("已复制全文 ", "Copied ")).num(self.clip_n as u32)
+         .s(ui::l(" 字节", " bytes"));
+        self.say(b.str());
+    }
+
+    fn paste_clip(&mut self) {
+        if self.clip_n == 0 {
+            self.say(ui::l("剪贴板为空（先右键复制全文）",
+                           "Clipboard empty (use Copy all first)"));
+            return;
+        }
+        let mut tmp = [0u8; 1024];
+        let n = self.clip_n.min(tmp.len());
+        tmp[..n].copy_from_slice(&self.clip[..n]);
+        self.insert_bytes(&tmp[..n]);
+        self.say(ui::l("已粘贴", "Pasted"));
+    }
+
+    fn clear_doc(&mut self) {
+        self.buf[0] = 0;
+        self.len = 0;
+        self.cur = 0;
+        self.scroll = 0;
+        self.modified = true;
+        self.say(ui::l("正文已清空", "Document cleared"));
     }
 
     fn open(&mut self) -> bool {
@@ -627,6 +663,58 @@ fn on_key(st: &mut State, k: u32, mods: u8) -> bool {
     }
 }
 
+fn notepad_menu(menu: &mut ui::Menu, x: i32, y: i32, clip_empty: bool) {
+    let paste_flags = if clip_empty { ui::MENU_DISABLED } else { 0 };
+    menu.set(&[
+        ui::MenuItem::with_hint(ui::l("打开", "Open"), "Ctrl+O", 1, 0),
+        ui::MenuItem::with_hint(ui::l("保存", "Save"), "Ctrl+S", 2, 0),
+        ui::MenuItem::with_hint(ui::l("新建", "New"), "Ctrl+N", 3, 0),
+        ui::MenuItem::new("", 0, ui::MENU_SEPARATOR),
+        ui::MenuItem::with_hint(ui::l("查找", "Find"), "Ctrl+F", 4, 0),
+        ui::MenuItem::with_hint(ui::l("替换", "Replace"), "Ctrl+H", 5, 0),
+        ui::MenuItem::new("", 0, ui::MENU_SEPARATOR),
+        ui::MenuItem::new(ui::l("复制全文", "Copy all"), 6, 0),
+        ui::MenuItem::new(ui::l("粘贴", "Paste"), 7, paste_flags),
+        ui::MenuItem::new(ui::l("清空正文", "Clear document"), 8, ui::MENU_DANGER),
+    ]);
+    menu.open(x, y, ui::cw(), ui::ch());
+}
+
+fn notepad_menu_action(st: &mut State, action: u16) {
+    match action {
+        1 => {
+            st.path_focus = false;
+            st.open();
+        }
+        2 => {
+            st.path_focus = false;
+            st.save();
+        }
+        3 => {
+            st.path_focus = false;
+            let keep_path = st.path;
+            let keep_n = st.path_n;
+            *st = State::new();
+            st.path = keep_path;
+            st.path_n = keep_n;
+        }
+        4 => {
+            st.path_focus = false;
+            st.find_focus = true;
+            st.repl_focus = false;
+        }
+        5 => {
+            st.path_focus = false;
+            st.repl_focus = true;
+            st.find_focus = false;
+        }
+        6 => st.copy_all(),
+        7 => st.paste_clip(),
+        8 => st.clear_doc(),
+        _ => {}
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     sys::write(b"[APP] notepad up\n");
@@ -644,7 +732,9 @@ pub extern "C" fn _start() -> ! {
     ui::init(sys_port);
     let mut accent = ui::accent();
     let mut st = State::new();
-    st.say(ui::l("Ctrl+O 打开 · Ctrl+S 保存 · Esc 关窗", "Ctrl+O open, Ctrl+S save"));
+    let mut menu = ui::Menu::new();
+    st.say(ui::l("Ctrl+O 打开 · Ctrl+S 保存 · Esc 关窗 · 右键菜单",
+                 "Ctrl+O open, Ctrl+S save, right-click menu"));
     draw(&mut win, &st, accent);
 
     loop {
@@ -654,6 +744,40 @@ pub extern "C" fn _start() -> ! {
                 wm::Ev::Close => {
                     win.destroy();
                     sys::exit(0);
+                }
+                wm::Ev::Mouse(m) if menu.is_open() && m.kind == wm::MOUSE_MOVE => {
+                    menu.motion(m.x, m.y);
+                    redraw = true;
+                }
+                wm::Ev::Mouse(m)
+                    if menu.is_open()
+                        && m.kind == wm::MOUSE_DOWN
+                        && m.button == wm::BUTTON_RIGHT =>
+                {
+                    notepad_menu(&mut menu, m.x, m.y, st.clip_n == 0);
+                    redraw = true;
+                }
+                wm::Ev::Mouse(m)
+                    if menu.is_open()
+                        && m.kind == wm::MOUSE_DOWN
+                        && m.button == wm::BUTTON_LEFT =>
+                {
+                    if let Some(a) = menu.click(m.x, m.y) {
+                        notepad_menu_action(&mut st, a);
+                    }
+                    menu.close();
+                    redraw = true;
+                }
+                wm::Ev::Mouse(m)
+                    if m.kind == wm::MOUSE_DOWN && m.button == wm::BUTTON_RIGHT =>
+                {
+                    notepad_menu(&mut menu, m.x, m.y, st.clip_n == 0);
+                    redraw = true;
+                }
+                wm::Ev::Key(k, mods) if k == wm::KEY_ESC && menu.is_open() => {
+                    menu.close();
+                    redraw = true;
+                    let _ = mods;
                 }
                 wm::Ev::Mouse(m)
                     if m.kind == wm::MOUSE_DOWN && m.button == wm::BUTTON_LEFT =>
@@ -720,6 +844,7 @@ pub extern "C" fn _start() -> ! {
         }
         if redraw {
             draw(&mut win, &st, accent);
+            menu.draw(&mut win);
         }
         sys::sleep_ticks(1);
     }
