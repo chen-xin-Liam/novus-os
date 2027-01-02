@@ -103,6 +103,14 @@ pub trait Hal {
     fn proc_start(&mut self, path: &[u8], policy: &[u8]) -> Result<u32, i32>;
     fn proc_kill(&mut self, pid: u32) -> Result<(), i32>;
 
+    /// Fetch an HTTP(S) URL into `out` and return the number of bytes written
+    /// (response headers followed by body). Platforms without a network stack
+    /// leave the default implementation, which reports "not supported".
+    fn http_get(&mut self, url: &[u8], out: &mut [u8]) -> Result<usize, i32> {
+        let _ = (url, out);
+        Err(-18)
+    }
+
     fn sandbox_create(&mut self, policy: &[u8]) -> Result<u32, i32>;
     fn sandbox_destroy(&mut self, id: u32);
 

@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 HOSTCC="${HOSTCC:-cc}"
 mkdir -p build/tests
 "$HOSTCC" -DNOVUS_HOSTED_BUILD=1 -DCONFIG_NOVUS_PCI=1 -DCONFIG_BIOS_BOOT=0 \
-    -Iarch/x86_64/include -Iinclude -Idrivers/usb/xhci -Idrivers/usb/hid -Idrivers/storage/ahci -Idrivers/storage/nvme -Idrivers/net -Idrivers/gpu/drm -Idrivers/audio -Ikernel -Igraphics -Iwm/novus-wm -Ifs -Ifs/novusfs \
+    -Iarch/x86_64/include -Iinclude -Idrivers/usb/xhci -Idrivers/usb/hid -Idrivers/usb/ehci -Idrivers/storage/ahci -Idrivers/storage/nvme -Idrivers/net -Idrivers/gpu/drm -Idrivers/audio -Ikernel -Igraphics -Iwm/novus-wm -Ifs -Ifs/novusfs \
     -O2 -ffreestanding -fno-builtin -fwhole-program -Wall -Wextra -Werror \
     -Wno-unused-function scripts/xhci-physical-selftest.c \
     -o build/tests/xhci-physical-selftest

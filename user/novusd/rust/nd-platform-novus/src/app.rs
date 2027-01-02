@@ -6,19 +6,21 @@ use nd_core::behavior::{BehaviorState, Decision};
 use nd_core::ffi::Engine;
 use nd_core::fuzzy::VariantDb;
 use nd_core::logging::Logger;
+use nd_core::online;
 use nd_core::quarantine::{Quarantine, QDIR};
 use nd_core::scanner::{scan_buffer, scan_file, scan_tree, Report};
 use nd_core::sandbox::SandboxPolicy;
 use nd_core::signature::SigDb;
 use nd_core::types::{Verdict, ERR_INVAL};
 use nd_core::update::{self as db_update, DB_PATH};
+use nd_core::util::sha256;
 use nd_platform_api::{Hal, LOG_ALERT, LOG_INFO};
 use novus_apps::novusd_proto::{request_from, NdResponse, REQ_MAGIC, REQ_PATH, RSP_MAGIC, RSP_PATH};
 
-const EICAR: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
 const OUT_CAP: usize = 2048;
 const DATA_CAP: usize = 8192;
 const MAX_SCHEDULES: usize = 8;
+const ONLINE_CFG: &[u8] = b"/ProgramData/Security/NovusDefender/online.cfg";
 
 #[derive(Clone, Copy)]
 struct Schedule {
@@ -133,25 +135,7 @@ fn parse_u64(s: &[u8]) -> Option<u64> {
 }
 
 fn builtin_db(buf: &mut [u8]) -> usize {
-    let mut n = 0usize;
-    buf[n..n + 8].copy_from_slice(b"NDSIGDB1");
-    n += 8;
-    buf[n..n + 4].copy_from_slice(&1u32.to_le_bytes());
-    n += 4;
-    buf[n..n + 4].copy_from_slice(&1u32.to_le_bytes());
-    n += 4;
-    buf[n..n + 4].copy_from_slice(&1u32.to_le_bytes());
-    n += 4;
-    buf[n] = 0;
-    buf[n + 1] = 100;
-    n += 2;
-    buf[n..n + 2].copy_from_slice(&(EICAR.len() as u16).to_le_bytes());
-    n += 2;
-    buf[n..n + EICAR.len()].copy_from_slice(EICAR);
-    n += EICAR.len();
-    let crc = nd_core::ffi::crc32(&buf[..n], 0);
-    buf[n..n + 4].copy_from_slice(&crc.to_le_bytes());
-    n + 4
+    nd_core::builtin::build_db(buf)
 }
 
 struct Daemon {
@@ -166,6 +150,12 @@ struct Daemon {
     schedules: [Schedule; MAX_SCHEDULES],
     monitor_ticks: u64,
     last_monitor: u64,
+    realtime_events: u64,
+    realtime_threats: u64,
+    realtime_quarantined: u64,
+    online_url: [u8; 128],
+    online_url_len: usize,
+    online_buf: [u8; 2048],
     last_seq: u32,
     scratch: [u8; 4096],
     stack: [u8; 256],
@@ -183,7 +173,7 @@ impl Daemon {
         let mut d = Self {
             hal,
             engine,
-            variants: VariantDb::new(),
+            variants: nd_core::builtin::build_variants(),
             sig: SigDb::parse(&[]).unwrap_or_else(|_| {
                 // A zero-length parse is always invalid; build a real value below.
                 Self::fallback_db()
@@ -195,6 +185,12 @@ impl Daemon {
             schedules: [Schedule::default(); MAX_SCHEDULES],
             monitor_ticks: 0,
             last_monitor: 0,
+            realtime_events: 0,
+            realtime_threats: 0,
+            realtime_quarantined: 0,
+            online_url: [0u8; 128],
+            online_url_len: 0,
+            online_buf: [0u8; 2048],
             last_seq: u32::MAX,
             scratch: [0u8; 4096],
             stack: [0u8; 256],
@@ -203,6 +199,7 @@ impl Daemon {
         };
         d.prepare_channel();
         d.load_database();
+        d.load_online_config();
         let _ = d.logger.emit(&mut d.hal, LOG_INFO, b"novusd: daemon ready");
         d
     }
@@ -317,6 +314,20 @@ impl Daemon {
             b"schedule" => self.cmd_schedule(parts.get(1).copied().unwrap_or(&[]), parts.get(2).copied().unwrap_or(&[])),
             b"monitor" => self.cmd_monitor(parts.get(1).copied().unwrap_or(&[])),
             b"sandbox" => self.cmd_sandbox(parts.get(1).copied().unwrap_or(&[])),
+            b"online-config" => self.cmd_online_config(parts.get(1).copied().unwrap_or(&[])),
+            b"online" => {
+                let mut url: &[u8] = &[];
+                for i in 2..count {
+                    if parts[i] == b"--url" {
+                        url = parts.get(i + 1).copied().unwrap_or(&[]);
+                    }
+                }
+                self.cmd_online(
+                    parts.get(1).copied().unwrap_or(&[]),
+                    url,
+                    parts.contains(&b"--quarantine".as_slice()),
+                )
+            }
             b"help" => self.cmd_help(),
             _ => {
                 self.out.puts("novusd: unknown command (try 'help')\n");
@@ -331,7 +342,8 @@ impl Daemon {
              status | selftest | scan <path> [--quarantine]\n\
              quarantine list|restore <name>|delete <name>\n\
              update <package> | schedule <path> <ms> | monitor [ms]\n\
-             sandbox <app> | help\n",
+             sandbox <app> | online <path> [--url URL] [--quarantine]\n\
+             online-config <url> | help\n",
         );
         0
     }
@@ -377,6 +389,20 @@ impl Daemon {
         self.out.dec(self.hal.events_mut().watch_count() as u64);
         self.out.puts(" sandboxes=");
         self.out.dec(self.hal.active_sessions() as u64);
+        self.out.puts("\nvariants=");
+        self.out.dec(self.variants.len() as u64);
+        self.out.puts(" online=");
+        if self.online_url_len == 0 {
+            self.out.puts("unconfigured");
+        } else {
+            self.out.put(&self.online_url[..self.online_url_len]);
+        }
+        self.out.puts(" realtime_events=");
+        self.out.dec(self.realtime_events);
+        self.out.puts(" realtime_threats=");
+        self.out.dec(self.realtime_threats);
+        self.out.puts(" realtime_quarantined=");
+        self.out.dec(self.realtime_quarantined);
         self.out.puts("\nlog: ");
         self.out.put(crate::LOG_PATH);
         self.out.puts("\n");
@@ -401,7 +427,7 @@ impl Daemon {
         if let Err(e) = self.engine.load_db(&expanded[..e]) {
             return e;
         }
-        let d = scan_buffer(&mut self.engine, EICAR, &self.variants, 1);
+        let d = scan_buffer(&mut self.engine, nd_core::builtin::EICAR, &self.variants, 1);
         self.out.puts("selftest: ");
         self.out.puts(verdict_name(d.verdict));
         self.out.puts(" confidence=");
@@ -502,6 +528,206 @@ impl Daemon {
         self.out.dec(self.report.len as u64);
         self.out.puts(" objects\n");
         0
+    }
+
+    /// Stash a detected file and record its original path in a `.orig`
+    /// sidecar. Shared by online scan and real-time monitor quarantine.
+    fn quarantine_file(&mut self, path: &[u8], rule_id: u32) -> Result<u32, i32> {
+        let mut data = [0u8; DATA_CAP];
+        let read = fs::read_file(path, &mut data)?;
+        if read == 0 {
+            return Err(ERR_INVAL);
+        }
+        let index = self.quarantine.stash(&mut self.hal, path, &data[..read], rule_id)?;
+        if let Some(rec) = self.quarantine.record(index) {
+            let mut sidecar = [0u8; 256];
+            let mut sl = copy_path(&rec.stored[..rec.stored_len], &mut sidecar);
+            if sl + 5 <= sidecar.len() {
+                sidecar[sl..sl + 5].copy_from_slice(b".orig");
+                sl += 5;
+                let _ = fs::write_file(&sidecar[..sl], path, true);
+            }
+        }
+        Ok(index as u32)
+    }
+
+    fn load_online_config(&mut self) {
+        let mut raw = [0u8; 128];
+        let Ok(n) = fs::read_file(ONLINE_CFG, &mut raw) else { return };
+        let mut a = 0usize;
+        let mut b = n;
+        while a < b && raw[a].is_ascii_whitespace() { a += 1; }
+        while b > a && raw[b - 1].is_ascii_whitespace() { b -= 1; }
+        let url = &raw[a..b];
+        let mut host = [0u8; 128];
+        let mut path = [0u8; 192];
+        if online::parse_url(url, &mut host, &mut path).is_ok() {
+            self.online_url[..url.len()].copy_from_slice(url);
+            self.online_url_len = url.len();
+        }
+    }
+
+    fn cmd_online_config(&mut self, url: &[u8]) -> i32 {
+        let mut host = [0u8; 128];
+        let mut path = [0u8; 192];
+        if url.is_empty() || online::parse_url(url, &mut host, &mut path).is_err() {
+            self.out.puts("online-config: expected http:// or https:// URL (max 128 bytes)\n");
+            return ERR_INVAL;
+        }
+        if let Err(e) = fs::write_file(ONLINE_CFG, url, true) {
+            self.out.puts("online-config: cannot save: ");
+            self.out.signed(e);
+            self.out.puts("\n");
+            return e;
+        }
+        self.online_url_len = copy_path(url, &mut self.online_url);
+        self.out.puts("online endpoint: ");
+        self.out.put(url);
+        self.out.puts("\n");
+        0
+    }
+
+    fn cmd_online(&mut self, path: &[u8], url: &[u8], do_quarantine: bool) -> i32 {
+        if path.is_empty() {
+            self.out.puts("online: missing path\n");
+            return ERR_INVAL;
+        }
+        let endpoint = if !url.is_empty() {
+            url
+        } else {
+            &self.online_url[..self.online_url_len]
+        };
+        if endpoint.is_empty() {
+            self.out.puts("online: no endpoint configured (use 'online-config <url>' or --url)\n");
+            return ERR_INVAL;
+        }
+        let local = match scan_file(
+            &mut self.hal,
+            &mut self.engine,
+            path,
+            &mut self.scratch,
+            &self.variants,
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                self.out.puts("online: local scan error ");
+                self.out.signed(e);
+                self.out.puts("\n");
+                return e;
+            }
+        };
+
+        // Streaming hash + sample read for the cloud request.
+        let mut hasher = sha256::Sha256::new();
+        let mut total = 0u64;
+        let mut head = [0u8; 2048];
+        let mut head_len = 0usize;
+        match fs::open(path, false) {
+            Ok(fd) => {
+                loop {
+                    let mut chunk = [0u8; 512];
+                    match fs::read(fd, &mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            hasher.update(&chunk[..n]);
+                            total += n as u64;
+                            let take = (head.len() - head_len).min(n);
+                            if take > 0 {
+                                head[head_len..head_len + take].copy_from_slice(&chunk[..take]);
+                                head_len += take;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                fs::close(fd);
+            }
+            Err(e) => {
+                self.out.puts("online: cannot read sample ");
+                self.out.signed(e);
+                self.out.puts("\n");
+                return e;
+            }
+        }
+        // Close not exposed if open fd scope? use fs::close only on Ok; restructure.
+        let heuristic = nd_core::ffi::heuristic_score(&head[..head_len]);
+        let digest = hasher.finish();
+        let mut hex = [0u8; 64];
+        sha256::hex(&digest, &mut hex);
+        let mut urlbuf = [0u8; 320];
+        let qlen = match online::build_query(endpoint, &hex, total, heuristic, self.db_version, &mut urlbuf) {
+            Ok(n) => n,
+            Err(e) => {
+                self.out.puts("online: URL too long\n");
+                return e;
+            }
+        };
+        if qlen > 191 {
+            self.out.puts("online: query URL exceeds transport limit (191 bytes)\n");
+            return ERR_INVAL;
+        }
+        let http_res = {
+            let hal = &mut self.hal;
+            let buf = &mut self.online_buf;
+            hal.http_get(&urlbuf[..qlen], buf)
+        };
+        let parsed = match http_res {
+            Ok(n) => online::parse_response(&self.online_buf[..n]),
+            Err(e) => Err(e),
+        };
+        match parsed {
+            Ok(cloud) => {
+                self.out.puts("online: ");
+                self.out.puts(verdict_name(cloud.verdict));
+                self.out.puts(" rule=");
+                self.out.dec(cloud.rule_id as u64);
+                self.out.puts(" conf=");
+                self.out.dec(cloud.confidence as u64);
+                self.out.puts(" local=");
+                self.out.puts(verdict_name(local.verdict));
+                self.out.puts(" sha256=");
+                self.out.put(&hex);
+                self.out.puts("\n");
+                if do_quarantine && (cloud.verdict != Verdict::Clean || local.verdict == Verdict::Malicious) {
+                    let rule = if cloud.verdict != Verdict::Clean { cloud.rule_id } else { local.rule_id as u32 };
+                    match self.quarantine_file(path, rule) {
+                        Ok(index) => {
+                            self.out.puts("quarantined: index=");
+                            self.out.dec(index as u64);
+                            self.out.puts("\n");
+                            let _ = self.logger.alert(&mut self.hal, b"file quarantined by online scan");
+                        }
+                        Err(e) => {
+                            self.out.puts("quarantine failed: ");
+                            self.out.signed(e);
+                            self.out.puts("\n");
+                        }
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                self.out.puts("online: endpoint unavailable (");
+                self.out.signed(e);
+                self.out.puts("), local=");
+                self.out.puts(verdict_name(local.verdict));
+                self.out.puts(" rule=");
+                self.out.dec(local.rule_id as u64);
+                self.out.puts(" conf=");
+                self.out.dec(local.confidence as u64);
+                self.out.puts(" sha256=");
+                self.out.put(&hex);
+                self.out.puts("\n");
+                if do_quarantine && local.verdict != Verdict::Clean {
+                    if let Ok(index) = self.quarantine_file(path, local.rule_id as u32) {
+                        self.out.puts("quarantined: index=");
+                        self.out.dec(index as u64);
+                        self.out.puts("\n");
+                    }
+                }
+                0
+            }
+        }
     }
 
     fn quarantine_path(&self, name: &[u8], suffix: &[u8], out: &mut [u8]) -> usize {
@@ -640,15 +866,24 @@ impl Daemon {
     fn cmd_monitor(&mut self, interval_text: &[u8]) -> i32 {
         let interval = parse_u64(interval_text).unwrap_or(1000);
         self.hal.events_mut().clear();
-        self.hal.events_mut().add_watch(b"/temp");
-        self.hal.events_mut().add_watch(crate::SEC_DIR);
-        self.hal.events_mut().add_watch(QDIR);
+        for dir in [
+            &b"/temp"[..],
+            &b"/Users/alice/Downloads"[..],
+            &b"/Users/alice/Desktop"[..],
+            &b"/Users/alice/Documents"[..],
+            crate::SEC_DIR,
+            QDIR,
+        ] {
+            self.hal.events_mut().add_watch(dir);
+        }
         self.monitor_ticks = (interval / 10).max(1);
         self.last_monitor = self.hal.now_ticks();
         self.hal.events_mut().poll();
         self.out.puts("monitoring (interval=");
         self.out.dec(interval);
-        self.out.puts("ms) via fixed-capacity snapshot polling\n");
+        self.out.puts("ms, watches=");
+        self.out.dec(self.hal.events_mut().watch_count() as u64);
+        self.out.puts(") via fixed-capacity snapshot polling\n");
         0
     }
 
@@ -657,16 +892,27 @@ impl Daemon {
             self.out.puts("sandbox: missing app\n");
             return ERR_INVAL;
         }
+        // Accept a builtin app name (`fileman`) or an explicit NUC path.
+        let mut app_path = [0u8; 128];
+        let n = if app.contains(&b'/') {
+            copy_path(app, &mut app_path)
+        } else {
+            let mut n = copy_path(b"/Novus/bin/", &mut app_path);
+            n += copy_path(app, &mut app_path[n..]);
+            if !app.ends_with(b".nuc") && n + 4 <= app_path.len() {
+                app_path[n..n + 4].copy_from_slice(b".nuc");
+                n += 4;
+            }
+            n
+        };
         let policy = SandboxPolicy::default();
-        match nd_core::sandbox::start(&mut self.hal, app, &policy) {
+        match nd_core::sandbox::start(&mut self.hal, &app_path[..n], &policy) {
             Ok(session) => {
                 self.out.puts("sandbox session ");
                 self.out.dec(session.id as u64);
                 self.out.puts(" started pid=");
                 self.out.dec(session.pid as u64);
-                self.out.puts(" (cooperative timeout)\n");
-                // The daemon's deadline sweep kills the child later; stopping
-                // here would make the sandbox a no-op.
+                self.out.puts(" (kernel policy: deny write/net/exec, timeout 1500ms)\n");
                 0
             }
             Err(e) => {
@@ -732,7 +978,74 @@ impl Daemon {
         loop {
             match self.hal.events_next(&mut ev) {
                 Ok(true) => {
-                    if self.behavior.on_event(&ev) != Decision::Allow {
+                    let decision = self.behavior.on_event(&ev);
+                    let n = (ev.len as usize).min(ev.data.len());
+                    if n >= 2 && ev.data[1] == b'/' && (ev.data[0] == 1 || ev.data[0] == 2) {
+                        let mut path_buf = [0u8; 96];
+                        let plen = (n - 1).min(path_buf.len());
+                        path_buf[..plen].copy_from_slice(&ev.data[1..1 + plen]);
+                        let path = &path_buf[..plen];
+                        if path.starts_with(QDIR) || path.starts_with(crate::SEC_DIR) {
+                            continue;
+                        }
+                        if !fs::is_directory(path) {
+                            self.realtime_events += 1;
+                            let det = scan_file(
+                                &mut self.hal,
+                                &mut self.engine,
+                                path,
+                                &mut self.scratch,
+                                &self.variants,
+                            );
+                            if let Ok(det) = det {
+                                if det.verdict != Verdict::Clean {
+                                    self.realtime_threats += 1;
+                                    let mut msg = [0u8; 128];
+                                    let mut ml = 0usize;
+                                    for &b in b"realtime threat: " {
+                                        msg[ml] = b;
+                                        ml += 1;
+                                    }
+                                    let vn = match det.verdict {
+                                        Verdict::Malicious => b"malicious ".as_slice(),
+                                        Verdict::Suspicious => b"suspicious ".as_slice(),
+                                        Verdict::Clean => b"clean ".as_slice(),
+                                    };
+                                    for &b in vn {
+                                        msg[ml] = b;
+                                        ml += 1;
+                                    }
+                                    for &b in path {
+                                        if ml < msg.len() - 1 { msg[ml] = b; ml += 1; }
+                                    }
+                                    let _ = self.logger.alert(&mut self.hal, &msg[..ml]);
+                                    if let Ok(index) = self.quarantine_file(path, det.rule_id as u32) {
+                                        self.realtime_quarantined += 1;
+                                        let mut qmsg = [0u8; 96];
+                                        let mut ql = 0usize;
+                                        for &b in b"realtime quarantined index=" {
+                                            qmsg[ql] = b;
+                                            ql += 1;
+                                        }
+                                        let mut digits = [0u8; 8];
+                                        let mut dl = 0usize;
+                                        let mut val = index as u64;
+                                        if val == 0 { digits[0] = b'0'; dl = 1; }
+                                        while val > 0 && dl < digits.len() {
+                                            digits[dl] = b'0' + (val % 10) as u8;
+                                            val /= 10;
+                                            dl += 1;
+                                        }
+                                        while dl > 0 {
+                                            dl -= 1;
+                                            if ql < qmsg.len() { qmsg[ql] = digits[dl]; ql += 1; }
+                                        }
+                                        let _ = self.logger.emit(&mut self.hal, LOG_INFO, &qmsg[..ql]);
+                                    }
+                                }
+                            }
+                        }
+                    } else if decision != Decision::Allow {
                         let _ = self.logger.alert(&mut self.hal, b"suspicious file event");
                     }
                 }
