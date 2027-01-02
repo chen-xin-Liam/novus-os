@@ -1,5 +1,6 @@
 #include "session.h"
 #include "kernel.h"
+#include "boot_menu.h"
 #include "terms.h"
 #include "sched.h"
 #include "apps.h"
@@ -35,6 +36,11 @@ static UINT64 g_salt_counter;
 static int text_equal(const char *a, const char *b);
 
 static void desktop_start(void) {
+#if CONFIG_NOVUS_SERVER
+  /* Text-only edition: logging in drops straight to the console shell;
+   * there is no desktop to launch (the only built-in app is nsh). */
+  return;
+#else
   UINT32 i;
   shared_mem_t *shm = shared_mem_get();
   for (i = 0; i < 3u; i++) {
@@ -49,6 +55,7 @@ static void desktop_start(void) {
       nuc_load((const void *)(UINTN)shm->app_img_base, shm->app_img_size, "demo") != 0) {
     kputs("[SESSION] staged app refused\n");
   }
+#endif
 }
 
 static int desktop_app(const char *name) {
@@ -61,6 +68,9 @@ static int desktop_app(const char *name) {
 }
 
 static void desktop_stop(void) {
+#if CONFIG_NOVUS_SERVER
+  return;
+#else
   UINT32 i;
   for (i = 0; i < sched_task_count(); i++) {
     sched_info_t task;
@@ -69,6 +79,7 @@ static void desktop_stop(void) {
       (void)sched_kill(task.pid);
     }
   }
+#endif
 }
 
 static int text_equal(const char *a, const char *b) {
@@ -242,11 +253,37 @@ static int password_valid(const session_req_t *req) {
   return 1;
 }
 
-int session_handle(const session_req_t *req, UINT64 caller_pid) {
+int session_handle(session_req_t *req, UINT64 caller_pid) {
   UINT8 digest[32];
   task_t *manager;
   if (req == NULL) return -1;
   if (req->op == SESSION_OP_STATUS) return g_record_ready ? 1 : 0;
+  if (req->op == SESSION_OP_STATE) {
+    return (g_live ? 1 : 0) | (g_logged_in ? 2 : 0) | (g_record_ready ? 4 : 0);
+  }
+  if (req->op == SESSION_OP_ACCEPT_TERMS) {
+    /* The text console shell presents the Terms of Use when creating the
+     * first account (the sysinfo IPC service is not built in text-only
+     * editions). Only the console shell itself may record acceptance. */
+    task_t *shell = g_console_session ? sched_find_name("nsh") : NULL;
+    if (shell == NULL || shell->pid != caller_pid) {
+      return -5;
+    }
+    terms_accept();
+    return 0;
+  }
+  if (req->op == SESSION_OP_WHOAMI) {
+    const char *name = g_live ? "root"
+                      : (g_record_ready ? g_record.username : "");
+    UINTN n = 0u;
+    while (name[n] != '\0' && n < SESSION_NAME_MAX) {
+      req->username[n] = name[n];
+      n++;
+    }
+    req->username[n] = '\0';
+    req->name_len = (UINT8)n;
+    return (int)n;
+  }
   /* Mutating session operations are accepted only from the named session
    * manager task; STATUS is intentionally handled before this gate.
    * That leaves status reads available without granting state changes.
@@ -257,8 +294,15 @@ int session_handle(const session_req_t *req, UINT64 caller_pid) {
   manager = sched_find_name("session");
   if (manager == NULL || manager->pid != caller_pid) {
     task_t *oobe = sched_find_name("oobe");
-    if (oobe == NULL || oobe->pid != caller_pid ||
-        req->op != SESSION_OP_SETUP) return -5;
+    /* The text console shell is the only login surface on a text-only
+     * system (server edition / no-desktop boot): it may log in, log out
+     * and create the first account, the same rights oobe has. */
+    task_t *shell = g_console_session ? sched_find_name("nsh") : NULL;
+    int shell_ok = (shell != NULL && shell->pid == caller_pid &&
+                    (req->op == SESSION_OP_SETUP || req->op == SESSION_OP_LOGIN ||
+                     req->op == SESSION_OP_LOGOUT));
+    if ((oobe == NULL || oobe->pid != caller_pid ||
+         req->op != SESSION_OP_SETUP) && !shell_ok) return -5;
   }
   if (req->op == SESSION_OP_LOGOUT) {
     g_logged_in = 0;

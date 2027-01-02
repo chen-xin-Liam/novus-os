@@ -434,6 +434,42 @@ pub fn session(op: u8, username: &[u8; 32], name_len: usize,
     result
 }
 
+/// SESSION_OP_STATE: bit0 live, bit1 logged in, bit2 account record ready.
+pub fn session_state() -> i64 {
+    let username = [0u8; 32];
+    let password = [0u8; 64];
+    session(4, &username, 0, &password, 0)
+}
+
+/// SESSION_OP_WHOAMI: the current account name ("root" on a live medium),
+/// or None when the session has no name yet.
+pub fn session_whoami() -> Option<([u8; 32], usize)> {
+    let mut request = SessionRequest {
+        op: 5,
+        name_len: 0,
+        pass_len: 0,
+        pad: 0,
+        username: [0u8; 32],
+        password: [0u8; 64],
+    };
+    let rc = call(18, &request as *const SessionRequest as u64, 0, 0, 0);
+    if rc <= 0 || rc > 31 {
+        return None;
+    }
+    let n = rc as usize;
+    let mut out = [0u8; 32];
+    out[..n].copy_from_slice(&request.username[..n]);
+    Some((out, n))
+}
+
+/// SESSION_OP_ACCEPT_TERMS: record Terms of Use acceptance from the text
+/// console shell (text-only editions have no sysinfo IPC service).
+pub fn session_accept_terms() -> i64 {
+    let username = [0u8; 32];
+    let password = [0u8; 64];
+    session(6, &username, 0, &password, 0)
+}
+
 /// `type | flags << 16`, matching SYS_IPC_SEND's packing.
 pub fn ipc_send(port: u64, ty: u16, flags: u16, payload: &[u8]) -> i64 {
     let packed = (ty as u64) | ((flags as u64) << 16);
