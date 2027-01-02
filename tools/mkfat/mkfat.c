@@ -607,8 +607,14 @@ static void write_bpb(void) {
   put_u16(bpb + 14, RESERVED_SECTORS);
   bpb[16] = (uint8_t)NUM_FATS;
   if (fat_type == 16) {
+    /* A FAT16 volume of 0x10000 sectors or more (the 32 MiB ESP template)
+     * does not fit the 16-bit total: the field must be 0 and the count lives
+     * in the 32-bit field at offset 32. Writing both 0 made OVMF treat the
+     * image as a zero-sector disk and fall through to the UEFI shell. */
+    uint32_t ts16 = total_sectors < 0x10000u ? (uint32_t)total_sectors : 0u;
+
     put_u16(bpb + 17, ROOT_DIRENTS);
-    put_u16(bpb + 19, (uint16_t)(total_sectors < 0x10000u ? total_sectors : 0));
+    put_u16(bpb + 19, (uint16_t)ts16);
     bpb[21] = 0xf8u; /* media descriptor */
     put_u16(bpb + 22, (uint16_t)fat_sectors);
     put_u16(bpb + 24, SECTORS_PER_TRACK); /* geometry filler */
