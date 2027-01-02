@@ -103,7 +103,9 @@ else ifneq ($(filter-out clean modules module-list module-% cppcc cppcc-demo cpp
           precheck precheck-all precheck-env precheck-changes precheck-static precheck-files precheck-summary \
           arm64-efi arm64 check-portability riscv64-efi riscv64 check-riscv64 \
           loongarch-efi loongarch check-loongarch loongarch-boot arm64-boot \
-          arm64-iso riscv64-iso loongarch-iso check-port-iso,$(MAKECMDGOALS)),)
+          arm64-iso riscv64-iso loongarch-iso check-port-iso \
+          help phone-fastboot phone-recovery phone-all phonekit-selftest \
+          ci-host,$(MAKECMDGOALS)),)
 $(error $(CC) not found in PATH. Install the mingw-w64 x86-64 cross toolchain (e.g. package gcc-mingw-w64-x86-64) or set CROSS=<toolchain-prefix>.)
 endif
 endif
@@ -559,6 +561,81 @@ core:
 # Server edition: no graphics stack, text-only init on the serial console,
 # serial install. Builds out/novus-server.iso.
 server:
+	$(MAKE) SERVER=1 all server-iso
+
+# ---------------------------------------------------------------------------
+# 一站式编译/打包入口：所有编译方法都从 make 目标可达（make help 查看）。
+# ---------------------------------------------------------------------------
+.PHONY: help run-server phone-fastboot phone-recovery phone-all \
+        phonekit-selftest ci-host all-editions
+
+NOVUS_VER := $(shell grep -m1 '^NOVUS_VERSION=' VERSION | cut -d= -f2)
+PHONE_PROFILE ?= generic
+PHONE_NAME ?= novus
+PHONE_VERSION ?= $(NOVUS_VER)
+PHONE_OUT ?= out/phone
+PHONE_KERNEL ?= $(ARM64_OUT)/NOVUS-ARM64.EFI
+PHONE_SYSTEM ?= out/novus.img
+
+help:
+	@echo "Novus OS 编译方法一览（全部从 make 可达）："
+	@echo "  make all              桌面版：out/NOVUS.EFI + out/novus.img"
+	@echo "  make iso              可刻录安装 ISO（live + 图形安装器）"
+	@echo "  make server           服务器版（纯文本控制台）: out/novus-server.iso"
+	@echo "  make run              QEMU 运行桌面版（等价 scripts/run.sh）"
+	@echo "  make run-server       QEMU 运行服务器版（等价 make SERVER=1 run）"
+	@echo "  make core             精简核心镜像（无图形栈/应用）"
+	@echo "  make arm64 / riscv64 / loongarch        各架构移植基线"
+	@echo "  make arm64-iso / arm64-server-iso / riscv64-iso / loongarch-iso"
+	@echo "  make phone-fastboot   手机线刷包（fastboot zip）到 $(PHONE_OUT)/"
+	@echo "  make phone-recovery   手机卡刷包（recovery zip）到 $(PHONE_OUT)/"
+	@echo "  make phone-all        线刷包 + 卡刷包一次生成"
+	@echo "  make phonekit-selftest phonekit 打包工具自检（122 项）"
+	@echo "  make smoke / precheck / ci-host          回归测试"
+	@echo "  make all-editions     桌面版 + 服务器版依次构建"
+	@echo "  手机包变量：PHONE_PROFILE=$(PHONE_PROFILE) PHONE_NAME=$(PHONE_NAME)"
+	@echo "    PHONE_VERSION=$(PHONE_VERSION) PHONE_KERNEL=$(PHONE_KERNEL) PHONE_SYSTEM=$(PHONE_SYSTEM)"
+
+run-server:
+	$(MAKE) SERVER=1 run
+
+# 手机安装介质打包前置检查：ARM64 内核与系统镜像必须存在。
+phone-deps:
+	@test -f "$(PHONE_KERNEL)" || { echo "[FAIL] 缺少 ARM64 内核 $(PHONE_KERNEL)：先 make arm64（需要 aarch64 工具链）" >&2; exit 1; }
+	@test -f "$(PHONE_SYSTEM)" || { echo "[FAIL] 缺少系统镜像 $(PHONE_SYSTEM)：先 make all" >&2; exit 1; }
+
+# 线刷包：images/*.img + flash_all.sh/.bat + SHA256SUMS + manifest.json
+phone-fastboot: arm64 phone-deps
+	python3 tools/phonekit/phonekit.py build --profile $(PHONE_PROFILE) \
+	    --name $(PHONE_NAME) --version $(PHONE_VERSION) --no-recovery \
+	    --kernel $(PHONE_KERNEL) --image system=$(PHONE_SYSTEM) \
+	    --output-dir $(PHONE_OUT)
+	@echo "[OK] 线刷包: $(PHONE_OUT)/novus-$(PHONE_PROFILE)-$(PHONE_VERSION)-fastboot.zip"
+
+# 卡刷包：META-INF/update-binary + payload/*.img（第三方 recovery 刷入）
+phone-recovery: arm64 phone-deps
+	python3 tools/phonekit/phonekit.py build --profile $(PHONE_PROFILE) \
+	    --name $(PHONE_NAME) --version $(PHONE_VERSION) --no-fastboot \
+	    --kernel $(PHONE_KERNEL) --image system=$(PHONE_SYSTEM) \
+	    --output-dir $(PHONE_OUT)
+	@echo "[OK] 卡刷包: $(PHONE_OUT)/novus-$(PHONE_PROFILE)-$(PHONE_VERSION)-recovery.zip"
+
+phone-all: arm64 phone-deps
+	python3 tools/phonekit/phonekit.py build --profile $(PHONE_PROFILE) \
+	    --name $(PHONE_NAME) --version $(PHONE_VERSION) \
+	    --kernel $(PHONE_KERNEL) --image system=$(PHONE_SYSTEM) \
+	    --output-dir $(PHONE_OUT)
+	@echo "[OK] 线刷包+卡刷包: $(PHONE_OUT)/"
+
+phonekit-selftest:
+	bash scripts/phonekit-selftest.sh
+
+# 宿主机全套回归（phonekit / shell-exec / svc-abi / 驱动布局等）
+ci-host:
+	python3 scripts/ci_host.py
+
+# 桌面版与服务器版依次构建（共用 build/ 目录，不能并行）
+all-editions: all
 	$(MAKE) SERVER=1 all server-iso
 
 # Configuration summary printed before anything is built.
