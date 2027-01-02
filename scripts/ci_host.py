@@ -476,6 +476,7 @@ OPTIONAL_SHELL = (
     "imgview-gif-selftest.sh",
     "imgview-media-selftest.sh",
     "openwith-selftest.sh",
+    "pdf-selftest.sh",
     "pathbar-selftest.sh",
     "listview-selftest.sh",
     "explorer-selftest.sh",

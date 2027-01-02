@@ -13,7 +13,7 @@
 #[path = "../apps/src/openwith.rs"]
 mod openwith;
 
-use openwith::{app_for, ext_is, is_exe, slot_path, APP_NAME_MAX, SLOT_DIR, SLOT_PATH_MAX, VIEWER};
+use openwith::{app_for, ext_is, is_exe, slot_path, APP_NAME_MAX, SLOT_DIR, SLOT_PATH_MAX, PDFVIEWER, VIEWER};
 
 fn main() {
     let mut checks = 0u32;
@@ -76,6 +76,28 @@ fn main() {
     for name in NOT_IMAGES {
         expect(&format!("app_for({})", name), app_for(name), None, &mut bad);
         checks += 1;
+    }
+    /* PDF documents route to the native PDF viewer, in any extension case. */
+    const PDFS: [&str; 4] = ["doc.pdf", "DOC.PDF", "a.b.PdF", "report.v2.pdf"];
+    for name in PDFS {
+        expect(&format!("app_for({})", name), app_for(name), Some(PDFVIEWER), &mut bad);
+        checks += 1;
+    }
+    const NOT_PDFS: [&str; 5] = ["doc.pdf.txt", ".pdf", "pdf", "doc.pdf ", "doc.pd"];
+    for name in NOT_PDFS {
+        expect(&format!("app_for({})", name), app_for(name), None, &mut bad);
+        checks += 1;
+    }
+    checks += 1;
+    if PDFVIEWER != "pdfview" {
+        println!("FAIL PDFVIEWER = {:?}", PDFVIEWER);
+        bad += 1;
+    }
+    let mut pslot = [0u8; SLOT_PATH_MAX];
+    checks += 1;
+    match slot_path(PDFVIEWER, &mut pslot) {
+        Some(m) if &pslot[..m] == b"/temp/launch/pdfview" => {}
+        _ => { println!("FAIL slot_path(pdfview)"); bad += 1; }
     }
     /* A slot path name and an app name are not the same thing: the viewer is
      * the only app in the table, and its name is what a slot carries. */
