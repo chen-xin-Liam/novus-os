@@ -450,6 +450,10 @@ OPTIONAL_SHELL = (
     # register/ring programming, MAC PROM read, remote-DMA TX/RX, ring wrap,
     # error accounting, descriptor ownership and link polling.
     "eth-driver-selftest.sh",
+    # Phone package generator (tools/phonekit): Android boot image v0/v2,
+    # fastboot/recovery ZIP layout, huawei/oppo/generic profile guards,
+    # checksum verification and simulated fastboot/recovery installs.
+    "phonekit-selftest.sh",
     # IPv4 fragments: a datagram split by the path MTU is reassembled (in any
     # order, with the byte count as the completion test) instead of having its
     # tail dropped and its head handed up as a whole datagram whose transport
