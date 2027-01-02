@@ -1887,7 +1887,7 @@ static void sys_console(trap_frame_t *f) {
   /* Input source of the console shell: 0 = display (PS/2 keyboard),
    * 1 = serial line. Output goes only to the device the user typed on,
    * so the two consoles never interleave or echo into each other. */
-  static int console_input_dev = 0;
+  static int console_input_dev = -1;
 
   if (cr3 == 0) {
     f->rax = (UINT64)-1;
@@ -1908,6 +1908,13 @@ static void sys_console(trap_frame_t *f) {
       }
       if (vga_text_active() != 0 && console_input_dev == 0) {
         vga_con_out(tmp, (UINT32)chunk);
+      } else if (vga_text_active() != 0 && console_input_dev < 0) {
+        /* No input yet (banner / login prompt): show it on both the
+         * display and the serial line so neither console appears hung. */
+        vga_con_out(tmp, (UINT32)chunk);
+        for (UINT64 k = 0u; k < chunk; k++) {
+          serial_putc((char)tmp[k]);
+        }
       } else if (vga_text_active() == 0) {
         con_out(tmp, (UINT32)chunk);
       } else {
@@ -1978,7 +1985,7 @@ static void sys_console(trap_frame_t *f) {
   } else if (op == 2u) { /* takeover: clear display, logs to serial only */
     if (vga_text_active() != 0) {
       vga_text_takeover();
-      console_input_dev = 0;
+      console_input_dev = -1;
     }
     f->rax = 0;
   } else {

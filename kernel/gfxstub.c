@@ -22,6 +22,7 @@
 #include "nd_font_uni.h"
 #include "nd_icon.h"
 #include "nd_input.h"
+#include "vga.h"
 #include "nd_lang.h"
 #include "nd_oemlogo.h"
 #include "nd_ttf.h"
@@ -116,7 +117,14 @@ void nd_input_mouse(INT32 *x, INT32 *y, UINT8 *buttons) {
   }
 }
 void nd_input_feed_key(UINT8 src, UINT32 key, UINT8 mods) {
-  (void)src; (void)key; (void)mods;
+  (void)src;
+#if CONFIG_NOVUS_SERVER
+  /* Text-only edition: the USB HID boot keyboard has no widget layer to
+   * deliver to, so feed its keys straight into the VGA text console. */
+  vga_con_feed_key(key, mods);
+#else
+  (void)key; (void)mods;
+#endif
 }
 void nd_input_feed_mouse_src(UINT8 src, INT32 dx, INT32 dy, UINT8 buttons,
                              int absolute) {
