@@ -117,6 +117,11 @@ int  signal_deliver(signal_state_t *st, trap_frame_t *f, UINT64 cr3,
   (void)st; (void)f; (void)cr3; (void)sig_out;
   return 0;
 }
+void crash_service(void) {}
+int  crash_is_crash_signal(UINT32 sig) { (void)sig; return 0; }
+void crash_capture_signal(const task_t *t, const trap_frame_t *f, UINT32 sig) {
+  (void)t; (void)f; (void)sig;
+}
 UINT64 clock_monotonic_ns(void) { return fake_ns; }
 int clock_refresh_realtime(void) { refreshes++; return 1; }
 vfs_fs_t *vfs_root(void) { return NULL; }

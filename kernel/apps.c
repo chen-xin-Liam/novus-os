@@ -226,6 +226,9 @@ static const app_t g_apps[] = {
 #ifdef NOVUS_APP_help
     {"help", k_app_help, &k_app_help_len, &k_app_help_bss},
 #endif
+#ifdef NOVUS_APP_crashdlg
+    {"crashdlg", k_app_crashdlg, &k_app_crashdlg_len, &k_app_crashdlg_bss},
+#endif
 };
 
 /* These positions are also the IDs sent by sysinfo's spawn request and the

@@ -15,6 +15,7 @@ from hostbash import host_bash as resolve_host_bash
 
 REQUIRED_SHELL = (
     "display-selftest.sh", "irq-selftest.sh", "dwm-selftest.sh", "blkdev-selftest.sh",
+    "crash-selftest.sh",
 )
 OPTIONAL_SHELL = (
     "boot-cfg-selftest.sh",

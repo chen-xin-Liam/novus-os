@@ -40,7 +40,8 @@ class HostSuiteTest(unittest.TestCase):
         code, data = self.run_main()
         self.assertEqual(code, 0)
         self.assertTrue(data["ok"])
-        self.assertEqual(len(data["results"]), 6)
+        expected = len(ci_host.REQUIRED_SHELL) + 2
+        self.assertEqual(len(data["results"]), expected)
         self.assertTrue(all((self.out / r["log"]).is_file() for r in data["results"]))
 
     def test_failure_does_not_skip_other_groups(self):

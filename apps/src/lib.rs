@@ -19,6 +19,7 @@
 
 pub mod ipc;
 pub mod archive;
+pub mod crashfmt;
 pub mod http_head;
 pub mod http_chunk;
 pub mod cookie;

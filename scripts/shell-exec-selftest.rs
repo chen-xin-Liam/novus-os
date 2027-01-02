@@ -18,6 +18,8 @@
 
 #[path = "../apps/src/archive.rs"]
 pub mod archive;
+#[path = "../apps/src/crashfmt.rs"]
+pub mod crashfmt;
 #[path = "../apps/src/fs.rs"]
 pub mod fs;
 #[path = "../apps/src/ipc.rs"]
@@ -108,6 +110,92 @@ pub mod sys {
         pub ppid: u64,
         pub state: u64,
         pub name: [u8; 16],
+    }
+
+    pub use crate::crashfmt::{CrashRecord, CrashStats, FaultInfo};
+    pub static mut MOCK_CRASHES: [CrashRecord; 8] =
+        [CrashRecord::zero(); 8];
+    pub static mut MOCK_CRASH_COUNT: u32 = 0;
+    pub static mut MOCK_CRASH_TOTAL: u32 = 0;
+    pub static mut MOCK_CRASH_DROPPED: u64 = 0;
+
+    pub fn test_clear_crashes() {
+        unsafe {
+            MOCK_CRASHES = [CrashRecord::zero(); 8];
+            MOCK_CRASH_COUNT = 0;
+            MOCK_CRASH_TOTAL = 0;
+            MOCK_CRASH_DROPPED = 0;
+        }
+    }
+
+    pub fn test_add_crash(rec: CrashRecord) {
+        unsafe {
+            let n = if MOCK_CRASH_COUNT as usize >= 8 {
+                7usize
+            } else {
+                MOCK_CRASH_COUNT as usize
+            };
+            let mut i = n;
+            while i > 0 {
+                MOCK_CRASHES[i] = MOCK_CRASHES[i - 1];
+                i -= 1;
+            }
+            MOCK_CRASHES[0] = rec;
+            if (MOCK_CRASH_COUNT as usize) < 8 {
+                MOCK_CRASH_COUNT += 1;
+            }
+            MOCK_CRASH_TOTAL += 1;
+        }
+    }
+
+    pub fn test_set_crash_dropped(v: u64) {
+        unsafe { MOCK_CRASH_DROPPED = v; }
+    }
+
+    pub fn crash_stats() -> Option<CrashStats> {
+        unsafe {
+            let mut st = CrashStats::zero();
+            st.version = 1;
+            st.count = MOCK_CRASH_TOTAL;
+            st.ring_count = MOCK_CRASH_COUNT;
+            st.dropped = MOCK_CRASH_DROPPED;
+            let mut ok = 0u32;
+            let mut i = 0usize;
+            while i < MOCK_CRASH_COUNT as usize {
+                if MOCK_CRASHES[i].log_state == crate::crashfmt::CRASH_LOG_WRITTEN {
+                    ok += 1;
+                }
+                i += 1;
+            }
+            st.log_ok_count = ok;
+            if MOCK_CRASH_COUNT > 0 {
+                let last = MOCK_CRASHES[0];
+                st.last_seq = last.seq;
+                st.last_signal = last.signal;
+                st.last_pid = last.pid as u32;
+                st.last_log_state = last.log_state;
+                st.last_log_bytes = last.log_bytes as u64;
+            }
+            Some(st)
+        }
+    }
+
+    pub fn crash_last() -> Option<CrashRecord> {
+        crash_get(0)
+    }
+
+    pub fn crash_get(index: u32) -> Option<CrashRecord> {
+        unsafe {
+            if index < MOCK_CRASH_COUNT {
+                Some(MOCK_CRASHES[index as usize])
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn fault_info() -> Option<FaultInfo> {
+        None
     }
 
     pub const PROT_READ: u64 = 1;
@@ -1609,6 +1697,7 @@ fn main() {
     test_shell_posix_688_awk_find_test_ps_return(&mut h);
     test_shell_posix_689_awk_flow_readonly_help(&mut h);
     test_shell_posix_690_export_readonly_awk_find_getconf(&mut h);
+    test_shell_crash_711(&mut h);
     println!("[SHELL-EXEC-TEST] {} checks, {} failures", h.checks, h.fails);
     if h.fails != 0 {
         std::process::exit(1);
@@ -25635,4 +25724,114 @@ fn test_shell_posix_690_export_readonly_awk_find_getconf(h: &mut Harness) {
         "getconf: Unrecognized variable 'NOPE'\nrc=1\n");
     h.expect_out("n690.getconf.noargs", "getconf >/dev/null 2>&1; echo rc=$?", "rc=2\n");
     h.expect_out("n690.getconf.bad_opt", "getconf -x >/dev/null 2>&1; echo rc=$?", "rc=2\n");
+}
+
+fn mock_crash_record(seq: u64, name: &str, sig: u32, kind: u16,
+                     pid: u64, state: u32, bytes: u32) -> sys::CrashRecord {
+    let mut r = sys::CrashRecord::zero();
+    r.seq = seq;
+    r.uptime_ms = 5000;
+    r.pid = pid;
+    r.tid = pid;
+    r.ppid = 1;
+    r.uid = 0;
+    r.kind = kind;
+    r.signal = sig;
+    r.vector = if kind == crate::crashfmt::CRASH_KIND_EXCEPTION { 14 } else { 0 };
+    r.errcode = if kind == crate::crashfmt::CRASH_KIND_EXCEPTION { 6 } else { 0 };
+    r.cr2 = if kind == crate::crashfmt::CRASH_KIND_EXCEPTION { 0xDEADBEEF } else { 0 };
+    r.rip = 0x401000;
+    r.magic = crate::crashfmt::CRASH_RECORD_MAGIC;
+    r.version = crate::crashfmt::CRASH_RECORD_VERSION;
+    r.log_state = state;
+    r.log_bytes = bytes;
+    let nb = name.as_bytes();
+    let mut i = 0usize;
+    while i < nb.len() && i + 1 < r.name.len() {
+        r.name[i] = nb[i];
+        i += 1;
+    }
+    let path = format!("/Novus/logs/crash/crash-{:06}.log", seq);
+    let pb = path.as_bytes();
+    let mut j = 0usize;
+    while j < pb.len() && j + 1 < r.log_path.len() {
+        r.log_path[j] = pb[j];
+        j += 1;
+    }
+    r
+}
+
+fn test_shell_crash_711(h: &mut Harness) {
+    use crate::crashfmt::{CRASH_KIND_EXCEPTION, CRASH_KIND_SIGNAL,
+                          CRASH_LOG_WRITTEN, CRASH_LOG_FAILED};
+
+    h.sh = Shell::new(0);
+    sys::test_clear_crashes();
+    h.expect_out("n711.which", "which crash", "crash is a shell builtin\n");
+    h.expect_out("n711.version", "crash --version", "crash (Novus OS nsh) 1.0\n");
+    h.expect_out("n711.help.first", "crash --help | head -n 1", "Usage: crash [COMMAND]\n");
+    h.expect_out("n711.help.topic", "help crash | grep -c 'crash list'", "1\n");
+    h.expect_out("n711.help.topic.log", "help crash | grep -c 'latest.log'", "2\n");
+
+    /* No records: friendly text, non-zero status, not a crash. */
+    h.expect_out("n711.empty.info", "crash; echo rc=$?",
+        "crash: no crash records\nrc=1\n");
+    h.expect_out("n711.empty.list", "crash list; echo rc=$?",
+        "crash: no crash records\nrc=1\n");
+    h.expect_out("n711.empty.log", "crash log; echo rc=$?",
+        "crash: error: no crash log at /Novus/logs/crash/latest.log\nrc=1\n");
+
+    /* One exception record: every field the decoder reads is surfaced. */
+    sys::test_add_crash(mock_crash_record(3, "demo", 11,
+        CRASH_KIND_EXCEPTION, 42, CRASH_LOG_WRITTEN, 1234));
+    h.expect_out("n711.info", "crash",
+        "crash: #3 demo kind=exception signal=SIGSEGV(11) pid=42 tid=42 vector=14 err=0x0000000000000006 cr2=0x00000000DEADBEEF rip=0x0000000000401000\n\
+crash: log=/Novus/logs/crash/crash-000003.log state=written bytes=1234\n\
+crash: total=1 retained=1 written=1 dropped=0\n");
+    h.expect_out("n711.info.alias", "crash info | grep -c '^crash: #3 demo '", "1\n");
+    h.expect_out("n711.list", "crash list",
+        "crash: #3 SIGSEGV demo pid=42 log=/Novus/logs/crash/crash-000003.log [written]\n\
+crash: 1 shown of 1 retained (1 total)\n");
+
+    /* A later signal-delivery crash (SIGABRT, failed log) is newest. */
+    sys::test_add_crash(mock_crash_record(4, "shell", 6,
+        CRASH_KIND_SIGNAL, 7, CRASH_LOG_FAILED, 0));
+    sys::test_set_crash_dropped(2);
+    h.expect_out("n711.info.newest", "crash info | head -n 1",
+        "crash: #4 shell kind=signal signal=SIGABRT(6) pid=7 tid=7 vector=0 err=0x0000000000000000 cr2=0x0000000000000000 rip=0x0000000000401000\n");
+    h.expect_out("n711.info.stats", "crash info | tail -n 2",
+        "crash: log=/Novus/logs/crash/crash-000004.log state=failed bytes=0\n\
+crash: total=2 retained=2 written=1 dropped=2\n");
+    h.expect_out("n711.list.order", "crash list | head -n 2",
+        "crash: #4 SIGABRT shell pid=7 log=/Novus/logs/crash/crash-000004.log [failed]\n\
+crash: #3 SIGSEGV demo pid=42 log=/Novus/logs/crash/crash-000003.log [written]\n");
+    h.expect_out("n711.list.summary", "crash list | tail -n 1",
+        "crash: 2 shown of 2 retained (2 total)\n");
+
+    /* `crash log` prints the latest.log verbatim through VFS. */
+    h.expect_out("n711.log.file",
+        "mkdir -p /Novus/logs/crash; printf 'Novus OS crash report\\nline two\\n' > /Novus/logs/crash/latest.log; crash log",
+        "Novus OS crash report\nline two\n");
+    h.expect_rc("n711.log.rc", "crash log >/dev/null", 0);
+
+    /* Argument validation stays predictable. */
+    h.expect_out("n711.bad.sub", "crash nope | head -n 2; crash nope >/dev/null 2>&1; echo rc=$?",
+        "crash: unknown command 'nope'\nUsage: crash [COMMAND]\nrc=2\n");
+    h.expect_rc("n711.info.extra", "crash info extra >/dev/null 2>&1", 2);
+    h.expect_rc("n711.list.extra", "crash list extra >/dev/null 2>&1", 2);
+    h.expect_rc("n711.log.extra", "crash log extra >/dev/null 2>&1", 2);
+
+    /* Pure formatter checks: signal/vector names and ABI helpers. */
+    h.expect_out("n711.fmt.signal", "crash --version >/dev/null; echo ok", "ok\n");
+    assert_eq!(crate::crashfmt::signal_name(11), "SIGSEGV");
+    assert_eq!(crate::crashfmt::signal_name(6), "SIGABRT");
+    assert_eq!(crate::crashfmt::signal_name(99), "UNKNOWN");
+    assert_eq!(crate::crashfmt::vector_name(14), "#PF page fault");
+    assert!(crate::crashfmt::is_crash_signal(11));
+    assert!(!crate::crashfmt::is_crash_signal(15));
+    let mut hx = [0u8; 32];
+    let mut n = 0usize;
+    assert!(crate::crashfmt::push_hex64(&mut hx, &mut n, 0xDEADBEEF));
+    assert_eq!(&hx[..n], b"0x00000000DEADBEEF");
+    sys::test_clear_crashes();
 }

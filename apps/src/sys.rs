@@ -309,6 +309,109 @@ pub fn kill(pid: u64, sig: u32) -> i64 {
     call(44, pid, sig as u64, 0, 0)
 }
 
+/* ---- Signals: sigaction / sigprocmask / sigpending (kernel/signal.h) ---- */
+
+pub const SIGHUP: u32 = 1;
+pub const SIGINT: u32 = 2;
+pub const SIGQUIT: u32 = 3;
+pub const SIGILL: u32 = 4;
+pub const SIGTRAP: u32 = 5;
+pub const SIGABRT: u32 = 6;
+pub const SIGBUS: u32 = 7;
+pub const SIGFPE: u32 = 8;
+pub const SIGKILL: u32 = 9;
+pub const SIGUSR1: u32 = 10;
+pub const SIGSEGV: u32 = 11;
+pub const SIGUSR2: u32 = 12;
+pub const SIGPIPE: u32 = 13;
+pub const SIGALRM: u32 = 14;
+pub const SIGTERM: u32 = 15;
+pub const SIGCHLD: u32 = 17;
+pub const SIGCONT: u32 = 18;
+pub const SIGSTOP: u32 = 19;
+pub const SIGWINCH: u32 = 28;
+
+pub const SIG_DFL: u64 = 0;
+pub const SIG_IGN: u64 = 1;
+pub const SA_NODEFER: u64 = 2;
+pub const SA_RESTART: u64 = 8;
+
+pub const SIG_BLOCK: u32 = 0;
+pub const SIG_UNBLOCK: u32 = 1;
+pub const SIG_SETMASK: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SigAction {
+    pub handler: u64,
+    pub flags: u64,
+    pub mask: u64,
+}
+
+pub fn sigaction(sig: u32, act: Option<&SigAction>, old: Option<&mut SigAction>) -> i64 {
+    let act_ptr = act.map_or(0u64, |a| a as *const SigAction as u64);
+    let old_ptr = old.map_or(0u64, |a| a as *mut SigAction as u64);
+    call(46, sig as u64, act_ptr, old_ptr, 0)
+}
+
+pub fn sigprocmask(how: u32, set: Option<&u64>, old: Option<&mut u64>) -> i64 {
+    let set_ptr = set.map_or(0u64, |s| s as *const u64 as u64);
+    let old_ptr = old.map_or(0u64, |s| s as *mut u64 as u64);
+    call(47, how as u64, set_ptr, old_ptr, 0)
+}
+
+pub fn sigpending() -> Option<u64> {
+    let mut mask = 0u64;
+    let rc = call(48, &mut mask as *mut u64 as u64, 0, 0, 0);
+    if rc == 0 { Some(mask) } else { None }
+}
+
+/// Raise a signal at the calling process. Returns 0 when queued.
+pub fn raise(sig: u32) -> i64 {
+    kill(getpid(), sig)
+}
+
+/* ---- Crash records, stats and caught-fault details (SYS_CRASH=90) ---- */
+
+pub use crate::crashfmt::{CrashRecord, CrashStats, FaultInfo};
+pub const SYS_CRASH: u64 = 90;
+
+pub fn crash_stats() -> Option<CrashStats> {
+    let mut st = CrashStats::default();
+    let rc = call(SYS_CRASH, crate::crashfmt::CRASH_OP_STATS,
+                  &mut st as *mut CrashStats as u64,
+                  core::mem::size_of::<CrashStats>() as u64, 0);
+    if rc == 0 { Some(st) } else { None }
+}
+
+pub fn crash_last() -> Option<CrashRecord> {
+    let mut rec = CrashRecord::default();
+    let rc = call(SYS_CRASH, crate::crashfmt::CRASH_OP_LAST,
+                  &mut rec as *mut CrashRecord as u64,
+                  core::mem::size_of::<CrashRecord>() as u64, 0);
+    if rc == 0 { Some(rec) } else { None }
+}
+
+pub fn crash_get(index: u32) -> Option<CrashRecord> {
+    if index >= crate::crashfmt::CRASH_RING_MAX {
+        return None;
+    }
+    let mut rec = CrashRecord::default();
+    let rc = call(SYS_CRASH, crate::crashfmt::CRASH_OP_GET,
+                  &mut rec as *mut CrashRecord as u64,
+                  core::mem::size_of::<CrashRecord>() as u64,
+                  index as u64);
+    if rc == 0 { Some(rec) } else { None }
+}
+
+pub fn fault_info() -> Option<FaultInfo> {
+    let mut fi = FaultInfo::default();
+    let rc = call(SYS_CRASH, crate::crashfmt::CRASH_OP_FAULT,
+                  &mut fi as *mut FaultInfo as u64,
+                  core::mem::size_of::<FaultInfo>() as u64, 0);
+    if rc == 0 { Some(fi) } else { None }
+}
+
 pub const PROT_READ: u64 = 1;
 pub const PROT_WRITE: u64 = 2;
 

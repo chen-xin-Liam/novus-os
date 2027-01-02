@@ -159,6 +159,93 @@ int signal_raise(UINT64 pid, UINT64 tid, UINT32 sig) {
   return 0;
 }
 
+int signal_is_crash_signal(UINT32 sig) {
+  switch (sig) {
+    case SIGQUIT:
+    case SIGILL:
+    case SIGTRAP:
+    case SIGABRT:
+    case SIGBUS:
+    case SIGFPE:
+    case SIGSEGV:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+void signal_note_fault(signal_state_t *st, UINT32 sig, UINT32 vector,
+                       UINT64 errcode, UINT64 cr2, int have_cr2, UINT64 rip) {
+  if (st == NULL) {
+    return;
+  }
+  st->fault.valid = 1u;
+  st->fault.signo = sig;
+  st->fault.vector = vector;
+  st->fault.errcode = errcode;
+  st->fault.cr2 = have_cr2 != 0 ? cr2 : 0u;
+  st->fault.rip = rip;
+}
+
+/* Install a user handler frame in place of the interrupted frame. Returns 0
+ * on success, -1 when the user stack cannot take the trampoline return
+ * address (the caller then treats the signal as terminating). */
+static int signal_rewrite_frame(signal_state_t *st, trap_frame_t *f, UINT64 cr3,
+                                UINT32 sig, UINT64 handler) {
+  UINT64 bit = 1ULL << sig;
+  UINT64 stack = f->rsp - 8u;
+  UINT64 trampoline = SIGTRAMP_ADDR;
+
+  st->saved = *f;
+  st->saved_valid = 1;
+  st->saved_mask = st->mask;
+  st->delivering = sig;
+  st->in_handler = 1;
+  if ((st->flags[sig] & SA_NODEFER) == 0u) {
+    st->mask |= bit;
+  }
+  st->mask |= st->act_mask[sig];
+  if (user_copy(cr3, stack, &trampoline, sizeof(trampoline), 1) != 0) {
+    st->in_handler = 0;
+    st->delivering = 0;
+    st->mask = st->saved_mask;
+    st->saved_valid = 0;
+    return -1;
+  }
+  f->rsp = stack;
+  f->rip = handler;
+  f->rdi = sig; /* the signal number is the handler's first argument */
+  f->rax = 0;
+  return 0;
+}
+
+int signal_deliver_fault(signal_state_t *st, trap_frame_t *f, UINT64 cr3,
+                         UINT32 sig) {
+  UINT64 handler;
+
+  if (st == NULL || f == NULL || sig == 0u || sig >= NSIG) {
+    return SIGNAL_TERMINATE;
+  }
+  /* Synchronous faults cannot be masked away or nested into a handler
+   * whose saved frame is already occupied: staying in user mode would
+   * retry the faulting instruction forever. Terminate and let the crash
+   * path record the fault instead. */
+  if ((st->mask & (1ULL << sig)) != 0u || st->in_handler || st->saved_valid) {
+    return SIGNAL_TERMINATE;
+  }
+  handler = st->handler[sig];
+  if (handler == SIG_DFL || handler == SIG_IGN) {
+    return SIGNAL_TERMINATE;
+  }
+  st->pending &= ~(1ULL << sig);
+  if (signal_rewrite_frame(st, f, cr3, sig, handler) != 0) {
+    g_terminated++;
+    return SIGNAL_TERMINATE;
+  }
+  g_delivered++;
+  return SIGNAL_DELIVER;
+}
+
 int signal_deliver(signal_state_t *st, trap_frame_t *f, UINT64 cr3,
                    UINT32 *sig_out) {
   UINT32 sig;
@@ -183,6 +270,14 @@ int signal_deliver(signal_state_t *st, trap_frame_t *f, UINT64 cr3,
      * SIGTERM would never be delivered and the task could never be asked
      * to leave. */
     if ((st->mask & bit) != 0u && !(sig == SIGKILL || sig == SIGSTOP)) {
+      continue;
+    }
+    /* A second catchable signal stays pending while a handler frame is
+     * active: the single saved frame must not be overwritten, and the
+     * pending bit is retried after the trampoline restores the mask.
+     * Default-term/unblockable signals still terminate the task. */
+    if ((st->in_handler || st->saved_valid) &&
+        st->handler[sig] != SIG_DFL && st->handler[sig] != SIG_IGN) {
       continue;
     }
     st->pending &= ~bit;
@@ -218,38 +313,12 @@ int signal_deliver(signal_state_t *st, trap_frame_t *f, UINT64 cr3,
 
     /* A handler is installed: rewrite the frame so the handler runs
      * first, and keep the frame it interrupted. */
-    st->saved = *f;
-    st->saved_valid = 1;
-    st->saved_mask = st->mask;
-    st->delivering = sig;
-    st->in_handler = 1;
-    if ((st->flags[sig] & SA_NODEFER) == 0u) {
-      st->mask |= bit;
-    }
-    st->mask |= st->act_mask[sig];
-
-    {
-      UINT64 stack = f->rsp - 8u;
-      UINT64 trampoline = SIGTRAMP_ADDR;
-
-      /* The handler's return address goes on the task's own stack. If the
-       * stack cannot take it, the signal cannot be delivered as a call;
-       * the default action is then the only safe answer. */
-      if (user_copy(cr3, stack, &trampoline, sizeof(trampoline), 1) != 0) {
-        st->in_handler = 0;
-        st->delivering = 0;
-        st->mask = st->saved_mask;
-        st->saved_valid = 0;
-        if (sig_out != NULL) {
-          *sig_out = sig;
-        }
-        g_terminated++;
-        return SIGNAL_TERMINATE;
+    if (signal_rewrite_frame(st, f, cr3, sig, handler) != 0) {
+      if (sig_out != NULL) {
+        *sig_out = sig;
       }
-      f->rsp = stack;
-      f->rip = handler;
-      f->rdi = sig; /* the signal number is the handler's first argument */
-      f->rax = 0;
+      g_terminated++;
+      return SIGNAL_TERMINATE;
     }
     g_delivered++;
     return SIGNAL_DELIVER;
