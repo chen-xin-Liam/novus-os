@@ -1,0 +1,396 @@
+# Traditional Chinese (zh-TW) UI language pack.
+# Keys are the Simplified Chinese source strings; missing entries fall back
+# to English and then to the source string.
+
+[pack]
+code = "zh-TW"
+native = "繁體中文"
+english = "Chinese (Traditional)"
+
+[[string]]
+zh = "已应用设置"
+text = "已套用設定"
+
+[[string]]
+zh = "已取消"
+text = "已取消"
+
+[[string]]
+zh = "已关闭 NX 保护"
+text = "已關閉 NX 保護"
+
+[[string]]
+zh = "窗口已关闭"
+text = "視窗已關閉"
+
+[[string]]
+zh = "显示与控件"
+text = "顯示與控制項"
+
+[[string]]
+zh = "应用"
+text = "應用程式"
+
+[[string]]
+zh = "取消"
+text = "取消"
+
+[[string]]
+zh = "文件管理器"
+text = "檔案總管"
+
+[[string]]
+zh = "任务管理器"
+text = "工作管理員"
+
+[[string]]
+zh = "设置"
+text = "設定"
+
+[[string]]
+zh = "网络"
+text = "網路"
+
+[[string]]
+zh = "安装系统"
+text = "安裝系統"
+
+[[string]]
+zh = "搜索应用、设置与文件"
+text = "搜尋應用程式、設定與檔案"
+
+[[string]]
+zh = "关于本系统"
+text = "關於本系統"
+
+[[string]]
+zh = "快速设置"
+text = "快速設定"
+
+[[string]]
+zh = "主题"
+text = "主題"
+
+[[string]]
+zh = "浅色"
+text = "淺色"
+
+[[string]]
+zh = "深色"
+text = "深色"
+
+[[string]]
+zh = "跟随时间"
+text = "跟隨時間"
+
+[[string]]
+zh = "网络已连接"
+text = "網路已連線"
+
+[[string]]
+zh = "重启"
+text = "重新啟動"
+
+[[string]]
+zh = "关机"
+text = "關閉電源"
+
+[[string]]
+zh = "磁盘"
+text = "磁碟"
+
+[[string]]
+zh = "系统"
+text = "系統"
+
+[[string]]
+zh = "关于"
+text = "關於"
+
+[[string]]
+zh = "设备信息与实时资源"
+text = "裝置資訊與即時資源"
+
+[[string]]
+zh = "颜色与应用外观"
+text = "色彩與應用程式外觀"
+
+[[string]]
+zh = "内置应用的运行状态"
+text = "內建應用程式的執行狀態"
+
+[[string]]
+zh = "退出"
+text = "結束"
+
+[[string]]
+zh = "显示"
+text = "顯示"
+
+[[string]]
+zh = "资源"
+text = "資源"
+
+[[string]]
+zh = "运行时间"
+text = "執行時間"
+
+[[string]]
+zh = "内存"
+text = "記憶體"
+
+[[string]]
+zh = "任务数"
+text = "工作數"
+
+[[string]]
+zh = "窗口数"
+text = "視窗數"
+
+[[string]]
+zh = "打开"
+text = "開啟"
+
+[[string]]
+zh = "颜色"
+text = "色彩"
+
+[[string]]
+zh = "桌面背景"
+text = "桌面背景"
+
+[[string]]
+zh = "没有正在运行的内置应用"
+text = "沒有正在執行的內建應用程式"
+
+[[string]]
+zh = "桌面"
+text = "桌面"
+
+[[string]]
+zh = "文件"
+text = "檔案"
+
+[[string]]
+zh = "完成"
+text = "完成"
+
+[[string]]
+zh = "下一步"
+text = "下一步"
+
+[[string]]
+zh = "上一步"
+text = "上一步"
+
+[[string]]
+zh = "返回"
+text = "返回"
+
+[[string]]
+zh = "继续"
+text = "繼續"
+
+[[string]]
+zh = "安装"
+text = "安裝"
+
+[[string]]
+zh = "选择安装语言"
+text = "選擇安裝語言"
+
+[[string]]
+zh = "用户协议"
+text = "使用者授權合約"
+
+[[string]]
+zh = "我已阅读并同意"
+text = "我已閱讀並同意"
+
+[[string]]
+zh = "同意并继续"
+text = "同意並繼續"
+
+[[string]]
+zh = "开始安装"
+text = "開始安裝"
+
+[[string]]
+zh = "确认安装"
+text = "確認安裝"
+
+[[string]]
+zh = "立即重启"
+text = "立即重新啟動"
+
+[[string]]
+zh = "选择磁盘"
+text = "選擇磁碟"
+
+[[string]]
+zh = "安装方案"
+text = "安裝方案"
+
+[[string]]
+zh = "文件系统"
+text = "檔案系統"
+
+[[string]]
+zh = "系统分区"
+text = "系統分區"
+
+[[string]]
+zh = "正在安装"
+text = "正在安裝"
+
+[[string]]
+zh = "安装完成"
+text = "安裝完成"
+
+[[string]]
+zh = "安装失败"
+text = "安裝失敗"
+
+[[string]]
+zh = "系统已就绪"
+text = "系統已就緒"
+
+[[string]]
+zh = "登录"
+text = "登入"
+
+[[string]]
+zh = "创建账户"
+text = "建立帳戶"
+
+[[string]]
+zh = "本地账户"
+text = "本機帳戶"
+
+[[string]]
+zh = "已切换语言"
+text = "已切換語言"
+
+[[string]]
+zh = "已切换到浅色主题"
+text = "已切換到淺色主題"
+
+[[string]]
+zh = "已切换到深色主题"
+text = "已切換到深色主題"
+
+[[string]]
+zh = "已应用强调色"
+text = "已套用強調色"
+
+[[string]]
+zh = "已更换桌面背景"
+text = "已更換桌面背景"
+
+[[string]]
+zh = "已启动应用"
+text = "已啟動應用程式"
+
+[[string]]
+zh = "已结束所选应用"
+text = "已結束所選應用程式"
+
+[[string]]
+zh = "该应用已在运行"
+text = "該應用程式已在執行"
+
+[[string]]
+zh = "任务已结束"
+text = "工作已結束"
+
+[[string]]
+zh = "结束任务"
+text = "結束工作"
+
+[[string]]
+zh = "退出码 0"
+text = "結束碼 0"
+
+[[string]]
+zh = "资源监视器"
+text = "資源監視器"
+
+[[string]]
+zh = "峰值"
+text = "峰值"
+
+[[string]]
+zh = "核心"
+text = "核心"
+
+[[string]]
+zh = "实时曲线 · 已暂停（空格继续，R 重置）"
+text = "即時曲線 · 已暫停（空白鍵繼續，R 重設）"
+
+[[string]]
+zh = "实时曲线 · 500 ms 采样（空格暂停，R 重置）"
+text = "即時曲線 · 500 ms 取樣（空白鍵暫停，R 重設）"
+
+[[string]]
+zh = "KiB/s 读"
+text = "KiB/s 讀取"
+
+[[string]]
+zh = "KiB/s 收"
+text = "KiB/s 下載"
+
+[[string]]
+zh = "写"
+text = "寫入"
+
+[[string]]
+zh = "收"
+text = "接收"
+
+[[string]]
+zh = "发"
+text = "傳送"
+
+[[string]]
+zh = "已用"
+text = "已使用"
+
+[[string]]
+zh = "安装语言"
+text = "安裝語言"
+
+[[string]]
+zh = "中文"
+text = "中文"
+
+[[string]]
+zh = "选择语言后，安装界面会立即切换。"
+text = "選擇語言後，安裝介面會立即切換。"
+
+[[string]]
+zh = "常用"
+text = "常用"
+
+[[string]]
+zh = "硬件时钟"
+text = "硬體時鐘"
+
+[[string]]
+zh = "保存位置"
+text = "儲存位置"
+
+[[string]]
+zh = "时钟来源"
+text = "時鐘來源"
+
+[[string]]
+zh = "已切换到中文"
+text = "已切換為中文"
+
+[[string]]
+zh = "语言"
+text = "語言"
+
+[[string]]
+zh = "在线"
+text = "線上"

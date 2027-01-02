@@ -345,44 +345,52 @@ fn choose_language(app: &mut App, want: u32) {
     }
 }
 
+/// Language buttons: two columns, as many rows as the registry needs.
 fn language_button(i: usize) -> (i16, i16, i16, i16) {
     let gap = ui::px(20);
+    let row_gap = ui::px(12);
     let width = (ui::content_w() - 3 * gap) / 2;
-    (ui::content_x() + gap + i as i16 * (width + gap), ui::px(168), width, ui::px(52))
+    (ui::content_x() + gap + (i as i16 % 2) * (width + gap),
+     ui::px(168) + (i as i16 / 2) * (ui::px(52) + row_gap),
+     width, ui::px(52))
 }
 
 fn draw_language(w: &mut wm::Win) {
     header(w, ui::l("选择安装语言", "Choose the installer language"),
            "Novus OS Setup");
 
-    ui::card(w, ui::content_x(), ui::px(112), ui::content_w(), ui::px(150));
+    let n = lang::pack_count();
+    let rows = (n + 1) / 2;
+    let panel_h = 56 + rows as i16 * 64;
+    ui::card(w, ui::content_x(), ui::px(112), ui::content_w(), ui::px(panel_h));
     w.text(ui::content_x() + 20, ui::px(132), ui::dim(),
            ui::l("选择语言后，安装界面会立即切换。",
                  "The installer switches language immediately."));
 
-    let labels = [ui::l("中文", "Chinese"), "English"];
     let mut i = 0usize;
-    while i < 2 {
+    while i < n {
         let (x, y, width, h) = language_button(i);
-        let selected = (lang::get() == 1) == (i == 1);
+        let selected = lang::get() == i as u32;
+        let label = lang::pack_native(i);
 
         if selected {
             w.round_fill(x, y, width, h, 8, ui::accent());
-            w.text_big(x + (width - ui::width_big(labels[i])) / 2, y + h / 2 - 16,
-                       ui::on_accent(), labels[i]);
+            w.text_big(x + (width - ui::width_big(label)) / 2, y + h / 2 - 16,
+                       ui::on_accent(), label);
         } else {
             w.round_fill(x, y, width, h, 8, ui::card_bg());
             w.round_frame(x, y, width, h, 8, ui::line());
-            w.text_big(x + (width - ui::width_big(labels[i])) / 2, y + h / 2 - 16,
-                       ui::text(), labels[i]);
+            w.text_big(x + (width - ui::width_big(label)) / 2, y + h / 2 - 16,
+                       ui::text(), label);
         }
         i += 1;
     }
 
-    w.text(ui::content_x(), ui::px(290), ui::dim(),
+    let notes_y = 112 + panel_h + 18;
+    w.text(ui::content_x(), ui::px(notes_y), ui::dim(),
            ui::l("安装程序会把一份完整的系统写入所选磁盘。",
                  "The installer writes a complete system to the selected disk."));
-    w.text(ui::content_x(), ui::px(314), ui::dim(),
+    w.text(ui::content_x(), ui::px(notes_y + 24), ui::dim(),
            ui::l("过程不联网，也不改动 UEFI 固件设置。",
                  "It does not use the network or change UEFI firmware settings."));
 
@@ -1136,7 +1144,7 @@ pub extern "C" fn _start() -> ! {
                     match page {
                         Page::Language => {
                             let mut i = 0usize;
-                            while i < 2 {
+                            while i < lang::pack_count() {
                                 if ui::inside(language_button(i), m.x, m.y) {
                                     choose_language(&mut app, i as u32);
                                 }
@@ -1308,8 +1316,30 @@ pub extern "C" fn _start() -> ! {
                     match key {
                         wm::KEY_ESC => go_back(&mut app),
                         wm::KEY_ENTER => advance(&mut app),
-                        wm::KEY_LEFT if app.page == Page::Language => choose_language(&mut app, lang::ZH),
-                        wm::KEY_RIGHT if app.page == Page::Language => choose_language(&mut app, lang::EN),
+                        wm::KEY_LEFT if app.page == Page::Language => {
+                            let n = lang::pack_count() as u32;
+                            if n > 0 {
+                                choose_language(&mut app, (lang::get() + n - 1) % n);
+                            }
+                        }
+                        wm::KEY_RIGHT if app.page == Page::Language => {
+                            let n = lang::pack_count() as u32;
+                            if n > 0 {
+                                choose_language(&mut app, (lang::get() + 1) % n);
+                            }
+                        }
+                        wm::KEY_UP if app.page == Page::Language => {
+                            let n = lang::pack_count() as u32;
+                            if n > 0 {
+                                choose_language(&mut app, (lang::get() + n - 1) % n);
+                            }
+                        }
+                        wm::KEY_DOWN if app.page == Page::Language => {
+                            let n = lang::pack_count() as u32;
+                            if n > 0 {
+                                choose_language(&mut app, (lang::get() + 1) % n);
+                            }
+                        }
                         0x20 => {
                             if app.page == Page::Confirm {
                                 app.confirmed = !app.confirmed;

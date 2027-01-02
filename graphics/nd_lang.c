@@ -11,7 +11,7 @@ static UINT32 g_lang;
 static UINT32 g_version = 1u;
 
 void nd_lang_init(UINT32 lang) {
-  if (lang > ND_LANG_EN) {
+  if (lang >= ND_LANG_COUNT) {
     lang = ND_LANG_ZH;
   }
   g_lang = lang;
@@ -20,7 +20,7 @@ void nd_lang_init(UINT32 lang) {
 UINT32 nd_lang_get(void) { return g_lang; }
 
 void nd_lang_set(UINT32 lang) {
-  if (lang > ND_LANG_EN || lang == g_lang) {
+  if (lang >= ND_LANG_COUNT || lang == g_lang) {
     return;
   }
   g_lang = lang;
@@ -29,16 +29,30 @@ void nd_lang_set(UINT32 lang) {
 
 UINT32 nd_lang_version(void) { return g_version; }
 
+/* Inline pair: source + explicit English text. Non-English packs consult
+ * the generated registry; a missing entry falls back to the explicit
+ * English argument so the label never blanks. */
 const char *nd_lang_pick(const char *zh, const char *en) {
-  return (g_lang == ND_LANG_EN) ? en : zh;
+  const char *t;
+
+  if (g_lang == ND_LANG_ZH) {
+    return (zh != 0) ? zh : en;
+  }
+  if (g_lang == ND_LANG_EN) {
+    return (en != 0) ? en : zh;
+  }
+  if (zh != 0) {
+    t = nd_lang_translate(g_lang, zh);
+    if (t != 0 && t != zh) {
+      return t;
+    }
+  }
+  if (en != 0) {
+    return en;
+  }
+  return (zh != 0) ? zh : "";
 }
 
 const char *nd_lang_tr(const char *zh) {
-  const char *en;
-
-  if (g_lang != ND_LANG_EN || zh == 0) {
-    return zh;
-  }
-  en = nd_lang_lookup(zh);
-  return (en != 0) ? en : zh;
+  return nd_lang_translate(g_lang, zh);
 }

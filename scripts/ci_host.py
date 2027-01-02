@@ -56,6 +56,11 @@ OPTIONAL_SHELL = (
     # case checks the order, every key, that below-first keys come back
     # unchanged, and the language gate in nd_lang.c.
     "lang-dict-selftest.sh",
+    # Unified language pack registry (C + Rust halves generated from the same
+    # TOML sources): pack order, sorted keys, per-pack lookups, fallback chain
+    # (requested pack -> en-US -> source), locale aliases, and the legacy
+    # English API. Runs the generated Rust table through the host rustc.
+    "i18n-selftest.sh",
     # The pinyin table is generated too, and nothing compared the generator
     # with its output: running the documented --gen deleted two hand-written
     # comment blocks. imegen --check now regenerates in memory and diffs, and

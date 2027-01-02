@@ -50,7 +50,7 @@
 #define SYSINFO_REQ_MONITOR   0x0325u /* live CPU/memory/disk/network counters */
 
 typedef struct {
-  UINT32 lang;    /* 0 zh, 1 en */
+  UINT32 lang;    /* ND_LANG_*: 0 zh-CN, 1 en-US, 2 ja-JP, 3 zh-TW */
   UINT32 version; /* increments on every change */
 } sysinfo_lang_rsp_t;
 

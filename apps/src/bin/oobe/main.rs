@@ -419,12 +419,16 @@ fn draw(w: &mut wm::Win, st: &State) {
 
     match st.step {
         0 => {
-            let zh = lang::get() == lang::ZH;
-            option(w, 0, "简体中文", "中文界面、中文应用文案", zh);
-            option(w, 1, "English", "English interface and app captions", !zh);
-            w.text(ui::px(CONTENT_X), row_y(2) + ui::px(4), ui::dim(),
+            let n = lang::pack_count();
+            let cur = lang::get();
+            for i in 0..n {
+                option(w, i, lang::pack_native(i), language_desc(i as u32),
+                       cur == i as u32);
+            }
+            let notes_y = row_y(n) + ui::px(4);
+            w.text(ui::px(CONTENT_X), notes_y, ui::dim(),
                    ui::l("随时可以在设置里切换。", "You can change this later in Settings."));
-            w.text(ui::px(CONTENT_X), row_y(2) + ui::px(28), ui::dim(),
+            w.text(ui::px(CONTENT_X), notes_y + ui::px(24), ui::dim(),
                    ui::l("只需一两分钟；选择语言后会自动推荐相同时区的常用城市。",
                          "Takes a minute; picking a language also suggests a matching common time zone."));
         }
@@ -609,8 +613,7 @@ fn draw(w: &mut wm::Win, st: &State) {
         _ => {
             let mut tzbuf = [0u8; 9];
             let lines = [
-                (ui::l("语言", "Language"),
-                 if lang::get() == lang::ZH { "简体中文" } else { "English" }),
+                (ui::l("语言", "Language"), language_name()),
                 (ui::l("时区", "Time zone"), tz_label(st.tz, &mut tzbuf)),
                 (ui::l("外观", "Appearance"),
                  match st.mode {
@@ -883,17 +886,42 @@ fn pick_tz(st: &mut State, hours: i64) {
     set_tz(st, hours);
 }
 
+/* One line per pack, written in the pack's own language so the choice is
+ * readable before the interface switches. */
+fn language_desc(lang_id: u32) -> &'static str {
+    match lang_id {
+        0 => "中文界面、中文应用文案",
+        1 => "English interface and app captions",
+        2 => "日本語のインターフェース",
+        3 => "繁體中文介面與應用程式文案",
+        _ => "Interface language",
+    }
+}
+
+fn language_tz(lang_id: u32) -> i64 {
+    match lang_id {
+        0 | 3 => 8, /* Beijing / Taipei */
+        2 => 9,     /* Tokyo */
+        _ => 0,
+    }
+}
+
+fn language_name() -> &'static str {
+    let p = lang::pack_native(lang::get() as usize);
+    if p.is_empty() { "简体中文" } else { p }
+}
+
 /* New users nearly always expect their language's home region on the
  * time-zone page: picking 简体中文 proposes Beijing (UTC+8), English proposes
  * UTC. Once they touch the zone control themselves this suggestion must never
  * overwrite their choice again. */
-fn choose_lang(st: &mut State, zh: bool, sys_port: u64) {
-    lang::set(if zh { lang::ZH } else { lang::EN });
+fn choose_lang(st: &mut State, lang_id: u32, sys_port: u64) {
+    lang::set(lang_id);
     if sys_port != 0 {
-        let _ = sinfo::set_lang(sys_port, if zh { lang::ZH } else { lang::EN });
+        let _ = sinfo::set_lang(sys_port, lang_id);
     }
     if !st.tz_touched {
-        set_tz(st, if zh { 8 } else { 0 });
+        set_tz(st, language_tz(lang_id));
     }
     st.error = "";
 }
@@ -947,9 +975,9 @@ fn accent_index(rgb: u32) -> usize {
 fn choose(w: &mut wm::Win, st: &mut State, x: i32, y: i32, sys_port: u64) {
     match st.step {
         0 => {
-            for i in 0..2 {
+            for i in 0..lang::pack_count() {
                 if ui::inside(option_rect(i), x, y) {
-                    choose_lang(st, i == 0, sys_port);
+                    choose_lang(st, i as u32, sys_port);
                 }
             }
         }
@@ -1047,9 +1075,12 @@ pub extern "C" fn _start() -> ! {
      * already propose Beijing so the user does not have to visit the time
      * zone page just to fix an 8-hour-wrong clock. */
     let mut initial_tz = sys::tz_hours().unwrap_or(0);
-    if lang::get() == lang::ZH && initial_tz == 0 {
-        initial_tz = 8;
-        let _ = sys::tz_set(initial_tz);
+    if initial_tz == 0 {
+        let want = language_tz(lang::get());
+        if want != 0 {
+            initial_tz = want;
+            let _ = sys::tz_set(initial_tz);
+        }
     }
     let mut st = State {
         step: 0,
@@ -1184,15 +1215,18 @@ pub extern "C" fn _start() -> ! {
                         match key {
                             KEY_ENTER | KEY_TAB => next(&mut win, &mut st, sys_port),
                             wm::KEY_UP | wm::KEY_LEFT | wm::KEY_DOWN | wm::KEY_RIGHT => {
-                                let cur = if lang::get() == lang::ZH { 0 } else { 1 };
-                                let want = if key == wm::KEY_UP || key == wm::KEY_LEFT {
-                                    0
-                                } else {
-                                    1
-                                };
+                                let n = lang::pack_count() as u32;
+                                if n > 0 {
+                                    let cur = lang::get().min(n - 1);
+                                    let want = if key == wm::KEY_UP || key == wm::KEY_LEFT {
+                                        (cur + n - 1) % n
+                                    } else {
+                                        (cur + 1) % n
+                                    };
 
-                                if want != cur {
-                                    choose_lang(&mut st, want == 0, sys_port);
+                                    if want != cur {
+                                        choose_lang(&mut st, want, sys_port);
+                                    }
                                 }
                             }
                             _ => {}
